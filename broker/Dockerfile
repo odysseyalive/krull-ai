@@ -1,6 +1,6 @@
 # krull-web-broker — deterministic web-access broker for the Open WebUI → Ollama
 # chat path. Speaks the OWUI external search/loader HTTP contracts; routes intent
-# to SearXNG + the host playwright-mcp (web_fetch + headed CAPTCHA handoff).
+# to SearXNG + the host e2e-proof-mcp (web_fetch + headed CAPTCHA handoff).
 FROM python:3.12-slim
 
 WORKDIR /app

@@ -1,32 +1,40 @@
 """
 Outbound URL guard for page reads (CWE-918 SSRF denial).
 
-Every URL the broker hands to playwright-mcp's web_fetch passes through
+Every URL the broker hands to e2e-proof-mcp's web_fetch passes through
 `refusal()` first. /load URLs are request-supplied and /search deepening reads
 links a search engine returned, so neither is trusted: without this check a
 caller could point the headless browser at krull-ollama, krull-webui, the
 docker host (host.docker.internal) or cloud metadata (169.254.169.254) and get
 the response read back as "page content".
 
-Mechanism follows the two vetted guards already in the tree:
-  - functions/web_fetch.py `_PRIVATE_HOST_RE` / `_extract_urls`: refuse
-    localhost and private ranges, and refuse a host with no dot (which is
-    what a bare docker service name like `krull-ollama` looks like).
-  - ../playwright-mcp src/egress.ts `assertEgressAllowed`: refuse the
-    .localhost / .internal / .local suffixes, check IP literals against the
-    private / loopback / link-local / CGNAT ranges, and resolve DNS names so a
-    public-looking name that points inside is refused too.
+Mechanism follows ../e2e-proof-mcp src/egress.ts `assertEgressAllowed`: refuse
+the .localhost / .internal / .local suffixes, check IP literals against the
+private / loopback / link-local / CGNAT ranges, and resolve DNS names so a
+public-looking name that points inside is refused too. A host with no dot (a
+bare docker service name like `krull-ollama`) is refused as well.
 
-It is stricter than web_fetch.py's regex where a browser and Python's urllib
-would read the same string differently: legacy IPv4 spellings (127.1,
-0x7f.0.0.1, 2130706433), percent-encoded or full-width hosts, and a backslash
-before an `@` all resolve to a different host in Chromium than in urlsplit.
-Those are refused or normalised before the host is checked.
+Where a browser and Python's urllib would read the same string differently,
+the host is refused or normalised before it is checked: legacy IPv4 spellings
+(127.1, 0x7f.0.0.1, 2130706433), IPv6 forms that carry an IPv4 address
+(mapped, IPv4-compatible, NAT64), percent-encoded or full-width hosts, and a
+backslash before an `@` all resolve to a different host in Chromium than in
+urlsplit.
+
+functions/web_fetch.py carries a self-contained copy of this canonicalisation
+(`_static_host`, `_resolve_refusal`), because Open WebUI loads each function
+as one file and cannot import this module. That filter used to have only
+`_PRIVATE_HOST_RE`, a host-prefix regex that let 169.254.169.254, 0.0.0.0,
+host.docker.internal, `.local` names, hex and IPv4-mapped literals and
+names resolving inside through. It was never a model for this guard. Change
+the two together: broker/tests/test_web_fetch_guard.py fails when their
+verdicts differ.
 
 Residual (stated, not covered here): DNS rebinding between this check and the
 browser's own lookup, and redirects to a private host. Both can only be
 enforced at the browser, which krull-playwright does when its egress guard is
-on (PLAYWRIGHT_MCP_PUBLIC_URL set; see src/egress.ts).
+on (E2E_PROOF_MCP_PUBLIC_URL set, or the older PLAYWRIGHT_MCP_PUBLIC_URL; see
+../e2e-proof-mcp src/egress.ts and src/env.ts).
 
 A refusal returns a markers.REASON_* so the caller emits an honest marker;
 this module never raises on bad input.
@@ -133,20 +141,29 @@ def _static_refusal(url):
 
 async def refusal(url, resolve=None):
     """Return a markers.REASON_* naming why `url` must not be fetched, or None
-    when it may be. A name that resolves to ANY non-public address is refused;
-    a name that does not resolve is let through, so the fetch fails on its own
-    and the caller reports that failure honestly (as egress.ts does)."""
+    when it may be. A name that resolves to ANY non-public address is refused.
+    A name whose lookup fails or times out is refused too, with
+    markers.REASON_UNRESOLVABLE: the fetcher resolves it again on its own, and a
+    lookup that failed here could succeed there and land inside.
+    functions/web_fetch.py refuses the same way."""
     reason, host = _static_refusal(url)
     if reason or _ip_of(host) is not None:
         return reason
     try:
         addrs = await (resolve or _resolve)(host)
     except (OSError, asyncio.TimeoutError, UnicodeError) as e:
-        log.info("urlguard: %s did not resolve (%r); fetch will report its own failure", host, e)
-        return None
+        log.info("urlguard: %s did not resolve (%r) -> refused", host, e)
+        return markers.REASON_UNRESOLVABLE
     for addr in addrs:
         # getaddrinfo returns numeric addresses; a v6 one may carry a %scope.
-        if _ip_blocked(ipaddress.ip_address(addr.split("%", 1)[0])):
+        try:
+            ip = ipaddress.ip_address(str(addr).split("%", 1)[0])
+        except ValueError:
+            # An address we cannot read is not trusted (as web_fetch.py and
+            # the proxy's _fetch_refusal), and this module never raises.
+            log.info("urlguard: %s resolves to unreadable %r -> refused", host, addr)
+            return markers.REASON_PRIVATE_HOST
+        if _ip_blocked(ip):
             log.info("urlguard: %s resolves to non-public %s -> refused", host, addr)
             return markers.REASON_PRIVATE_HOST
     return None

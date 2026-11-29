@@ -134,7 +134,10 @@ async def handle_search(request: web.Request) -> web.Response:
         body = await request.json()
     except Exception:
         body = {}
-    query = (body.get("query") or "").strip()
+    if not isinstance(body, dict):
+        body = {}
+    query = body.get("query")
+    query = query.strip() if isinstance(query, str) else ""
     try:
         count = int(body.get("count") or cfg["default_count"])
     except (TypeError, ValueError):
@@ -195,7 +198,7 @@ async def handle_load(request: web.Request) -> web.Response:
         refused = await urlguard.refusal(url)
         if refused:
             # SSRF denial (CWE-918): private/loopback/link-local/internal or
-            # malformed URLs never reach playwright-mcp.
+            # malformed URLs never reach e2e-proof-mcp.
             log.warning("load: refused %r (%s)", _shown(url), refused)
             docs.append(markers.unavailable_document(_shown(url), refused))
             continue

@@ -1,12 +1,3 @@
 {
-  "mcpServers": {
-    "playwright-mcp": {
-      "type": "stdio",
-      "command": "node",
-      "args": [
-        "/home/francis/lab/playwright-mcp/dist/index.js"
-      ],
-      "env": {}
-    }
-  }
+  "mcpServers": {}
 }

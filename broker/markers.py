@@ -29,6 +29,10 @@ REASON_PRIVATE_HOST = (
     "points at a private, loopback or internal network address the broker will not fetch"
 )
 REASON_BAD_URL = "is not a valid public http(s) URL"
+# The host name could not be looked up (no such name, resolver error or
+# timeout). Refused rather than left to the fetch: a lookup that fails at the
+# guard can succeed at the fetcher and land inside.
+REASON_UNRESOLVABLE = "did not resolve to an address (the name lookup failed or timed out)"
 REASON_OVER_LIMIT = (
     "was skipped because the request asked for more pages than the broker reads at once"
 )

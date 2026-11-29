@@ -1,9 +1,9 @@
 """
-MCP client to the host playwright-mcp instance (C1/C4).
+MCP client to the e2e-proof-mcp instance (C1/C4).
 
-The broker reaches the operator's own playwright-mcp over its no-auth loopback
+The broker reaches the operator's own e2e-proof-mcp over its no-auth loopback
 Streamable-HTTP transport (the LOCAL trust tier — session_* handoff tools are
-available there; see playwright-mcp src/index.ts SurfaceTrust). This module
+available there; see ../e2e-proof-mcp src/index.ts SurfaceTrust). This module
 wraps two operations the broker needs:
 
   fetch_page(url)  -> read a page's readable text, transparently clearing a
@@ -32,7 +32,7 @@ _SOLVABLE = {"blocked", "consent-wall"}
 
 
 class McpUnavailable(RuntimeError):
-    """The playwright-mcp host could not be reached or spoke an unexpected shape."""
+    """The e2e-proof-mcp host could not be reached or spoke an unexpected shape."""
 
 
 def _session_name(url: str) -> str:

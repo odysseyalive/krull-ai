@@ -309,6 +309,270 @@ def test_build_procedure_map() -> bool:
     return ok
 
 
+def test_fetch_host_guard() -> bool:
+    """/fetch must refuse any URL whose host is, or resolves to, a
+    non-public address before a sink fetches it, and must re-check every
+    redirect hop's host before following it. DNS and HTTP are injected,
+    so this runs offline without starting the app."""
+    import asyncio
+    print("\n=== /fetch host guard ===")
+    dns = {"inside.nip.io": ["127.0.0.1"], "example.com": ["93.184.215.14"]}
+
+    async def resolve(host):
+        if host in dns:
+            return dns[host]
+        raise OSError(f"no such host {host}")
+
+    hostile = [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://host.docker.internal:11434/",
+        "http://0x7f.0.0.1/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://0.0.0.0:8081/",
+        "http://krull-ollama.local/",
+        "http://krull-ollama:11434/api/tags",
+        "http://example.com\\@127.0.0.1/",
+        "http://inside.nip.io/",
+    ]
+    ok = True
+    for url in hostile:
+        got = asyncio.run(sse_patch._fetch_refusal(url, resolve=resolve))
+        ok = _check(f"refused {url!r}", got is not None, True) and ok
+    benign = "https://example.com/page"
+    ok = _check(f"accepted {benign!r}",
+                asyncio.run(sse_patch._fetch_refusal(benign, resolve=resolve)),
+                None) and ok
+
+    # Fail closed: a lookup that errors or times out is refused with its
+    # own reason, and an address that cannot be parsed is not trusted.
+    async def resolve_oserror(host):
+        raise OSError("lookup failed")
+
+    async def resolve_timeout(host):
+        raise asyncio.TimeoutError()
+
+    async def resolve_malformed(host):
+        return ["not-an-address"]
+
+    for label, res, want in (
+        ("lookup OSError refused", resolve_oserror,
+         sse_patch._FETCH_REFUSED_UNRESOLVABLE),
+        ("lookup timeout refused", resolve_timeout,
+         sse_patch._FETCH_REFUSED_UNRESOLVABLE),
+        ("malformed resolved address refused", resolve_malformed,
+         sse_patch._FETCH_REFUSED_PRIVATE),
+    ):
+        got = asyncio.run(sse_patch._fetch_refusal(benign, resolve=res))
+        ok = _check(label, got, want) and ok
+
+    class _Resp:
+        def __init__(self, status, location=None):
+            self.status_code = status
+            self.headers = {"location": location} if location else {}
+
+    def make_get(routes):
+        calls = []
+        async def get(url):
+            calls.append(url)
+            return routes[url]
+        return get, calls
+
+    # A public page that redirects to a non-public host: the hop is
+    # refused and never requested.
+    blocked_hop = "http://169.254.169.254/latest/meta-data/"
+    get, calls = make_get({"https://example.com/start": _Resp(302, blocked_hop)})
+    resp, reason = asyncio.run(sse_patch._get_with_guarded_redirects(
+        "https://example.com/start", get, resolve=resolve))
+    ok = _check("redirect to non-public host refused", resp is None and bool(reason), True) and ok
+    ok = _check("refused hop never requested", blocked_hop in calls, False) and ok
+
+    # A relative redirect on a public host is still followed.
+    get, calls = make_get({
+        "https://example.com/a": _Resp(301, "/b"),
+        "https://example.com/b": _Resp(200),
+    })
+    resp, reason = asyncio.run(sse_patch._get_with_guarded_redirects(
+        "https://example.com/a", get, resolve=resolve))
+    ok = _check("public redirect followed",
+                (getattr(resp, "status_code", None), reason, calls),
+                (200, "", ["https://example.com/a", "https://example.com/b"])) and ok
+
+    # A redirect loop stops at the hop cap instead of running forever.
+    get, calls = make_get({"https://example.com/loop": _Resp(302, "/loop")})
+    resp, reason = asyncio.run(sse_patch._get_with_guarded_redirects(
+        "https://example.com/loop", get, resolve=resolve))
+    ok = _check("redirect loop capped",
+                resp is None and len(calls) == sse_patch._FETCH_MAX_REDIRECTS + 1, True) and ok
+    return ok
+
+
+def test_fetch_guard_wiring() -> bool:
+    """The guard must be WIRED into the /fetch path, not only correct as a
+    unit: fetch_url refuses a non-public URL before any sink runs, and the
+    httpx sink never lets the client follow a redirect on its own. Both
+    httpx and DNS are faked, so this runs offline in any env."""
+    import asyncio
+    print("\n=== /fetch guard wiring ===")
+    requested = []
+
+    class _Resp:
+        def __init__(self, status, location=None):
+            self.status_code = status
+            self.headers = {"location": location} if location else {"content-type": "text/plain"}
+            self.text = "page body"
+
+    routes = {
+        "https://example.com/start": _Resp(302, "http://10.1.2.3/internal"),
+        "https://example.com/page": _Resp(200),
+    }
+
+    class _FakeClient:
+        def __init__(self, *a, follow_redirects=False, **kw):
+            self.follow = follow_redirects
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def get(self, url):
+            # Emulates a client that follows redirects itself when asked to.
+            while True:
+                requested.append(url)
+                resp = routes.get(url, _Resp(200))
+                if not (self.follow and resp.status_code in (301, 302, 303, 307, 308)):
+                    return resp
+                url = resp.headers["location"]
+
+    fake_httpx = types.ModuleType("httpx")
+    fake_httpx.AsyncClient = _FakeClient
+    fake_httpx.TimeoutException = type("TimeoutException", (Exception,), {})
+    fake_httpx.RequestError = type("RequestError", (Exception,), {})
+
+    class _Recorded:
+        def __init__(self, body, media_type=None, status_code=200):
+            self.body, self.media_type, self.status_code = body, media_type, status_code
+
+    class _Req:
+        headers = {"x-krull-session": "test-wiring"}
+
+    dns = {
+        "example.com": ["93.184.215.14"],
+        "mixed.example": ["93.184.215.14", "10.0.0.7"],  # one private record
+        "bridge.example": ["172.17.0.1"],  # docker bridge gateway range
+    }
+
+    async def resolve(host):
+        if host in dns:
+            return dns[host]
+        raise OSError(f"no such host {host}")
+
+    saved = (sse_patch.httpx, sse_patch.PlainTextResponse, sse_patch._fetch_resolve)
+    sse_patch.httpx, sse_patch.PlainTextResponse = fake_httpx, _Recorded
+    sse_patch._fetch_resolve = resolve
+    ok = True
+    try:
+        for url in ("http://169.254.169.254/latest/", "http://mixed.example/",
+                    "http://bridge.example/"):
+            requested.clear()
+            r = asyncio.run(sse_patch.fetch_url(_Req(), url, 5.0, 1000))
+            ok = _check(f"fetch_url rejects {url!r}",
+                        (r.status_code, r.body.startswith("# Fetch rejected")),
+                        (200, True)) and ok
+            ok = _check(f"no sink request for {url!r}", requested, []) and ok
+
+        requested.clear()
+        r = asyncio.run(sse_patch.fetch_url(_Req(), "https://example.com/page", 5.0, 1000))
+        ok = _check("fetch_url passes a public URL",
+                    (r.body.startswith("# Fetched:"), requested),
+                    (True, ["https://example.com/page"])) and ok
+
+        requested.clear()
+        body, status, reason = asyncio.run(
+            sse_patch._fetch_via_httpx("https://example.com/start", 5.0))
+        ok = _check("httpx redirect to private host refused", (body, bool(reason)), ("", True)) and ok
+        ok = _check("private hop never requested", requested, ["https://example.com/start"]) and ok
+    finally:
+        sse_patch.httpx, sse_patch.PlainTextResponse, sse_patch._fetch_resolve = saved
+    return ok
+
+
+def test_inlet_twins_untrusted_label() -> bool:
+    """Each native inlet twin that injects external content must label the
+    rendered block as untrusted reference material and must not frame it as
+    authoritative. Asserts on the RENDERED message, not on source text, and
+    first checks that the block was injected at all (the injectors swallow
+    exceptions, so a broken fake would otherwise pass vacuously)."""
+    import asyncio
+    import re
+    print("\n=== inlet twins: untrusted label ===")
+    authoritative = re.compile(r"treat (it )?as|supersede", re.I)
+    untrusted = re.compile(r"untrusted", re.I)
+
+    kiwix_xml = (
+        "<rss><channel><item><title>Sample Article</title>"
+        "<description>Some sample body text.</description>"
+        "<link>/content/book_a/A/Sample</link>"
+        "<book><title>Book A</title></book></item></channel></rss>"
+    )
+    payloads = {
+        "searx": {"results": [{"title": "Sample Page", "url": "https://example.com/a",
+                               "content": "A short sample snippet."}]},
+        "photon": {"features": [{"properties": {"name": "Sample Place", "city": "Sampleton",
+                                                "country": "Exampleland", "osm_value": "park"},
+                                 "geometry": {"coordinates": [10.0, 20.0]}}]},
+    }
+    state = {"kiwix_xml": kiwix_xml}
+
+    class _Resp:
+        def __init__(self, url):
+            self.status_code = 200
+            self._url = url
+            self.text = state["kiwix_xml"]
+        def json(self):
+            return payloads["photon"] if "/api?" in self._url else payloads["searx"]
+
+    class _FakeClient:
+        def __init__(self, *a, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def get(self, url): return _Resp(url)
+
+    fake_httpx = types.ModuleType("httpx")
+    fake_httpx.AsyncClient = _FakeClient
+
+    def _user(text):
+        return [{"role": "user", "content": text}]
+
+    cases = [
+        ("web search", sse_patch.inject_web_search, "sample question about things",
+         "[Web Search Results"),
+        ("kiwix", sse_patch.inject_kiwix, "sample question about things",
+         "[Offline Knowledge Base"),
+        ("map", sse_patch.inject_map_search, "where is the nearest park",
+         "[Offline Map Search Results"),
+    ]
+
+    saved = (sse_patch.httpx, sse_patch._KIWIX_ENG_BOOKS)
+    sse_patch.httpx = fake_httpx
+    sse_patch._KIWIX_ENG_BOOKS = ["book_a"]
+    ok = True
+    try:
+        for name, fn, query, marker in cases:
+            out = asyncio.run(fn(_user(query)))
+            rendered = out[-1]["content"]
+            ok = _check(f"{name} block rendered", marker in rendered, True) and ok
+            ok = _check(f"{name} labeled untrusted", bool(untrusted.search(rendered)), True) and ok
+            ok = _check(f"{name} has no authoritative framing",
+                        [m.group(0) for m in authoritative.finditer(rendered)], []) and ok
+
+        # A no-results kiwix response must not gain a trailer and inject.
+        state["kiwix_xml"] = "<rss><channel></channel></rss>"
+        query = "sample question about things"
+        out = asyncio.run(sse_patch.inject_kiwix(_user(query)))
+        ok = _check("kiwix no-results leaves message untouched",
+                    out[-1]["content"], query) and ok
+    finally:
+        sse_patch.httpx, sse_patch._KIWIX_ENG_BOOKS = saved
+    return ok
+
+
 def main() -> int:
     results = [
         test_meta_question_detector(),
@@ -319,6 +583,9 @@ def main() -> int:
         test_forcing_directive_on_loaded_turn(),
         test_forcing_directive_skipped_on_meta_question(),
         test_build_procedure_map(),
+        test_fetch_host_guard(),
+        test_fetch_guard_wiring(),
+        test_inlet_twins_untrusted_label(),
     ]
     passed = sum(results)
     total = len(results)

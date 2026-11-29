@@ -12,6 +12,36 @@ WEBUI_INTERNAL="http://localhost:8080"
 echo "Krull AI — Setup"
 echo ""
 
+# --- Ensure the krull-playwright build context (../e2e-proof-mcp) ---
+# docker-compose.yml builds the krull-playwright container from the sibling
+# checkout ../e2e-proof-mcp (a fixed path; compose honours no override). That
+# need is independent of where Claude registers the e2e-proof-mcp MCP server,
+# which may be a different install, so the folder is ensured here on its own.
+# An existing folder is never touched; only an absent one is cloned. Inside a
+# container (the krull-updater runs this at /workspace) the parent is not the
+# host's lab folder, so nothing is cloned there.
+PW_DIR="$(dirname "$PROJECT_DIR")/e2e-proof-mcp"
+echo ""
+echo "Checking krull-playwright build context ($PW_DIR)..."
+if [ -f /.dockerenv ]; then
+    echo "    Running inside a container — the build context lives on the host; not checked here."
+elif [ ! -e "$PW_DIR" ]; then
+    if command -v git >/dev/null 2>&1; then
+        echo "    Cloning odysseyalive/e2e-proof-mcp -> $PW_DIR ..."
+        git clone https://github.com/odysseyalive/e2e-proof-mcp.git "$PW_DIR" \
+            || echo "[!] clone failed (retry: git clone https://github.com/odysseyalive/e2e-proof-mcp \"$PW_DIR\")"
+    else
+        echo "[!] git not found — cannot clone the krull-playwright build context."
+        echo "    Install git, then run: git clone https://github.com/odysseyalive/e2e-proof-mcp \"$PW_DIR\""
+    fi
+fi
+if [ -f "$PW_DIR/Dockerfile" ]; then
+    echo "[+] Build context ready ($PW_DIR/Dockerfile)"
+elif [ -d "$PW_DIR" ]; then
+    echo "[!] $PW_DIR has no Dockerfile — docker compose cannot build krull-playwright from it"
+    echo "    (the web broker's full-page reads depend on that container). Left untouched."
+fi
+
 # --- Check container is running ---
 if ! docker inspect --format='{{.State.Status}}' "$WEBUI_CONTAINER" 2>/dev/null | grep -q "running"; then
     echo "ERROR: $WEBUI_CONTAINER is not running."
@@ -180,6 +210,13 @@ install_function \
     "Auto Web Search" \
     "Automatically searches SearXNG and injects results into context" \
     "$FUNCTIONS_DIR/web_search.py" \
+    "filter"
+
+install_function \
+    "web_fetch" \
+    "Auto Web Fetch" \
+    "Fetches URLs pasted in the message through the SSE proxy and injects the rendered page content" \
+    "$FUNCTIONS_DIR/web_fetch.py" \
     "filter"
 
 install_function \
@@ -358,48 +395,54 @@ else
     echo "    chmod +x $LOCAL_BIN/krull-claude"
 fi
 
-# --- Ensure playwright-mcp MCP server (user-scope, one-time; never touch an existing install) ---
+# --- Ensure e2e-proof-mcp MCP server (user-scope, one-time; never touch an existing install) ---
 # Krull uses browser automation (web_fetch with citations, browser_* debugging,
-# session_login) via odysseyalive/playwright-mcp. Bootstrap it here ONLY when it
-# is not already present. "Present" = Claude has a playwright-mcp registration
-# whose target file actually exists on disk — the committed .mcp.json points at a
-# machine-specific path, so a bare registration is not proof of a working install.
+# session_login) via odysseyalive/e2e-proof-mcp (formerly playwright-mcp).
+# Bootstrap it here ONLY when it is not already present. "Present" = Claude has
+# an e2e-proof-mcp registration whose target file actually exists on disk — the
+# committed .mcp.json points at a machine-specific path, so a bare registration
+# is not proof of a working install. A machine still registered under the old
+# playwright-mcp name is not "present": e2e-proof-mcp's install.sh moves that
+# registration over to the new name.
 # Every fallible step below is guarded (|| echo) because setup.sh runs under
 # `set -e`; a partial failure here must not abort setup before the sentinel.
 echo ""
-echo "Checking playwright-mcp MCP server..."
-PW_TARGET="$(claude mcp get playwright-mcp 2>/dev/null | grep -oE '/[^[:space:]]+/dist/index\.js' | head -1)"
+echo "Checking e2e-proof-mcp MCP server..."
+PW_TARGET="$(claude mcp get e2e-proof-mcp 2>/dev/null | grep -oE '/[^[:space:]]+/dist/index\.js' | head -1)"
 if [ -n "$PW_TARGET" ] && [ -f "$PW_TARGET" ]; then
-    echo "[+] playwright-mcp already installed ($PW_TARGET) — leaving it untouched"
+    echo "[+] e2e-proof-mcp already installed ($PW_TARGET) — leaving it untouched"
 else
     PW_MISSING=""
     for c in git node npm claude; do
         command -v "$c" >/dev/null 2>&1 || PW_MISSING="$PW_MISSING $c"
     done
-    PW_DIR="$(dirname "$PROJECT_DIR")/playwright-mcp"
     if [ -n "$PW_MISSING" ]; then
-        echo "[!] Skipping playwright-mcp bootstrap — missing prerequisites:$PW_MISSING"
+        echo "[!] Skipping e2e-proof-mcp bootstrap — missing prerequisites:$PW_MISSING"
         echo "    Install them, then run:"
-        echo "      git clone https://github.com/odysseyalive/playwright-mcp \"$PW_DIR\" && ( cd \"$PW_DIR\" && ./install.sh )"
+        if [ -e "$PW_DIR/.git" ]; then
+            echo "      ( cd \"$PW_DIR\" && ./install.sh )"
+        else
+            echo "      git clone https://github.com/odysseyalive/e2e-proof-mcp \"$PW_DIR\" && ( cd \"$PW_DIR\" && ./install.sh )"
+        fi
     else
         if [ ! -e "$PW_DIR/.git" ]; then
-            echo "    Cloning odysseyalive/playwright-mcp -> $PW_DIR ..."
-            git clone https://github.com/odysseyalive/playwright-mcp.git "$PW_DIR" \
-                || echo "[!] clone failed — skipping playwright-mcp bootstrap (retry: git clone https://github.com/odysseyalive/playwright-mcp \"$PW_DIR\")"
+            echo "    Cloning odysseyalive/e2e-proof-mcp -> $PW_DIR ..."
+            git clone https://github.com/odysseyalive/e2e-proof-mcp.git "$PW_DIR" \
+                || echo "[!] clone failed — skipping e2e-proof-mcp bootstrap (retry: git clone https://github.com/odysseyalive/e2e-proof-mcp \"$PW_DIR\")"
         fi
         if [ -x "$PW_DIR/install.sh" ]; then
-            echo "    Installing playwright-mcp (builds, downloads Chromium ~170MB; may prompt for sudo for system libraries)..."
+            echo "    Installing e2e-proof-mcp (builds, downloads Chromium ~170MB; may prompt for sudo for system libraries)..."
             ( cd "$PW_DIR" && ./install.sh ) \
-                || echo "[!] playwright-mcp install did not complete — finish later: ( cd \"$PW_DIR\" && ./install.sh )"
+                || echo "[!] e2e-proof-mcp install did not complete — finish later: ( cd \"$PW_DIR\" && ./install.sh )"
         else
-            echo "[!] $PW_DIR/install.sh not found — skipping playwright-mcp bootstrap"
+            echo "[!] $PW_DIR/install.sh not found — skipping e2e-proof-mcp bootstrap"
         fi
     fi
 fi
 
 # --- Web-access broker backend ---
-# The krull-web-broker reaches playwright-mcp as the in-network krull-playwright
-# container (built from ../playwright-mcp, brought up by `docker compose`), so no
+# The krull-web-broker reaches e2e-proof-mcp as the in-network krull-playwright
+# container (built from ../e2e-proof-mcp, brought up by `docker compose`), so no
 # host instance and no ufw rule are needed. For OPTIONAL host-run headed CAPTCHA
 # solving instead, see scripts/web-broker-host.sh.
 
@@ -416,6 +459,7 @@ echo "    - Truth Guard (honesty rules)"
 echo "    - Current Date & Time"
 echo "    - Context Manager (auto-compaction)"
 echo "    - Auto Web Search (SearXNG)"
+echo "    - Auto Web Fetch (pasted links)"
 echo "    - Kiwix Knowledge Lookup"
 echo "    - Offline Map Search (Photon geocoding)"
 echo ""

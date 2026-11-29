@@ -44,7 +44,8 @@ services:
       # filter functions/web_search.py, which calls the krull-web-broker
       # (external-engine {query,count} -> [{link,title,snippet}] contract) at
       # http://krull-web-broker:8130/search. The broker routes intent to SearXNG
-      # + host playwright-mcp and returns honest markers on failure.
+      # + the krull-playwright (e2e-proof-mcp) container and returns honest
+      # markers on failure.
       #
       # The old ENABLE_RAG_WEB_SEARCH / RAG_WEB_SEARCH_ENGINE / SEARXNG_QUERY_URL
       # / RAG_WEB_LOADER_ENGINE vars were removed: the pinned open-webui:main
@@ -71,12 +72,13 @@ services:
       - SETGID
       - SETUID
 
-  # playwright-mcp as an in-network container (built from the sibling
-  # ../playwright-mcp repo, cloned by scripts/setup.sh). Runs the LOCAL trust
-  # tier over its no-auth loopback Streamable-HTTP transport, reachable by the
-  # broker as krull-playwright:8765 — CONTAINER-TO-CONTAINER, so no host INPUT
-  # boundary is crossed and NO ufw rule is needed. Its port is never published to
-  # a host interface. Headless: covers web search + image/video + full-page reads.
+  # e2e-proof-mcp (formerly playwright-mcp) as an in-network container (built
+  # from the sibling ../e2e-proof-mcp repo, cloned by scripts/setup.sh). Runs
+  # the LOCAL trust tier over its no-auth loopback Streamable-HTTP transport,
+  # reachable by the broker as krull-playwright:8765 — CONTAINER-TO-CONTAINER,
+  # so no host INPUT boundary is crossed and NO ufw rule is needed. Its port is
+  # never published to a host interface. Headless: covers web search +
+  # image/video + full-page reads.
   #
   # HEADED CAPTCHA handoff is the one thing a headless container cannot do (no
   # display to pop a window on). It degrades to an honest "unavailable" marker.
@@ -92,14 +94,14 @@ services:
   #  instance via scripts/web-broker-host.sh + the ufw allowance it prints.)
   playwright:
     build:
-      context: ../playwright-mcp
+      context: ../e2e-proof-mcp
     container_name: krull-playwright
     restart: "no"
     environment:
-      - PLAYWRIGHT_MCP_PUBLIC_URL=http://krull-playwright:8765
-      - PLAYWRIGHT_MCP_ALLOW_NOAUTH=1
-      - PLAYWRIGHT_MCP_PORT=8765
-      - PLAYWRIGHT_MCP_BIND=0.0.0.0
+      - E2E_PROOF_MCP_PUBLIC_URL=http://krull-playwright:8765
+      - E2E_PROOF_MCP_ALLOW_NOAUTH=1
+      - E2E_PROOF_MCP_PORT=8765
+      - E2E_PROOF_MCP_BIND=0.0.0.0
 
   # Deterministic web-access broker for the Open WebUI → Ollama chat path.
   # Speaks the OWUI `external` search/loader HTTP contracts (functions/web_search.py

@@ -120,9 +120,28 @@ def test_public_name_resolving_inside_is_refused():
     assert _refusal("http://127.0.0.1.nip.io/", resolve=nip) == markers.REASON_PRIVATE_HOST
 
 
-def test_unresolvable_name_is_left_to_the_fetch():
-    # The fetch then fails on its own and is reported with its real reason.
-    assert _refusal("https://does-not-exist.example/", resolve=_resolver({})) is None
+def test_unresolvable_name_is_refused():
+    # A lookup that fails here could succeed at the browser's own lookup and
+    # land inside, so a failed, erroring or slow lookup is refused, with its
+    # own reason rather than a private-host or bad-URL one.
+    async def timing_out(host):
+        raise asyncio.TimeoutError()
+
+    async def bad_label(host):
+        raise UnicodeError("label too long")
+
+    for resolve in (_resolver({}), timing_out, bad_label):
+        assert (
+            _refusal("https://does-not-exist.example/", resolve=resolve)
+            == markers.REASON_UNRESOLVABLE
+        ), resolve
+
+
+def test_load_refuses_unresolvable_name_before_fetch():
+    status, docs, fetched = _load({"urls": ["https://does-not-exist.example/", "https://example.com/a"]})
+    assert status == 200 and fetched == ["https://example.com/a"]
+    assert docs[0]["metadata"]["reason"] == markers.REASON_UNRESOLVABLE
+    assert "did not resolve" in docs[0]["page_content"]
 
 
 class _FakeRequest:
