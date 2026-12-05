@@ -31,10 +31,10 @@ services:
     depends_on:
       - ollama
     restart: "no"
-    # default for the rest of the stack; web-access to reach the web broker.
+    # default for the rest of the stack; web-internal to reach the web broker.
     networks:
       - default
-      - web-access
+      - web-internal
     ports:
       - "3000:8080"
     volumes:
@@ -69,10 +69,10 @@ services:
     restart: "no"
     volumes:
       - ./data/searxng/settings.yml:/etc/searxng/settings.yml:rw
-    # default for the sse-proxy; web-access for the web broker.
+    # default for the sse-proxy; web-internal for the web broker.
     networks:
       - default
-      - web-access
+      - web-internal
     cap_drop:
       - ALL
     cap_add:
@@ -89,11 +89,13 @@ services:
   # clones). No MCP endpoint exists on any network. Distinct from the Claude Code /
   # LiteLLM / sse-proxy path.
   #
-  # Network: the broker is ONLY on `web-access`, shared with SearXNG and Open WebUI,
-  # so a redirect inside its Chromium cannot reach Ollama, LiteLLM, kiwix or the
-  # proxy by name. This narrows the residual, it does not close it: the Docker host
-  # gateway, published host ports, 169.254.169.254 where routable, and SearXNG and
-  # Open WebUI themselves stay reachable.
+  # Network: the broker is ONLY on `web-internal` (internal: true, no route out),
+  # shared with egress-proxy, SearXNG and Open WebUI. Its one way to the internet
+  # is krull-egress-proxy, which checks every connection's RESOLVED address and
+  # refuses loopback, private, link-local/metadata, CGNAT and Docker ranges, so a
+  # redirect or DNS rebind cannot steer Chromium into them. Anything that ignores
+  # the proxy env fails closed. SearXNG (in NO_PROXY) and Open WebUI stay
+  # reachable directly on web-internal.
   #
   # HEADED CAPTCHA handoff needs a display; headless it degrades to an honest
   # "unavailable" marker. To enable inline solving on a Wayland host, add to this
@@ -117,11 +119,19 @@ services:
     init: true
     depends_on:
       - searxng
+      - egress-proxy
     restart: "no"
     networks:
-      - web-access
+      - web-internal
     environment:
       - SEARXNG_URL=http://krull-searxng:8080
+      # All outbound web traffic goes through krull-egress-proxy (see above).
+      - HTTP_PROXY=http://krull-egress-proxy:4750
+      - HTTPS_PROXY=http://krull-egress-proxy:4750
+      - http_proxy=http://krull-egress-proxy:4750
+      - https_proxy=http://krull-egress-proxy:4750
+      - NO_PROXY=krull-searxng,localhost,127.0.0.1
+      - no_proxy=krull-searxng,localhost,127.0.0.1
       - E2E_PROOF_MCP_ENTRY=/opt/e2e-proof-mcp/dist/index.js
       - BROKER_RESULT_COUNT=${BROKER_RESULT_COUNT:-5}
       # Headed CAPTCHA solving is off by default: the container has no display.
@@ -142,6 +152,27 @@ services:
     volumes:
       - ./data/web-broker/cache:/home/node/.cache
       - ./data/web-broker/config:/home/node/.config
+
+  # SSRF egress filter for krull-web-broker (stripe/smokescreen, pinned by
+  # digest). Resolves each destination itself, refuses it if the resolved
+  # address is in a denied range (egress-proxy/smokescreen.yaml), and dials the
+  # address it checked. No published port; config is read-only from the repo,
+  # no state, nothing under data/.
+  egress-proxy:
+    image: ghcr.io/stripe/smokescreen:v1.0.1@sha256:e62052a184ce5ef97c32b00a32583fc5376d4ca5d9ec941cf9a4566eef0556e8
+    container_name: krull-egress-proxy
+    restart: "no"
+    command: ["--config-file", "/config/smokescreen.yaml"]
+    networks:
+      - web-internal
+      - egress-out
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./egress-proxy:/config:ro
 
   sse-proxy:
     build: ./proxy
@@ -309,7 +340,16 @@ services:
           exec kiwix-serve --skipInvalid /data/*.zim --address=all --port=8080
         fi
 
-# The web broker's own network (see the web-broker comment). Not `internal`:
-# the broker's Chromium needs internet egress.
+# web-internal: the web broker's only network (see the web-broker comment).
+# internal: true gives it no route out. inhibit_ipv4 leaves the bridge's
+# host-side interface without an IPv4 address, so the broker cannot reach
+# services on the Docker host (published ports, host daemons) through the
+# bridge gateway either; containers on it still reach each other by name.
+# egress-out: krull-egress-proxy's own outbound network, shared with nothing
+# else in the stack.
 networks:
-  web-access:
+  web-internal:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.inhibit_ipv4: "true"
+  egress-out:

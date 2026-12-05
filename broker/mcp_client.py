@@ -76,6 +76,18 @@ _PASSTHROUGH_PREFIX = "E2E_PROOF_MCP_"
 # (../e2e-proof-mcp src/tools/web-fetch.ts canShowWindow), whatever the broker's
 # allow_solve says. Withholding the display keeps bulk deepening fast.
 _DISPLAY_PASSTHROUGH = ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR")
+# The egress proxy (compose sets these on web-broker). Every browser launch in
+# the child inherits the server's env (../e2e-proof-mcp src/stealth.ts
+# browserGlibcEnv returns undefined or a copy of process.env; browser.ts
+# launchStealthProfile/openRungContext/openSessionContext, upstream.ts
+# upstreamLaunch) and Playwright adds no --no-proxy-server, so Chromium reads
+# them. NO_PROXY is deliberately NOT passed: the browser needs no direct route
+# to any container (SearXNG is the broker's Python client's job, not the
+# page's), so everything but loopback, which Chromium always bypasses, goes
+# through the filter.
+_PROXY_PASSTHROUGH = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
+)
 
 
 class McpUnavailable(RuntimeError):
@@ -93,7 +105,7 @@ def child_env(environ, solve_enabled: bool) -> dict:
     env = {
         k: v
         for k, v in environ.items()
-        if v and (k in _PASSTHROUGH or k.startswith(_PASSTHROUGH_PREFIX))
+        if v and (k in _PASSTHROUGH or k in _PROXY_PASSTHROUGH or k.startswith(_PASSTHROUGH_PREFIX))
     }
     if solve_enabled:
         env.update({k: environ[k] for k in _DISPLAY_PASSTHROUGH if environ.get(k)})
@@ -104,17 +116,38 @@ def _session_name(url: str) -> str:
     return "broker-" + hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
 
 
+_FENCE_OPEN = "<untrusted-content"
+_FENCE_CLOSE = "</untrusted-content>"
+
+
 def _parse_web_fetch(result) -> dict:
-    """web_fetch returns one text content block holding a JSON object. Pull it
-    out defensively; raise McpUnavailable if the shape is not what we expect."""
+    """web_fetch returns one text block that is NOT one JSON document
+    (../e2e-proof-mcp src/tools/web-fetch.ts frameFetchResult): the server's
+    envelope as JSON (url, fetchStatus, error, ...), a newline, then the
+    page-derived fields (text, citation, errorDetail, ...) as JSON inside one
+    <untrusted-content ...> fence. Both halves are merged into one dict; the
+    envelope wins on a clash, since a page can influence only the fenced half.
+    A single JSON object (older servers, the test fake) is accepted as is.
+    Raises McpUnavailable if the shape is neither."""
     if getattr(result, "isError", False):
         text = _first_text(result)
         raise McpUnavailable(f"web_fetch error: {text[:200]}")
-    text = _first_text(result)
+    text = (_first_text(result) or "").strip()
     try:
-        return json.loads(text)
-    except (json.JSONDecodeError, TypeError) as e:
-        raise McpUnavailable(f"web_fetch returned non-JSON: {text[:120]}") from e
+        envelope, end = json.JSONDecoder().raw_decode(text)
+        rest = text[end:].strip()
+        if not isinstance(envelope, dict):
+            raise ValueError("envelope is not an object")
+        if not rest:
+            return envelope
+        if not rest.startswith(_FENCE_OPEN) or not rest.endswith(_FENCE_CLOSE):
+            raise ValueError("unexpected text after the envelope")
+        body = json.loads(rest[rest.index(">") + 1 : -len(_FENCE_CLOSE)])
+        if not isinstance(body, dict):
+            raise ValueError("fenced body is not an object")
+        return {**body, **envelope}
+    except (ValueError, TypeError) as e:  # JSONDecodeError is a ValueError
+        raise McpUnavailable(f"web_fetch returned an unexpected shape: {text[:120]!r}") from e
 
 
 def _first_text(result) -> str:

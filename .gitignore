@@ -36,7 +36,9 @@ data/.update-status
 data/aero-work/
 litellm/config.yaml
 
-# krull-web-broker runtime state (host playwright-mcp pidfile + log)
+# krull-web-broker state: the cache/ and config/ bind mounts (e2e-proof-mcp
+# browser profiles and saved sessions), plus the pidfile and log the retired
+# host playwright-mcp left behind
 data/web-broker/
 
 # Dev scratch at repo root: ad-hoc screenshots and playwright snapshot

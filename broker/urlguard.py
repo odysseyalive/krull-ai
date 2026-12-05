@@ -30,21 +30,33 @@ names resolving inside through. It was never a model for this guard. Change
 the two together: broker/tests/test_web_fetch_guard.py fails when their
 verdicts differ.
 
-Residual (stated, NOT covered): DNS rebinding between this check and the
-browser's own lookup, and redirects to a private host. Both can only be
-enforced at the browser, and nothing there enforces them now. e2e-proof-mcp
-removed its browser egress guard with its HTTP transport (upstream 0c93b2b:
-`assertEgressAllowed`/`installEgressGuard` are gone; src/egress.ts is only a
-private-range helper for its exfil guard), and the broker runs it as a stdio
-child (mcp_client.py). An env-gated stdio egress guard is a request to the
-upstream repo, not built yet.
+Where the redirect / DNS-rebind defence lives now: at the network, not here.
+This guard checks only the first URL. e2e-proof-mcp removed its browser egress
+guard with its HTTP transport (upstream 0c93b2b), so docker-compose.yml puts
+web-broker on an `internal: true` network whose only way out is
+krull-egress-proxy, which refuses private, loopback, link-local, CGNAT and
+docker-host addresses by the IP it actually connects to. Every hop of every
+redirect, and every rebound name, is judged there at connect time. The
+broker hands HTTP(S)_PROXY to its stdio child (mcp_client._PROXY_PASSTHROUGH)
+and withholds NO_PROXY, so the browser has no direct route to any container.
 
-What narrows it: docker-compose.yml puts the broker ONLY on the `web-access`
-network, shared with SearXNG and Open WebUI, so a redirect inside its
-Chromium cannot reach Ollama, LiteLLM, kiwix or the proxy by name. That only
-narrows the residual. A redirect or a rebound name can still reach the Docker
-host gateway, any published host port, 169.254.169.254 where it is routable,
-and SearXNG and Open WebUI themselves. This guard is not SSRF-complete.
+Residual (stated, NOT covered by the proxy): Chromium always sends loopback
+(127.0.0.0/8, ::1, localhost) direct, so a redirect can still reach the
+broker container's own listeners (this API on :8130). Non-proxied browser
+traffic such as WebRTC UDP is not filtered by the proxy; on an internal
+network it can reach the bridge gateway (the docker host) and other members of
+that network. The PDF fallback over Node (web-fetch.ts pdfBytes,
+context.request.get) ignores env proxies and so has no route out: it fails
+closed. With no proxy configured (a bare `python app.py` outside compose)
+none of the network defence applies and this guard is all there is.
+
+Lookups behind the proxy: a container attached only to an internal network
+cannot resolve public names (moby GHSA-mq39-4gv4-mvpx, CVE-2024-29018), so
+when an egress proxy is configured for the URL's scheme and the host is not
+in NO_PROXY, a FAILED lookup is left to the proxy (which resolves and filters
+by IP) instead of refused. A lookup that succeeds and lands inside is still
+refused. Without a proxy the rule is unchanged: unresolvable is refused.
+This guard is not SSRF-complete on its own.
 
 A refusal returns a markers.REASON_* so the caller emits an honest marker;
 this module never raises on bad input.
@@ -56,6 +68,7 @@ import logging
 import re
 import socket
 import urllib.parse
+import urllib.request
 
 import markers
 
@@ -149,6 +162,16 @@ def _static_refusal(url):
     return None, host
 
 
+def egress_proxy_configured(scheme: str = "", host: str = "") -> bool:
+    """True when the env routes this scheme (any of http/https when none is
+    given) through a proxy and `host` is not exempted by NO_PROXY."""
+    proxies = urllib.request.getproxies_environment()
+    schemes = (scheme,) if scheme else ("http", "https")
+    if not any(proxies.get(s) or proxies.get("all") for s in schemes):
+        return False
+    return not (host and urllib.request.proxy_bypass_environment(host, proxies))
+
+
 async def refusal(url, resolve=None):
     """Return a markers.REASON_* naming why `url` must not be fetched, or None
     when it may be. A name that resolves to ANY non-public address is refused.
@@ -162,6 +185,11 @@ async def refusal(url, resolve=None):
     try:
         addrs = await (resolve or _resolve)(host)
     except (OSError, asyncio.TimeoutError, UnicodeError) as e:
+        scheme = urllib.parse.urlsplit(url).scheme.lower()
+        if egress_proxy_configured(scheme, host):
+            # The proxy resolves it and filters by the IP it connects to.
+            log.info("urlguard: %s did not resolve here (%r) -> left to the egress proxy", host, e)
+            return None
         log.info("urlguard: %s did not resolve (%r) -> refused", host, e)
         return markers.REASON_UNRESOLVABLE
     for addr in addrs:

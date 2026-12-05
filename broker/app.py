@@ -217,15 +217,15 @@ async def handle_load(request: web.Request) -> web.Response:
         if host_down:
             # The stdio child could not be started or was lost (and restarted
             # once); don't retry it per remaining URL — one honest marker
-            # each, no wasted attempts.
-            docs.append(markers.unavailable_document(url, markers.REASON_ENGINE_ERROR))
+            # each, no wasted attempts. The page reader is down, not SearXNG.
+            docs.append(markers.unavailable_document(url, markers.REASON_FETCHER_UNAVAILABLE))
             continue
         try:
             page = await mcp.fetch_page(url)
         except McpUnavailable as e:
             log.warning("load: mcp unavailable for %s: %s (short-circuiting remaining)", url, e)
             host_down = True
-            docs.append(markers.unavailable_document(url, markers.REASON_ENGINE_ERROR))
+            docs.append(markers.unavailable_document(url, markers.REASON_FETCHER_UNAVAILABLE))
             continue
         status = page["fetch_status"]
         if status == "ok" and page["text"]:
@@ -258,6 +258,15 @@ def _shown(url) -> str:
 
 
 def _load_reason(status: str, solve_attempted: bool = False) -> str:
+    reason = _page_reason(status, solve_attempted)
+    # Behind the egress proxy a 'blocked' may be the proxy refusing the
+    # connection, which the status alone cannot tell from the site.
+    if reason == markers.REASON_BLOCKED and urlguard.egress_proxy_configured():
+        return markers.REASON_BLOCKED_OR_EGRESS
+    return reason
+
+
+def _page_reason(status: str, solve_attempted: bool) -> str:
     # A wall that survived a real headed solve attempt is honestly "CAPTCHA not
     # solved in time", distinct from one that was never offered a solve.
     if solve_attempted and status in ("blocked", "consent-wall"):
@@ -271,7 +280,13 @@ def _load_reason(status: str, solve_attempted: bool = False) -> str:
         # web_fetch opened a window on the host's screen for a person to clear
         # the wall and stopped waiting; the page is readable once they do.
         "awaiting-human": markers.REASON_AWAITING_HUMAN,
-    }.get(status, markers.REASON_ENGINE_ERROR)
+        # The page load failed; the search engine had no part in it.
+        "unreachable": markers.REASON_PAGE_UNREACHABLE,
+        "404": markers.REASON_PAGE_NOT_FOUND,
+        "error-page": markers.REASON_PAGE_ERROR,
+        "parked": markers.REASON_PAGE_PARKED,
+        "internal-error": markers.REASON_FETCHER_ERROR,
+    }.get(status, markers.REASON_PAGE_UNREADABLE)
 
 
 async def handle_health(request: web.Request) -> web.Response:

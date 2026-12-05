@@ -33,6 +33,30 @@ write_status() {
         "$phase" "$(date -Iseconds)" "$escaped" > "$STATUS"
 }
 
+# Compose resolves every relative path in the compose files (the ./data
+# binds, the build contexts) against its project directory and hands the
+# result to the HOST's docker daemon. Run from /workspace, the daemon would
+# bind /workspace/data/... on the host (empty folders, not the user's data)
+# under a project named "workspace". So compose must run from the host's own
+# path to the repo, with the host's project name. Both are in the labels
+# compose put on this container at the host's `up`; watch.sh never recreates
+# itself, so they always come from the host. The host path does not exist in
+# this container, so link it to /workspace. Sets HOST_DIR and exports
+# COMPOSE_PROJECT_NAME (setup.sh's own compose call inherits it). Returns 1,
+# and compose must not run, if a label is missing or the path is not the repo.
+use_host_project() {
+    local label='{{ index .Config.Labels "com.docker.compose.project.working_dir" }}'
+    HOST_DIR=$(docker inspect --format "$label" krull-updater 2>/dev/null) || return 1
+    label='{{ index .Config.Labels "com.docker.compose.project" }}'
+    COMPOSE_PROJECT_NAME=$(docker inspect --format "$label" krull-updater 2>/dev/null) || return 1
+    [ -n "$HOST_DIR" ] && [ -n "$COMPOSE_PROJECT_NAME" ] || return 1
+    export COMPOSE_PROJECT_NAME
+    if [ ! -e "$HOST_DIR" ]; then
+        mkdir -p "$(dirname "$HOST_DIR")" && ln -s "$REPO" "$HOST_DIR" || return 1
+    fi
+    [ "$(cd "$HOST_DIR" && pwd -P)" = "$(cd "$REPO" && pwd -P)" ]
+}
+
 run_update() {
     : > "$LOG"
     write_status "running" "Starting update"
@@ -69,6 +93,14 @@ run_update() {
             echo "[$(date -Iseconds)] Local HEAD already contains FETCH_HEAD. Nothing to do."
             return 0
         fi
+
+        # Resolve the host project before touching the tree, so a failure
+        # here changes nothing.
+        if ! use_host_project; then
+            write_status "failed" "Cannot find the host path or project name of the Krull stack in krull-updater's labels. Run ./krull update on the host."
+            return 1
+        fi
+        echo "[$(date -Iseconds)] Compose project: $COMPOSE_PROJECT_NAME at $HOST_DIR"
 
         # There ARE new commits to apply. Now the dirty check matters
         # because a fast-forward merge would have to touch the working
@@ -110,17 +142,20 @@ run_update() {
         # excluding by name in case future compose files reorder things.
         # krull-web-broker's image is built with ../e2e-proof-mcp as a named
         # build context. The docker CLI reads build contexts from THIS
-        # container's filesystem, where the repo is /workspace and that path
-        # is /e2e-proof-mcp, which is not mounted here, so building it would
-        # fail the whole run. Skip it, and say so: `./krull update` on the
-        # host rebuilds it.
+        # container's filesystem, where that path sits beside the $HOST_DIR
+        # link and is not mounted, so building it would fail the whole run.
+        # Skip it, and say so: `./krull update` on the host rebuilds it.
         local skip='krull-updater'
-        if [ ! -f "$REPO/../e2e-proof-mcp/package.json" ]; then
+        if [ ! -f "$HOST_DIR/../e2e-proof-mcp/package.json" ]; then
             skip='krull-updater|web-broker'
             echo "[$(date -Iseconds)] Skipping web-broker: its build input ../e2e-proof-mcp is not visible inside the updater container. Rebuild it on the host with ./krull update."
         fi
+        cd "$HOST_DIR" || {
+            write_status "failed" "Cannot cd to $HOST_DIR"
+            return 1
+        }
         local services
-        services=$(docker compose config --services | grep -vxE "$skip" | tr '\n' ' ')
+        services=$(docker compose --project-directory "$HOST_DIR" config --services | grep -vxE "$skip" | tr '\n' ' ')
         if [ -z "$services" ]; then
             write_status "failed" "docker compose returned no services"
             return 1
@@ -128,14 +163,26 @@ run_update() {
 
         echo "[$(date -Iseconds)] Rebuilding: $services"
         # shellcheck disable=SC2086
-        if ! docker compose up -d --build $services; then
+        if ! docker compose --project-directory "$HOST_DIR" up -d --build $services; then
             write_status "failed" "docker compose up failed"
             return 1
         fi
 
+        # A skipped web-broker keeps its old container, which may still sit on
+        # a network with a route out. Recreate it from its existing image so it
+        # picks up the current networks and proxy env (no build, no pull). Not
+        # fatal: with no image yet, the host's ./krull update builds it.
+        if [ "$skip" != 'krull-updater' ]; then
+            echo "[$(date -Iseconds)] Re-attaching web-broker to its current networks from its existing image"
+            docker compose --project-directory "$HOST_DIR" up -d --no-build --pull never web-broker \
+                || echo "[$(date -Iseconds)] web-broker not recreated; run ./krull update on the host."
+        fi
+
         write_status "running" "Running setup"
         echo "[$(date -Iseconds)] Running setup.sh"
-        if ! bash "$REPO/scripts/setup.sh"; then
+        # From $HOST_DIR, so setup.sh's PROJECT_DIR (and its compose call)
+        # is the host path too.
+        if ! bash "$HOST_DIR/scripts/setup.sh"; then
             write_status "failed" "setup.sh failed"
             return 1
         fi

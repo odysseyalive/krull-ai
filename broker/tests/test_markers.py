@@ -41,6 +41,14 @@ def test_distinct_reasons_render_distinctly():
         markers.REASON_BAD_URL,
         markers.REASON_UNRESOLVABLE,
         markers.REASON_OVER_LIMIT,
+        markers.REASON_AWAITING_HUMAN,
+        markers.REASON_PAGE_UNREACHABLE,
+        markers.REASON_PAGE_NOT_FOUND,
+        markers.REASON_PAGE_ERROR,
+        markers.REASON_PAGE_PARKED,
+        markers.REASON_FETCHER_ERROR,
+        markers.REASON_FETCHER_UNAVAILABLE,
+        markers.REASON_PAGE_UNREADABLE,
     ]
     snippets = {markers.unavailable_search("q", r)[0]["snippet"] for r in reasons}
     # Every reason produces a distinct snippet — no collapsing into one generic string.

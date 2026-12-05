@@ -1,0 +1,37 @@
+# krull-egress-proxy (stripe/smokescreen): the krull-web-broker's ONLY route
+# to the internet. The broker sits on the `web-internal` network
+# (internal: true), so its Chromium has no route out except through here.
+#
+# Smokescreen resolves each destination itself, checks the RESOLVED address
+# against the rules below, and dials that same address, per connection. A
+# redirect is a new request through the proxy and a DNS rebind cannot swap the
+# address between check and connect, so both are covered.
+#
+# Built-in denials (smokescreen v1.0.1 ip_policy.go): loopback, link-local
+# (169.254/16, fe80::/10), unspecified, multicast, RFC1918 + fc00::/7
+# (IsPrivate), CGNAT 100.64/10, IPv6 that embeds IPv4, and the proxy's own
+# addresses. The list below restates those and adds 0/8 and the other
+# non-routable IPv4 blocks, so the intent does not depend on upstream defaults.
+# 172.16/12 and 192.168/16 cover Docker's default bridge address pools; a
+# daemon with custom `default-address-pools` outside them needs its ranges
+# added here.
+#
+# No ACL file: every public destination is allowed. Changing this file needs a
+# container restart (docker compose up -d --force-recreate egress-proxy).
+ip: 0.0.0.0
+port: 4750
+deny_ranges:
+  - 0.0.0.0/8
+  - 10.0.0.0/8
+  - 100.64.0.0/10
+  - 127.0.0.0/8
+  - 169.254.0.0/16
+  - 172.16.0.0/12
+  - 192.0.0.0/24
+  - 192.168.0.0/16
+  - 198.18.0.0/15
+  - 224.0.0.0/4
+  - 240.0.0.0/4
+  - ::1/128
+  - fc00::/7
+  - fe80::/10

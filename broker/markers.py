@@ -18,10 +18,22 @@ The search-result shape is the external-engine contract: {link, title, snippet}.
 REASON_NO_RESULTS = "returned no results"
 REASON_NO_CONTENT = "loaded but had no readable content"
 REASON_RATE_LIMITED = "was rate-limited by the search backend"
+# SearXNG itself failed. Search-side only: a page that could not be loaded
+# says what happened to the page (the REASON_PAGE_* / fetcher reasons below).
 REASON_ENGINE_ERROR = "failed because the search engine could not be reached"
 REASON_TIMED_OUT = "timed out before any results came back"
 REASON_CAPTCHA_UNSOLVED = "hit a CAPTCHA / bot wall that was not solved in time"
 REASON_BLOCKED = "was blocked by the target site"
+# fetchStatus 'blocked' while the broker's browser goes out through the egress
+# proxy (krull-egress-proxy). A proxy refusal reaches web_fetch either as an
+# HTTP 403 (plain http; extract.ts maps 403 to 'blocked') or as
+# net::ERR_TUNNEL_CONNECTION_FAILED (https CONNECT refused; not in
+# web-fetch.ts UNREACHABLE_NET_ERRORS, so 'blocked'). The status cannot tell
+# that from a site's own refusal, so the marker names both.
+REASON_BLOCKED_OR_EGRESS = (
+    "was refused, either by the target site or by this stack's outbound network "
+    "filter, which refuses private, loopback and internal addresses"
+)
 REASON_LOGIN_WALL = "requires a login the stack does not have"
 REASON_PAYWALL = "is behind a paywall"
 # web_fetch met a bot wall, opened a window on the host's screen for a person
@@ -41,6 +53,31 @@ REASON_BAD_URL = "is not a valid public http(s) URL"
 # timeout). Refused rather than left to the fetch: a lookup that fails at the
 # guard can succeed at the fetcher and land inside.
 REASON_UNRESOLVABLE = "did not resolve to an address (the name lookup failed or timed out)"
+# Page-load outcomes, one per web_fetch fetchStatus (../e2e-proof-mcp
+# src/extract.ts FetchStatus). Each names what happened to the page; the
+# search engine had no part in it. Mapped from the status alone, never from
+# page text or errorDetail, which a page can influence.
+REASON_PAGE_UNREACHABLE = (
+    "could not be reached (the host did not answer, or the network or DNS failed)"
+)
+REASON_PAGE_NOT_FOUND = "returned HTTP 404 Not Found (no page exists at that address)"
+# fetchStatus 'error-page' is either an HTTP 4xx other than 404 or a page with
+# next to no readable text; the status alone cannot tell which, so say both.
+REASON_PAGE_ERROR = (
+    "returned an error page instead of the content (an HTTP error status, or a page "
+    "with next to no readable text)"
+)
+REASON_PAGE_PARKED = "is a parked domain with no real content"
+# The broker's own page reader failed, not the site and not the search engine.
+REASON_FETCHER_ERROR = (
+    "failed inside the broker's page reader (a fault in the reader; the site refused nothing)"
+)
+REASON_FETCHER_UNAVAILABLE = (
+    "could not be read because the broker's page reader is not running or stopped answering"
+)
+# A fetchStatus this broker does not know. Fixed wording: the raw status is
+# logged, never spliced into the injected marker.
+REASON_PAGE_UNREADABLE = "could not be read (the page reader gave an unrecognised result)"
 REASON_OVER_LIMIT = (
     "was skipped because the request asked for more pages than the broker reads at once"
 )
