@@ -108,8 +108,19 @@ run_update() {
         # itself it'll kill the process running this script and the
         # update will hang. Listing services explicitly is safer than
         # excluding by name in case future compose files reorder things.
+        # krull-web-broker's image is built with ../e2e-proof-mcp as a named
+        # build context. The docker CLI reads build contexts from THIS
+        # container's filesystem, where the repo is /workspace and that path
+        # is /e2e-proof-mcp, which is not mounted here, so building it would
+        # fail the whole run. Skip it, and say so: `./krull update` on the
+        # host rebuilds it.
+        local skip='krull-updater'
+        if [ ! -f "$REPO/../e2e-proof-mcp/package.json" ]; then
+            skip='krull-updater|web-broker'
+            echo "[$(date -Iseconds)] Skipping web-broker: its build input ../e2e-proof-mcp is not visible inside the updater container. Rebuild it on the host with ./krull update."
+        fi
         local services
-        services=$(docker compose config --services | grep -vx 'krull-updater' | tr '\n' ' ')
+        services=$(docker compose config --services | grep -vxE "$skip" | tr '\n' ' ')
         if [ -z "$services" ]; then
             write_status "failed" "docker compose returned no services"
             return 1

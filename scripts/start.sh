@@ -292,6 +292,15 @@ fi
 echo "[+] Model: $OLLAMA_MODEL (context: $OLLAMA_NUM_CTX)"
 sedi "s|model: openai/[^ ]*|model: openai/$OLLAMA_MODEL|g" "$PROJECT_DIR/litellm/config.yaml"
 
+# The web broker's image is built from the sibling ../e2e-proof-mcp checkout.
+# Ensure it BEFORE compose, so a fresh machine's first build has it (setup.sh
+# only runs after the stack is up).
+# shellcheck source=lib/e2e-proof-mcp.sh
+source "$SCRIPT_DIR/lib/e2e-proof-mcp.sh"
+echo ""
+ensure_e2e_proof_mcp "$PROJECT_DIR"
+ensure_web_broker_state "$PROJECT_DIR"
+
 echo ""
 echo "Starting services..."
 docker compose $COMPOSE_FILES up -d
@@ -327,9 +336,9 @@ if $IS_MACOS; then
     else
         echo "[-] ollama (native): not running — start with 'ollama serve'"
     fi
-    SERVICES="krull-webui krull-searxng krull-playwright krull-web-broker krull-litellm krull-tileserver krull-photon krull-kiwix"
+    SERVICES="krull-webui krull-searxng krull-web-broker krull-litellm krull-tileserver krull-photon krull-kiwix"
 else
-    SERVICES="krull-ollama krull-webui krull-searxng krull-playwright krull-web-broker krull-litellm krull-tileserver krull-photon krull-kiwix"
+    SERVICES="krull-ollama krull-webui krull-searxng krull-web-broker krull-litellm krull-tileserver krull-photon krull-kiwix"
 fi
 for svc in $SERVICES; do
     STATUS=$(docker inspect --format='{{.State.Status}}' "$svc" 2>/dev/null || echo "not found")

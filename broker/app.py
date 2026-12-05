@@ -31,7 +31,8 @@ from aiohttp import web
 import markers
 import router
 import urlguard
-from mcp_client import McpUnavailable, PlaywrightMcp
+import mcp_client
+from mcp_client import E2EProofMcp, McpUnavailable
 from searxng import SearxngError, search as searxng_search
 
 logging.basicConfig(
@@ -44,7 +45,10 @@ log = logging.getLogger("broker")
 def _cfg():
     return {
         "searxng_url": os.environ.get("SEARXNG_URL", "http://krull-searxng:8080"),
-        "mcp_url": os.environ.get("PLAYWRIGHT_MCP_URL", "http://host.docker.internal:8765/mcp"),
+        # The e2e-proof-mcp server the broker runs as its stdio child
+        # (mcp_client.py). Replaces the old HTTP URL setting: upstream is
+        # stdio-only since 0c93b2b.
+        "mcp_entry": os.environ.get("E2E_PROOF_MCP_ENTRY", mcp_client.DEFAULT_ENTRY),
         "default_count": int(os.environ.get("BROKER_RESULT_COUNT", "5")),
         "solve_enabled": os.environ.get("BROKER_SOLVE_ENABLED", "true").lower() == "true",
         "solve_timeout_ms": int(os.environ.get("BROKER_SOLVE_TIMEOUT_MS", "90000")),
@@ -77,15 +81,17 @@ def _authorized(request: web.Request, cfg: dict) -> bool:
     )
 
 
-def _mcp(cfg: dict) -> PlaywrightMcp:
-    return PlaywrightMcp(
-        cfg["mcp_url"],
-        solve_enabled=cfg["solve_enabled"],
-        solve_timeout_ms=cfg["solve_timeout_ms"],
-    )
+# The one stdio client, created in make_app() and kept on the Application.
+MCP_KEY = web.AppKey("mcp", E2EProofMcp)
 
 
-async def _deepen(cfg: dict, results: list) -> list:
+def _mcp(request) -> E2EProofMcp:
+    """The app-level e2e-proof-mcp client for this request. Every call site
+    goes through here with one positional argument (the tests replace it)."""
+    return request.app[MCP_KEY]
+
+
+async def _deepen(cfg: dict, results: list, request=None) -> list:
     """EXHAUSTIVE: replace the top results' thin SearXNG snippets with real
     fetched page text. Per-URL failures are non-fatal — the original snippet is
     kept, with an honest note when a page could not be read.
@@ -93,8 +99,14 @@ async def _deepen(cfg: dict, results: list) -> list:
     Bulk enrichment never opens headed CAPTCHA-solve windows (allow_solve=False):
     a chat turn must not block on N sequential 90s human-solve prompts. Inline
     solving is reserved for explicit /load. A walled page here just keeps its
-    snippet."""
-    mcp = _mcp(cfg)
+    snippet. Caveat: with BROKER_SOLVE_ENABLED=true the child is given the
+    host display, and upstream web_fetch then opens its own window and waits
+    up to 90s on a walled page whatever allow_solve says (mcp_client
+    _DISPLAY_PASSTHROUGH); with solving off (the compose default) it cannot.
+
+    `request` carries the app-level MCP client (`_mcp(request)`); handle_search
+    always passes it."""
+    mcp = _mcp(request)
     for r in results[: cfg["exhaustive_fetch"]]:
         url = r.get("link")
         if not url:
@@ -166,7 +178,7 @@ async def handle_search(request: web.Request) -> web.Response:
         return web.json_response(markers.unavailable_search(query, markers.REASON_NO_RESULTS))
 
     if intent == router.EXHAUSTIVE:
-        results = await _deepen(cfg, results)
+        results = await _deepen(cfg, results, request)
 
     return web.json_response(results[:count])
 
@@ -189,7 +201,7 @@ async def handle_load(request: web.Request) -> web.Response:
     cap = cfg["max_load_urls"]
     log.info("load: %d url(s) (cap %d)", len(urls), cap)
 
-    mcp = _mcp(cfg)
+    mcp = _mcp(request)
     docs = []
     host_down = False
     overflow = urls[cap:]
@@ -203,8 +215,9 @@ async def handle_load(request: web.Request) -> web.Response:
             docs.append(markers.unavailable_document(_shown(url), refused))
             continue
         if host_down:
-            # The host instance is unreachable; don't reopen a fresh MCP session
-            # per remaining URL — one honest marker each, no wasted attempts.
+            # The stdio child could not be started or was lost (and restarted
+            # once); don't retry it per remaining URL — one honest marker
+            # each, no wasted attempts.
             docs.append(markers.unavailable_document(url, markers.REASON_ENGINE_ERROR))
             continue
         try:
@@ -255,12 +268,15 @@ def _load_reason(status: str, solve_attempted: bool = False) -> str:
         "paywall": markers.REASON_PAYWALL,
         "blocked": markers.REASON_BLOCKED,
         "consent-wall": markers.REASON_BLOCKED,
+        # web_fetch opened a window on the host's screen for a person to clear
+        # the wall and stopped waiting; the page is readable once they do.
+        "awaiting-human": markers.REASON_AWAITING_HUMAN,
     }.get(status, markers.REASON_ENGINE_ERROR)
 
 
 async def handle_health(request: web.Request) -> web.Response:
     cfg = _cfg()
-    mcp_status = await _mcp(cfg).probe()
+    mcp_status = await _mcp(request).probe()
     return web.json_response(
         {
             "status": "ok",
@@ -271,8 +287,24 @@ async def handle_health(request: web.Request) -> web.Response:
     )
 
 
+async def _mcp_lifecycle(app: web.Application):
+    """Spawn the stdio child at startup (never raises, never waits for it) and
+    stop it, waiting for it to exit, at shutdown."""
+    client = app[MCP_KEY]
+    await client.start()
+    yield
+    await client.close()
+
+
 def make_app() -> web.Application:
+    cfg = _cfg()
     app = web.Application()
+    app[MCP_KEY] = E2EProofMcp(
+        cfg["mcp_entry"],
+        solve_enabled=cfg["solve_enabled"],
+        solve_timeout_ms=cfg["solve_timeout_ms"],
+    )
+    app.cleanup_ctx.append(_mcp_lifecycle)
     app.router.add_post("/search", handle_search)
     app.router.add_post("/load", handle_load)
     app.router.add_get("/health", handle_health)

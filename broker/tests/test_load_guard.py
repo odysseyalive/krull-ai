@@ -1,28 +1,20 @@
 """Tests for the /load SSRF guard (urlguard.py), the /load URL cap and the
 constant-time bearer check in app.py. Offline: DNS is replaced by a fake
-resolver and playwright-mcp by a recording stub, so nothing leaves the host."""
+resolver and e2e-proof-mcp by a recording stub, so nothing leaves the host."""
 
 import asyncio
 import json
 import os
 import sys
-import types
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 # The host running these tests may not have the `mcp` SDK (it is a container
-# dependency). app.py only needs the two names mcp_client imports from it, and
-# every test below replaces the MCP client with a stub, so a placeholder module
-# is enough to import app.py. A real install is used untouched when present.
-try:
-    import mcp.client.streamable_http  # noqa: F401
-except ImportError:
-    _mcp = types.ModuleType("mcp")
-    _mcp.ClientSession = object
-    _client = types.ModuleType("mcp.client")
-    _sh = types.ModuleType("mcp.client.streamable_http")
-    _sh.streamablehttp_client = None
-    sys.modules.update({"mcp": _mcp, "mcp.client": _client, "mcp.client.streamable_http": _sh})
+# dependency). _mcp_stub puts placeholder `mcp.client.stdio` modules in place
+# when it is missing (every test below replaces the MCP client with a stub), and
+# leaves a real install untouched.
+sys.path.insert(0, os.path.dirname(__file__))
+import _mcp_stub  # noqa: E402,F401
 
 import app  # noqa: E402
 import markers  # noqa: E402

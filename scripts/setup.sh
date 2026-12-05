@@ -12,35 +12,18 @@ WEBUI_INTERNAL="http://localhost:8080"
 echo "Krull AI — Setup"
 echo ""
 
-# --- Ensure the krull-playwright build context (../e2e-proof-mcp) ---
-# docker-compose.yml builds the krull-playwright container from the sibling
-# checkout ../e2e-proof-mcp (a fixed path; compose honours no override). That
-# need is independent of where Claude registers the e2e-proof-mcp MCP server,
-# which may be a different install, so the folder is ensured here on its own.
-# An existing folder is never touched; only an absent one is cloned. Inside a
-# container (the krull-updater runs this at /workspace) the parent is not the
-# host's lab folder, so nothing is cloned there.
+# --- Ensure the web broker's build input (../e2e-proof-mcp) ---
+# docker-compose.yml builds krull-web-broker with the sibling checkout
+# ../e2e-proof-mcp as a named build context; the broker runs that server
+# inside its own container over stdio. That need is independent of where
+# Claude registers the e2e-proof-mcp MCP server, which may be a different
+# install, so the folder is ensured here on its own. start.sh and update.sh
+# run the same helper before compose builds; here it only reports.
 PW_DIR="$(dirname "$PROJECT_DIR")/e2e-proof-mcp"
+# shellcheck source=lib/e2e-proof-mcp.sh
+source "$SCRIPT_DIR/lib/e2e-proof-mcp.sh"
 echo ""
-echo "Checking krull-playwright build context ($PW_DIR)..."
-if [ -f /.dockerenv ]; then
-    echo "    Running inside a container — the build context lives on the host; not checked here."
-elif [ ! -e "$PW_DIR" ]; then
-    if command -v git >/dev/null 2>&1; then
-        echo "    Cloning odysseyalive/e2e-proof-mcp -> $PW_DIR ..."
-        git clone https://github.com/odysseyalive/e2e-proof-mcp.git "$PW_DIR" \
-            || echo "[!] clone failed (retry: git clone https://github.com/odysseyalive/e2e-proof-mcp \"$PW_DIR\")"
-    else
-        echo "[!] git not found — cannot clone the krull-playwright build context."
-        echo "    Install git, then run: git clone https://github.com/odysseyalive/e2e-proof-mcp \"$PW_DIR\""
-    fi
-fi
-if [ -f "$PW_DIR/Dockerfile" ]; then
-    echo "[+] Build context ready ($PW_DIR/Dockerfile)"
-elif [ -d "$PW_DIR" ]; then
-    echo "[!] $PW_DIR has no Dockerfile — docker compose cannot build krull-playwright from it"
-    echo "    (the web broker's full-page reads depend on that container). Left untouched."
-fi
+ensure_e2e_proof_mcp "$PROJECT_DIR"
 
 # --- Check container is running ---
 if ! docker inspect --format='{{.State.Status}}' "$WEBUI_CONTAINER" 2>/dev/null | grep -q "running"; then
@@ -441,10 +424,11 @@ else
 fi
 
 # --- Web-access broker backend ---
-# The krull-web-broker reaches e2e-proof-mcp as the in-network krull-playwright
-# container (built from ../e2e-proof-mcp, brought up by `docker compose`), so no
-# host instance and no ufw rule are needed. For OPTIONAL host-run headed CAPTCHA
-# solving instead, see scripts/web-broker-host.sh.
+# The krull-web-broker runs e2e-proof-mcp inside its own container as a stdio
+# child (built from ../e2e-proof-mcp into the broker image by `docker compose`),
+# so there is no MCP endpoint on any network, no host instance and no ufw rule.
+# Headed CAPTCHA solving is off by default; docker-compose.yml's web-broker
+# comment shows the Wayland mount that enables it.
 
 # --- Sentinel: mark setup complete so start.sh won't re-run it on every boot ---
 mkdir -p "$PROJECT_DIR/data"

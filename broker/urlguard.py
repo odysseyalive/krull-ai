@@ -8,7 +8,7 @@ caller could point the headless browser at krull-ollama, krull-webui, the
 docker host (host.docker.internal) or cloud metadata (169.254.169.254) and get
 the response read back as "page content".
 
-Mechanism follows ../e2e-proof-mcp src/egress.ts `assertEgressAllowed`: refuse
+Mechanism (once modelled on e2e-proof-mcp's removed `assertEgressAllowed`): refuse
 the .localhost / .internal / .local suffixes, check IP literals against the
 private / loopback / link-local / CGNAT ranges, and resolve DNS names so a
 public-looking name that points inside is refused too. A host with no dot (a
@@ -30,11 +30,21 @@ names resolving inside through. It was never a model for this guard. Change
 the two together: broker/tests/test_web_fetch_guard.py fails when their
 verdicts differ.
 
-Residual (stated, not covered here): DNS rebinding between this check and the
+Residual (stated, NOT covered): DNS rebinding between this check and the
 browser's own lookup, and redirects to a private host. Both can only be
-enforced at the browser, which krull-playwright does when its egress guard is
-on (E2E_PROOF_MCP_PUBLIC_URL set, or the older PLAYWRIGHT_MCP_PUBLIC_URL; see
-../e2e-proof-mcp src/egress.ts and src/env.ts).
+enforced at the browser, and nothing there enforces them now. e2e-proof-mcp
+removed its browser egress guard with its HTTP transport (upstream 0c93b2b:
+`assertEgressAllowed`/`installEgressGuard` are gone; src/egress.ts is only a
+private-range helper for its exfil guard), and the broker runs it as a stdio
+child (mcp_client.py). An env-gated stdio egress guard is a request to the
+upstream repo, not built yet.
+
+What narrows it: docker-compose.yml puts the broker ONLY on the `web-access`
+network, shared with SearXNG and Open WebUI, so a redirect inside its
+Chromium cannot reach Ollama, LiteLLM, kiwix or the proxy by name. That only
+narrows the residual. A redirect or a rebound name can still reach the Docker
+host gateway, any published host port, 169.254.169.254 where it is routable,
+and SearXNG and Open WebUI themselves. This guard is not SSRF-complete.
 
 A refusal returns a markers.REASON_* so the caller emits an honest marker;
 this module never raises on bad input.

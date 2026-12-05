@@ -31,6 +31,10 @@ services:
     depends_on:
       - ollama
     restart: "no"
+    # default for the rest of the stack; web-access to reach the web broker.
+    networks:
+      - default
+      - web-access
     ports:
       - "3000:8080"
     volumes:
@@ -44,7 +48,7 @@ services:
       # filter functions/web_search.py, which calls the krull-web-broker
       # (external-engine {query,count} -> [{link,title,snippet}] contract) at
       # http://krull-web-broker:8130/search. The broker routes intent to SearXNG
-      # + the krull-playwright (e2e-proof-mcp) container and returns honest
+      # + the e2e-proof-mcp it runs inside its own container, and returns honest
       # markers on failure.
       #
       # The old ENABLE_RAG_WEB_SEARCH / RAG_WEB_SEARCH_ENGINE / SEARXNG_QUERY_URL
@@ -65,6 +69,10 @@ services:
     restart: "no"
     volumes:
       - ./data/searxng/settings.yml:/etc/searxng/settings.yml:rw
+    # default for the sse-proxy; web-access for the web broker.
+    networks:
+      - default
+      - web-access
     cap_drop:
       - ALL
     cap_add:
@@ -72,59 +80,68 @@ services:
       - SETGID
       - SETUID
 
-  # e2e-proof-mcp (formerly playwright-mcp) as an in-network container (built
-  # from the sibling ../e2e-proof-mcp repo, cloned by scripts/setup.sh). Runs
-  # the LOCAL trust tier over its no-auth loopback Streamable-HTTP transport,
-  # reachable by the broker as krull-playwright:8765 — CONTAINER-TO-CONTAINER,
-  # so no host INPUT boundary is crossed and NO ufw rule is needed. Its port is
-  # never published to a host interface. Headless: covers web search +
-  # image/video + full-page reads.
+  # Deterministic web-access broker for the Open WebUI → Ollama chat path.
+  # Speaks the OWUI `external` search/loader HTTP contracts (functions/web_search.py
+  # calls /search); routes intent to SearXNG (text/image/video) and, for full-page
+  # reads, to e2e-proof-mcp, which the broker runs INSIDE this container as one
+  # long-lived stdio child (node /opt/e2e-proof-mcp/dist/index.js, built into the
+  # image from the sibling ../e2e-proof-mcp checkout that scripts/lib/e2e-proof-mcp.sh
+  # clones). No MCP endpoint exists on any network. Distinct from the Claude Code /
+  # LiteLLM / sse-proxy path.
   #
-  # HEADED CAPTCHA handoff is the one thing a headless container cannot do (no
-  # display to pop a window on). It degrades to an honest "unavailable" marker.
-  # To enable inline solving on a Wayland host, mount the compositor socket and
-  # flip BROKER_SOLVE_ENABLED=true on the broker below:
+  # Network: the broker is ONLY on `web-access`, shared with SearXNG and Open WebUI,
+  # so a redirect inside its Chromium cannot reach Ollama, LiteLLM, kiwix or the
+  # proxy by name. This narrows the residual, it does not close it: the Docker host
+  # gateway, published host ports, 169.254.169.254 where routable, and SearXNG and
+  # Open WebUI themselves stay reachable.
+  #
+  # HEADED CAPTCHA handoff needs a display; headless it degrades to an honest
+  # "unavailable" marker. To enable inline solving on a Wayland host, add to this
+  # service and flip BROKER_SOLVE_ENABLED=true:
   #     environment:
   #       - WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}
   #       - XDG_RUNTIME_DIR=/run/user/1000
   #     volumes:
   #       - ${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}:/run/user/1000/${WAYLAND_DISPLAY}
   #     user: "1000:1000"
-  # (Environment-dependent; verify a window opens. The alternative is a host-run
-  #  instance via scripts/web-broker-host.sh + the ufw allowance it prints.)
-  playwright:
-    build:
-      context: ../e2e-proof-mcp
-    container_name: krull-playwright
-    restart: "no"
-    environment:
-      - E2E_PROOF_MCP_PUBLIC_URL=http://krull-playwright:8765
-      - E2E_PROOF_MCP_ALLOW_NOAUTH=1
-      - E2E_PROOF_MCP_PORT=8765
-      - E2E_PROOF_MCP_BIND=0.0.0.0
-
-  # Deterministic web-access broker for the Open WebUI → Ollama chat path.
-  # Speaks the OWUI `external` search/loader HTTP contracts (functions/web_search.py
-  # calls /search); routes intent to SearXNG (text/image/video) and to the
-  # krull-playwright container for full-page reads (+ headed CAPTCHA handoff when
-  # enabled). Distinct from the Claude Code / LiteLLM / sse-proxy path.
+  # (Environment-dependent; verify a window opens. The image's runtime user is
+  #  `node`, uid 1000.)
   web-broker:
-    build: ./broker
+    build:
+      context: ./broker
+      additional_contexts:
+        e2e-proof-mcp: ../e2e-proof-mcp
     container_name: krull-web-broker
+    # Python is PID 1; init reaps the Chromium processes the stdio child leaves
+    # behind across restarts.
+    init: true
     depends_on:
       - searxng
-      - playwright
     restart: "no"
+    networks:
+      - web-access
     environment:
       - SEARXNG_URL=http://krull-searxng:8080
-      - PLAYWRIGHT_MCP_URL=${PLAYWRIGHT_MCP_URL:-http://krull-playwright:8765/mcp}
+      - E2E_PROOF_MCP_ENTRY=/opt/e2e-proof-mcp/dist/index.js
       - BROKER_RESULT_COUNT=${BROKER_RESULT_COUNT:-5}
-      # Headed CAPTCHA solving is off by default: the headless krull-playwright
-      # container has no display. Enable together with the Wayland mount above.
+      # Headed CAPTCHA solving is off by default: the container has no display.
+      # Enable together with the Wayland mount above.
       - BROKER_SOLVE_ENABLED=${BROKER_SOLVE_ENABLED:-false}
       - BROKER_SOLVE_TIMEOUT_MS=${BROKER_SOLVE_TIMEOUT_MS:-90000}
       - BROKER_EXHAUSTIVE_FETCH=${BROKER_EXHAUSTIVE_FETCH:-3}
       - BROKER_PORT=8130
+      # e2e-proof-mcp state roots (src/state-path.ts cacheBase/configBase),
+      # passed to the stdio child by broker/mcp_client.py.
+      - XDG_CACHE_HOME=/home/node/.cache
+      - XDG_CONFIG_HOME=/home/node/.config
+    # e2e-proof-mcp state survives rebuilds: browser profiles under cache/,
+    # saved sessions including web_fetch's bot-wall clearances (wall-<host>)
+    # under config/. start.sh and update.sh create both before compose up
+    # (scripts/lib/e2e-proof-mcp.sh ensure_web_broker_state). Add the Wayland
+    # mount above to this list when enabling headed solving.
+    volumes:
+      - ./data/web-broker/cache:/home/node/.cache
+      - ./data/web-broker/config:/home/node/.config
 
   sse-proxy:
     build: ./proxy
@@ -292,3 +309,7 @@ services:
           exec kiwix-serve --skipInvalid /data/*.zim --address=all --port=8080
         fi
 
+# The web broker's own network (see the web-broker comment). Not `internal`:
+# the broker's Chromium needs internet egress.
+networks:
+  web-access:

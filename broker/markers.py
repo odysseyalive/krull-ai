@@ -24,6 +24,14 @@ REASON_CAPTCHA_UNSOLVED = "hit a CAPTCHA / bot wall that was not solved in time"
 REASON_BLOCKED = "was blocked by the target site"
 REASON_LOGIN_WALL = "requires a login the stack does not have"
 REASON_PAYWALL = "is behind a paywall"
+# web_fetch met a bot wall, opened a window on the host's screen for a person
+# to clear it, and stopped waiting (../e2e-proof-mcp fetchStatus
+# 'awaiting-human'). Not a refusal: the page is readable once someone clears it.
+REASON_AWAITING_HUMAN = (
+    "hit a bot check that is waiting for a person to clear it in a window on the "
+    "host's screen; it was not cleared in time for this request, and it can be "
+    "read on a later try once it is"
+)
 # Refused before any fetch (urlguard.py / handle_load). Document-only states.
 REASON_PRIVATE_HOST = (
     "points at a private, loopback or internal network address the broker will not fetch"

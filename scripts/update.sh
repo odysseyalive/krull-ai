@@ -112,6 +112,13 @@ if [ -f "$SCRIPT_DIR/merge-env.sh" ]; then
   "$SCRIPT_DIR/merge-env.sh"
 fi
 
+# The web broker's image is built from the sibling ../e2e-proof-mcp checkout;
+# ensure it before the build below (an existing checkout is left as it is).
+# shellcheck source=lib/e2e-proof-mcp.sh
+source "$SCRIPT_DIR/lib/e2e-proof-mcp.sh"
+ensure_e2e_proof_mcp "$PROJECT_DIR"
+ensure_web_broker_state "$PROJECT_DIR"
+
 # Pull images and rebuild services
 echo "Pulling latest images..."
 docker compose --project-directory "$PROJECT_DIR" pull
@@ -119,8 +126,11 @@ docker compose --project-directory "$PROJECT_DIR" pull
 echo "Rebuilding locally-built services..."
 docker compose --project-directory "$PROJECT_DIR" build
 
+# --remove-orphans removes containers of services no longer in the compose
+# files (the retired krull-playwright). Containers only: bind-mounted data
+# under data/ and zim/ is never touched.
 echo "Recreating containers with new images..."
-docker compose --project-directory "$PROJECT_DIR" up -d --force-recreate
+docker compose --project-directory "$PROJECT_DIR" up -d --force-recreate --remove-orphans
 
 # Run any update hooks
 if [ -d "$HOOKSDIR" ]; then
