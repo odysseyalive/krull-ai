@@ -382,7 +382,7 @@ echo ""
 
 # Check each service
 SERVICES="krull-webui krull-searxng krull-web-broker krull-egress-proxy krull-litellm krull-tileserver krull-photon krull-kiwix"
-[ "$KRULL_BACKEND" = llamacpp ] && SERVICES="krull-llm $SERVICES"
+[ "$KRULL_BACKEND" = llamacpp ] && SERVICES="krull-llm krull-llm-relay $SERVICES"
 [ "$KRULL_BACKEND" = halogen ] && SERVICES="krull-halogen $SERVICES"
 for svc in $SERVICES; do
     STATUS=$(docker inspect --format='{{.State.Status}}' "$svc" 2>/dev/null || echo "not found")

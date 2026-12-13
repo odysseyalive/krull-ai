@@ -47,16 +47,21 @@ services:
   #
   # Every server flag lives here. KRULL_LLM_FLAGS replaces the tuning flags
   # as one string; the model path, context and listen address stay fixed.
-  # Reached by sse-proxy and Open WebUI as http://krull-llm:8090/v1. Also
-  # published on host loopback only, for scripts/krull-codex; the host port
-  # is 8091 because kiwix-front already publishes host port 8090.
+  # Network: ONLY on `engine-internal` (internal: true, no route out), so
+  # neither the model nor llama.cpp can send anything to the internet, the
+  # host, or the rest of the stack's networks. It loads from the read-only
+  # ./data/models mount and fetches nothing at runtime. Reached by sse-proxy,
+  # Open WebUI and krull-home as http://krull-llm:8090/v1 on that network.
+  # Docker publishes no ports for a container whose only network is
+  # internal, so the host loopback port for scripts/krull-codex and the
+  # scripts/update.sh health probe is published by llm-relay below.
   llm:
     profiles: ["cpu"]
     image: ${KRULL_LLM_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-b13043}
     container_name: krull-llm
     restart: "no"
-    ports:
-      - "127.0.0.1:${KRULL_LLM_HOST_PORT:-8091}:8090"
+    networks:
+      - engine-internal
     volumes:
       - ./data/models:/models:ro
     command: >-
@@ -75,6 +80,33 @@ services:
       retries: 3
       start_period: 120s
 
+  # Host loopback port for krull-llm: 127.0.0.1:${KRULL_LLM_HOST_PORT:-8091}
+  # (8091 because kiwix-front already publishes host port 8090), used by
+  # scripts/krull-codex and the scripts/update.sh health probe. It sits on
+  # default (to publish the port) and engine-internal (to reach the engine).
+  # It runs nothing but socat with a fixed target, so it carries host ->
+  # krull-llm:8090 only: the engine connecting to it reaches only itself, and
+  # it listens on no other port. socat resolves krull-llm per connection, so
+  # a recreated engine with a new address keeps working. socat 1.8.1.3, the
+  # multi-arch index pinned by digest (read 2026-12-13).
+  llm-relay:
+    profiles: ["cpu"]
+    image: alpine/socat@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed
+    container_name: krull-llm-relay
+    restart: "no"
+    networks:
+      - default
+      - engine-internal
+    ports:
+      - "127.0.0.1:${KRULL_LLM_HOST_PORT:-8091}:8090"
+    user: "65534:65534"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command: ["TCP-LISTEN:8090,fork,reuseaddr", "TCP:krull-llm:8090"]
+
   # GPU inference engine for an imported Halogen (.hgn) model on AMD Strix
   # Halo (gfx1151), e.g. the ROG Z13: peonist-ai halogen-flash-server, one
   # container running engine + API. Started only on the halogen backend:
@@ -87,18 +119,24 @@ services:
   # n-gram table, draft head and tokenizer/ are found beside the checkpoint.
   # create_host_path: false means a missing folder fails the start instead
   # of Docker creating it as root under data/models. No HALOGEN_DOWNLOAD:
-  # the engine makes no outbound connections.
+  # the engine has nothing to fetch.
   #
-  # OpenAI-compatible API on 8731, reached as http://krull-halogen:8731/v1 and
-  # published on host loopback only. The engine port 8730 has no auth and is
-  # never published.
+  # Network: ONLY on `engine-internal` (internal: true, no route out), like
+  # krull-llm, so the model and its runtime cannot reach the internet or the
+  # host. OpenAI-compatible API on 8731, reached as
+  # http://krull-halogen:8731/v1 by sse-proxy, Open WebUI and krull-home on
+  # that network. Nothing on the host is published (Docker would not publish
+  # from an internal-only network anyway, and no script uses a host port);
+  # check it from the host with
+  # `docker exec krull-webui curl -s http://krull-halogen:8731/v1/models`.
+  # The engine port 8730 has no auth and is reachable only on engine-internal.
   halogen:
     profiles: ["halogen"]
     image: ghcr.io/peonist-ai/halogen-flash-server:${KRULL_HALOGEN_TAG:-0.23.4}
     container_name: krull-halogen
     restart: "no"
-    ports:
-      - "127.0.0.1:8731:8731"
+    networks:
+      - engine-internal
     devices:
       - /dev/kfd
       - /dev/dri
@@ -157,10 +195,12 @@ services:
         condition: service_started
         required: false
     restart: "no"
-    # default for the rest of the stack; web-internal to reach the web broker.
+    # default for the rest of the stack; web-internal to reach the web broker;
+    # engine-internal to reach the inference engine.
     networks:
       - default
       - web-internal
+      - engine-internal
     ports:
       - "3000:8080"
     # Strata runs on the host; host.docker.internal reaches it on Linux too.
@@ -317,6 +357,10 @@ services:
   sse-proxy:
     build: ./proxy
     container_name: krull-sse-proxy
+    # default for the rest of the stack; engine-internal to reach the engine.
+    networks:
+      - default
+      - engine-internal
     depends_on:
       searxng:
         condition: service_started
@@ -467,6 +511,11 @@ services:
     build: ./krull-home
     container_name: krull-home
     restart: "no"
+    # default for the rest of the stack; engine-internal so the Settings page
+    # can ask the engine whether it is up and count tokens with it.
+    networks:
+      - default
+      - engine-internal
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -513,8 +562,19 @@ services:
 # bridge gateway either; containers on it still reach each other by name.
 # egress-out: krull-egress-proxy's own outbound network, shared with nothing
 # else in the stack.
+# engine-internal: the inference engines' only network (krull-llm,
+# krull-halogen), shared with their callers (sse-proxy, Open WebUI,
+# krull-home) and llm-relay. A model or its runtime must not be able to send
+# anything out, so it gets the same guarantees as web-internal: internal: true
+# gives no route out and no external DNS (Docker's resolver answers only
+# container names for a container whose networks are all internal), and
+# inhibit_ipv4 leaves no host-side address to reach host services through.
 networks:
   web-internal:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.inhibit_ipv4: "true"
+  engine-internal:
     internal: true
     driver_opts:
       com.docker.network.bridge.inhibit_ipv4: "true"
