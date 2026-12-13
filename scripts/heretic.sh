@@ -37,7 +37,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+# Physical path: the symlink checks below compare against it.
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 HERETIC_DIR="$PROJECT_DIR/data/heretic"
 WORK="$HERETIC_DIR/work"
 BASE="$HERETIC_DIR/halogen-models"
@@ -95,7 +96,45 @@ check_owner() {
     [ "$(id -u)" != 0 ] || die "run ./krull heretic as the repo owner, not root"
     [ "$OWNER_UID" != 0 ] && [ "$OWNER_GID" != 0 ] || die "$PROJECT_DIR is owned by root; nothing here runs as root"
     [ "$(id -u)" = "$OWNER_UID" ] || die "run ./krull heretic as the owner of $PROJECT_DIR (uid $OWNER_UID)"
-    mkdir -p "$WORK/src" "$HERETIC_DIR/runs" "$HERETIC_DIR/cache" "$HERETIC_DIR/home" "$BASE/.home" "$CALIB"
+    local d
+    for d in "$WORK/src" "$HERETIC_DIR/runs" "$HERETIC_DIR/cache" "$HERETIC_DIR/home" "$BASE/.home" "$CALIB"; do
+        no_links "$HERETIC_DIR" "$d" path
+        mkdir -p "$d"
+    done
+}
+
+# Third-party code in the tool containers runs as the repo owner and can
+# write symlinks into data/heretic/. This script runs as the same owner on
+# the host, so it never follows one: before it reads, copies, writes or
+# deletes anything there it calls
+#   no_links BASE TARGET [path|tree]
+# which dies unless TARGET is BASE or below it (by realpath too), no part of
+# its path from the repo root down is a symlink, and, for `tree` (the
+# default) when TARGET is a folder, nothing below it is a symlink
+# (find -P). `path` is for deletes and plain writes: rm -rf and mv never
+# follow a symlink inside a tree. Copies use -P. The containers are never
+# running while the host does this (each step is a finished `run --rm`).
+no_links() {
+    local base="$1" target="$2" mode="${3:-tree}" rel part p rb rt
+    case "$target/" in "$base"/*) ;; *) die "$target is outside $base; refusing" ;; esac
+    case "$base/" in "$PROJECT_DIR"/*) ;; *) die "$base is outside the repo; refusing" ;; esac
+    rel="${target#"$PROJECT_DIR"/}"
+    p="$PROJECT_DIR"
+    local IFS=/
+    for part in $rel; do
+        case "$part" in ""|.|..) die "$target is not a plain path; refusing" ;; esac
+        p="$p/$part"
+        [ ! -L "$p" ] || die "${p#"$PROJECT_DIR"/} is a symlink; refusing to follow it (remove it by hand after checking where it points)"
+    done
+    unset IFS
+    rb="$(realpath -m -- "$base")"; rt="$(realpath -m -- "$target")"
+    case "$rt/" in "$rb"/*) ;; *) die "$target resolves outside $base; refusing" ;; esac
+    if [ "$mode" = tree ] && [ -d "$target" ]; then
+        local hit
+        hit="$(find -P "$target" -type l -print -quit)"
+        [ -z "$hit" ] || die "${hit#"$PROJECT_DIR"/} is a symlink; refusing to follow it (remove it by hand after checking where it points)"
+    fi
+    return 0
 }
 
 # The GPU tools run as the repo owner, not root, so they reach /dev/kfd and
@@ -203,9 +242,12 @@ download_source() {
 # write_provenance NAME METHOD [CONFIG]: data/heretic/work/NAME-bf16/krull-heretic.json,
 # read back by quant into krull-model.json.
 write_provenance() {
+    no_links "$WORK" "$WORK/$1-bf16" path
     python3 -I -c '
-import json, sys, datetime
-out, method, repo, rev, src, cfg = sys.argv[1:7]
+import json, os, stat, sys, datetime
+out, method, repo, rev, src, cfg, work = sys.argv[1:8]
+if not os.path.realpath(os.path.dirname(out)).startswith(os.path.realpath(work) + os.sep):
+    sys.exit("refusing: " + os.path.dirname(out) + " resolves outside data/heretic/work")
 p = {"method": method, "source": {"repo": repo, "revision": rev} if repo else {"folder": src},
      "madeAt": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
 if method == "edit_basis":
@@ -213,8 +255,18 @@ if method == "edit_basis":
                       "sha256": "0279db6430cb2de695afb4cc11eba4370e7f3d0f94a5889f2d32bf61f97ca7f6"}
 else:
     p["heretic"] = {"version": "2.1.0", "config": cfg}
-json.dump(p, open(out, "w"), indent=2); open(out, "a").write("\n")
-' "$WORK/$1-bf16/krull-heretic.json" "$2" "$SRC_REPO" "$SRC_REV" "$SRC_IN" "${3:-}"
+# Never through a symlink: a regular predecessor is replaced, a link refused.
+try:
+    st = os.lstat(out)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        sys.exit("refusing: " + out + " is a symlink or not a plain file")
+    os.unlink(out)
+except FileNotFoundError:
+    pass
+fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+with os.fdopen(fd, "w") as f:
+    json.dump(p, f, indent=2); f.write("\n")
+' "$WORK/$1-bf16/krull-heretic.json" "$2" "$SRC_REPO" "$SRC_REV" "$SRC_IN" "${3:-}" "$WORK"
 }
 
 cmd_apply() {
@@ -253,8 +305,10 @@ set_config() {
         default|noslop|nosyco|terse|nohumor|emotions) CFG_IN="/opt/krull-heretic/configs/config.$cfg.toml" ;;
         *)
             [ -f "$cfg" ] || die "--config $cfg is not a built-in name (default noslop nosyco terse nohumor emotions) or a file"
+            no_links "$HERETIC_DIR/runs" "$HERETIC_DIR/runs/$name" path
             mkdir -p "$HERETIC_DIR/runs/$name"
-            cp -- "$cfg" "$HERETIC_DIR/runs/$name/config.toml"
+            no_links "$HERETIC_DIR/runs" "$HERETIC_DIR/runs/$name/config.toml" path
+            cp --remove-destination -- "$cfg" "$HERETIC_DIR/runs/$name/config.toml"
             CFG_IN="/heretic/runs/$name/config.toml" ;;
     esac
 }
@@ -396,23 +450,30 @@ cmd_quant() {
 
     # Calibration text is copied in (read-only mount), never read from where it lies.
     local cdir="$CALIB/$name" args=() i=0
+    no_links "$CALIB" "$cdir" path
     mkdir -p "$cdir"
+    no_links "$CALIB" "$cdir"
     for f in "${texts[@]}"; do
         i=$((i + 1))
-        cp --reflink=auto -- "$f" "$cdir/$i-$(basename -- "$f")"
+        cp --reflink=auto --remove-destination -- "$f" "$cdir/$i-$(basename -- "$f")"
         args+=(--text "/calibration/$name/$i-$(basename -- "$f")")
     done
     if [ -n "$records" ]; then
+        [ -z "$(find -P "$records" -type l -print -quit)" ] || die "--records $records holds symlinks; give a folder of plain files"
+        no_links "$CALIB" "$cdir/records" path
         rm -rf -- "$cdir/records"
-        cp -r --reflink=auto -- "$records" "$cdir/records"
+        cp -rP --reflink=auto -- "$records" "$cdir/records"
         args+=(--records "/calibration/$name/records")
     fi
 
     local marker="$BASE/.quant-$name.started"
-    : > "$marker"
+    no_links "$BASE" "$marker" path
+    rm -f -- "$marker"
+    (set -o noclobber; : > "$marker")
     run_tool halogen-quant -- halogen quant "/finetunes/$name-bf16" --name "$name" "${args[@]}" "${yes_flag[@]}"
     for f in "$name.hgn" "$name-ngram.hgn"; do
         [ -f "$BASE/$f" ] || die "halogen quant ended without data/heretic/halogen-models/$f; re-run the same command to resume"
+        no_links "$BASE" "$BASE/$f"
     done
     [ ! -e "$MODELS/$name" ] || die "data/models/$name appeared meanwhile; the new files stay in data/heretic/halogen-models"
     # Assemble in a hidden folder (the Settings page skips names starting
@@ -420,7 +481,7 @@ cmd_quant() {
     mkdir -p "$stage"
     mv -- "$BASE/$name.hgn" "$BASE/$name-ngram.hgn" "$stage/"
     # Anything else this run wrote under NAME (e.g. its quality card) goes along.
-    find "$BASE" -maxdepth 1 -type f \( -name "$name.*" -o -name "$name-*" \) -newer "$marker" -exec mv -- {} "$stage/" \;
+    find -P "$BASE" -maxdepth 1 -type f \( -name "$name.*" -o -name "$name-*" \) -newer "$marker" -exec mv -- {} "$stage/" \;
     rm -f -- "$marker"
     assemble_model "$name" "$stage" "$bf16"
 }
@@ -431,36 +492,55 @@ cmd_quant() {
 assemble_model() {
     local name="$1" stage="$2" bf16="$3"
     [ ! -e "$MODELS/$name" ] || die "data/models/$name exists; the finished files stay in ${stage#"$PROJECT_DIR"/}"
+    no_links "$WORK" "$bf16"
+    no_links "$BASE" "$BASE/tokenizer"
     if [ ! -d "$stage/tokenizer" ]; then
         rm -rf -- "$stage/.tokenizer.tmp"
-        cp -r -- "$BASE/tokenizer" "$stage/.tokenizer.tmp"
+        cp -rP -- "$BASE/tokenizer" "$stage/.tokenizer.tmp"
         mv -- "$stage/.tokenizer.tmp" "$stage/tokenizer"
     fi
     # Draft head and vision tower from the published pack: hard-linked (same
     # disk), copied if a link is refused.
     local f
     for f in "${HGN_EXTRAS[@]}"; do
-        [ -f "$stage/$f" ] && continue
-        ln -- "$BASE/$f" "$stage/$f" 2>/dev/null || cp -- "$BASE/$f" "$stage/$f"
+        [ -f "$stage/$f" ] && [ ! -L "$stage/$f" ] && continue
+        no_links "$BASE" "$BASE/$f"
+        ln -P -- "$BASE/$f" "$stage/$f" 2>/dev/null || cp -P -- "$BASE/$f" "$stage/$f"
     done
     # The fine-tune's own chat template replaces the published one when it has
     # one (chat_template.jinja, else tokenizer_config.json's chat_template);
     # halogen quant calibrated with whatever it uses. Recorded in krull-model.json.
     local template
     template="$(python3 -I -c '
-import json, os, shutil, sys
+import json, os, stat, sys
 bf16, tok = sys.argv[1:3]
+def read_plain(path):
+    # O_NOFOLLOW: a symlink planted in the container-writable tree is refused, not read.
+    if os.path.islink(path): sys.exit("refusing: " + path + " is a symlink")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode): sys.exit("refusing: " + path + " is not a plain file")
+        return f.read()
+def write_plain(path, data):
+    if os.path.islink(path): sys.exit("refusing: " + path + " is a symlink")
+    if os.path.lexists(path): os.unlink(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "wb") as f: f.write(data)
 jinja = os.path.join(bf16, "chat_template.jinja")
-if os.path.isfile(jinja):
-    shutil.copyfile(jinja, os.path.join(tok, "chat_template.jinja")); print("source chat_template.jinja"); sys.exit()
-try: ct = json.load(open(os.path.join(bf16, "tokenizer_config.json"))).get("chat_template")
+if os.path.lexists(jinja):
+    write_plain(os.path.join(tok, "chat_template.jinja"), read_plain(jinja)); print("source chat_template.jinja"); sys.exit()
+try: ct = json.loads(read_plain(os.path.join(bf16, "tokenizer_config.json"))).get("chat_template")
 except (OSError, ValueError): ct = None
 if isinstance(ct, str) and ct:
-    open(os.path.join(tok, "chat_template.jinja"), "w").write(ct); print("source tokenizer_config.json chat_template")
+    write_plain(os.path.join(tok, "chat_template.jinja"), ct.encode()); print("source tokenizer_config.json chat_template")
 else:
     print("published pack")
 ' "$bf16" "$stage/tokenizer")"
     echo "[=] Chat template: $template"
+    # Nothing but plain files and folders goes into data/models.
+    local odd
+    odd="$(find -P "$stage" -mindepth 1 ! -type f ! -type d -print -quit)"
+    [ -z "$odd" ] || die "${odd#"$PROJECT_DIR"/} is not a plain file; refusing to assemble data/models/$name"
     echo "[+] Hashing the .hgn files (a few minutes)..."
     (cd "$stage" && sha256sum -- *.hgn > .sha256.txt.tmp && mv -- .sha256.txt.tmp sha256.txt)
     # krull-model.json in the schema of krull-home/server/lib/modelImport.ts
@@ -479,11 +559,15 @@ for root, _, names in os.walk(stage):
 m = {"format": "hgn", "engine": "halogen", "main": name + ".hgn", "files": files,
      "importedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
      "source": "heretic", "chatTemplate": template}
-try: m["heretic"] = json.load(open(prov))
+try:
+    fd = os.open(prov, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd) as f: m["heretic"] = json.load(f)
 except (OSError, ValueError): pass
 with open(os.path.join(stage, "krull-model.json"), "w") as f:
     json.dump(m, f, indent=2); f.write("\n")
 ' "$stage" "$name" "$bf16/krull-heretic.json" "$template"
+    odd="$(find -P "$stage" -mindepth 1 ! -type f ! -type d -print -quit)"
+    [ -z "$odd" ] || die "${odd#"$PROJECT_DIR"/} is not a plain file; refusing to move it into data/models"
     mv -- "$stage" "$MODELS/$name"
     echo "[+] data/models/$name is ready."
     echo "    Use it: Krull Home > Settings > Use this model, or KRULL_ACTIVE_MODEL=$name in .env then ./krull start."
@@ -517,13 +601,21 @@ cmd_clean() {
         echo "Delete with: ./krull heretic clean NAME (its BF16 folder, checkpoints, calibration copy) or --sources"
         return 0
     fi
+    # Each target is checked against the folder it must sit in; rm -rf then
+    # deletes the target and never follows a symlink inside it.
     local paths=() p
     if [ "$target" = --sources ]; then
-        for p in "$WORK"/src/*/; do [ -d "$p" ] && paths+=("${p%/}"); done
+        for p in "$WORK"/src/*; do
+            [ -e "$p" ] || [ -L "$p" ] || continue
+            no_links "$WORK/src" "$p" path
+            paths+=("$p")
+        done
     else
         [[ "$target" =~ ^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$ ]] || die "not a name: $target"
-        for p in "$WORK/$target-bf16" "$HERETIC_DIR/runs/$target" "$CALIB/$target"; do
-            [ -d "$p" ] && [ ! -L "$p" ] && paths+=("$p")
+        for p in "$WORK:$WORK/$target-bf16" "$HERETIC_DIR/runs:$HERETIC_DIR/runs/$target" "$CALIB:$CALIB/$target"; do
+            [ -e "${p#*:}" ] || [ -L "${p#*:}" ] || continue
+            no_links "${p%%:*}" "${p#*:}" path
+            paths+=("${p#*:}")
         done
     fi
     [ ${#paths[@]} -gt 0 ] || { echo "[=] Nothing to delete for $target"; return 0; }
@@ -533,6 +625,17 @@ cmd_clean() {
     for p in "${paths[@]}"; do rm -rf -- "$p"; done
     echo "[+] Deleted."
 }
+
+# One ./krull heretic at a time. The symlink checks above run while no tool
+# container is up; a second, concurrent run could plant a link between a
+# check and the cp/mv that follows it. The lock lives outside every folder a
+# tool container can write (they mount only data/heretic subfolders).
+case "${1:-}" in
+    apply|fetch|run|quant|clean)
+        exec 9>"${XDG_RUNTIME_DIR:-/tmp}/krull-heretic-$(id -u).lock"
+        flock -n 9 || die "another ./krull heretic command is running; wait for it to finish"
+        ;;
+esac
 
 case "${1:-}" in
     apply) shift; cmd_apply "$@" ;;

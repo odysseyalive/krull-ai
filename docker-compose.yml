@@ -205,10 +205,18 @@ services:
     image: krull-heretic:2.1.0
     networks:
       - default
-    volumes: &heretic-volumes
+    # Calibration copies are written only by scripts/heretic.sh on the host,
+    # so this service, which runs third-party code, sees them read-only.
+    volumes:
       - type: bind
         source: ./data/heretic
         target: /heretic
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data/heretic/calibration
+        target: /heretic/calibration
+        read_only: true
         bind:
           create_host_path: false
     # Caches and HOME inside the mount, so a non-root run can write them and
@@ -250,7 +258,26 @@ services:
     ipc: host
     security_opt:
       - seccomp=unconfined
-    volumes: *heretic-volumes
+    # Read-only where it writes nothing: calibration copies and the published
+    # Halogen pack (written by the heretic download and by halogen-quant).
+    volumes:
+      - type: bind
+        source: ./data/heretic
+        target: /heretic
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data/heretic/calibration
+        target: /heretic/calibration
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data/heretic/halogen-models
+        target: /heretic/halogen-models
+        read_only: true
+        bind:
+          create_host_path: false
     environment:
       - HOME=/heretic/home
       - HF_HOME=/heretic/cache/huggingface
