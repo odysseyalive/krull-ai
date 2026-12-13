@@ -14,7 +14,7 @@ import { fetchModels, type ModelsPayload } from "../lib/api";
  *     the right place) and any page whose path is passed in.
  *   - Re-checks on `krull:models-changed` events so the banner
  *     disappears without a page reload as soon as ModelPicker
- *     finishes a pull.
+ *     finishes an install.
  *   - fetchModels() is shared across banner instances via a
  *     module-level promise so navigating between pages doesn't
  *     hammer the endpoint.
@@ -36,7 +36,7 @@ function getModels(): Promise<ModelsPayload> {
   return cachedPromise;
 }
 
-/** Clear the module cache. Called when a pull finishes so the next
+/** Clear the module cache. Called when an install finishes so the next
  *  banner mount sees fresh data. */
 function invalidate() {
   cachedPromise = null;
@@ -51,8 +51,7 @@ export function NoModelsBanner(currentPath: string): HTMLElement {
   async function check() {
     try {
       const data = await getModels();
-      const anyInstalled =
-        data.recommended.some((m) => m.installed) || data.other.length > 0;
+      const anyInstalled = ["ready", "loading", "files-present"].includes(data.model.state);
       if (anyInstalled) {
         el.style.display = "none";
         el.replaceChildren();
@@ -72,14 +71,14 @@ export function NoModelsBanner(currentPath: string): HTMLElement {
       // We're on the page that can fix this. Point at the picker
       // below instead of linking back to /settings (circular).
       text.textContent =
-        "No models installed yet. Pick one from the recommendations below — Krull can't generate responses until you do.";
+        "Qwen4 isn't installed yet. Install it below — Krull can't generate responses until you do.";
       el.append(text);
     } else {
       text.textContent =
-        "No models installed yet. Krull can't generate responses until you pull one. ";
+        "Qwen4 isn't installed yet. Krull can't generate responses until it is. ";
       const link = document.createElement("a");
       link.href = "/settings";
-      link.textContent = "Pick a brain →";
+      link.textContent = "Install it →";
       link.className = "krull-banner__link";
       el.append(text, link);
     }
@@ -89,7 +88,7 @@ export function NoModelsBanner(currentPath: string): HTMLElement {
   // immediately and the banner pops in when the fetch resolves.
   void check();
 
-  // React to pull/delete completions from ModelPicker.
+  // React to install completions from ModelPicker.
   const onChange = () => {
     invalidate();
     void check();

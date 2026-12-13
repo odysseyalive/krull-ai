@@ -80,9 +80,19 @@ if [ -z "$KRULL_ENV_FILE" ]; then
 fi
 KRULL_NUM_CTX=""
 if [ -n "$KRULL_ENV_FILE" ] && [ -f "$KRULL_ENV_FILE" ]; then
-  # OLLAMA_NUM_CTX is a bare integer in .env; take digits only so any stray
-  # whitespace, quoting, or trailing comment cannot leak into the env value.
-  KRULL_NUM_CTX="$(grep -E '^OLLAMA_NUM_CTX=' "$KRULL_ENV_FILE" | tail -1 | grep -oE '[0-9]+' | head -1)"
+  # KRULL_CONTEXT (the engine's window, written by scripts/detect-backend.sh)
+  # wins; OLLAMA_NUM_CTX is the deprecated Ollama-era fallback. Both are bare
+  # integers in .env; take digits only so any stray whitespace, quoting, or
+  # trailing comment cannot leak into the env value.
+  for _krull_ctx_key in KRULL_CONTEXT OLLAMA_NUM_CTX; do
+    KRULL_NUM_CTX="$(grep -E "^${_krull_ctx_key}=" "$KRULL_ENV_FILE" | tail -1 | grep -oE '[0-9]+' | head -1)"
+    [ -n "$KRULL_NUM_CTX" ] && break
+  done
+  # UPSTREAM_TIMEOUT_SECONDS (detect-backend.sh, CPU engine only): the first
+  # turn of a session re-reads Claude Code's whole prompt on the CPU, which
+  # takes many minutes there, so Claude Code's own request timeout (default
+  # 10 min) must be at least as long as the proxy's upstream timeout.
+  KRULL_UPSTREAM_TIMEOUT="$(grep -E '^UPSTREAM_TIMEOUT_SECONDS=' "$KRULL_ENV_FILE" | tail -1 | grep -oE '[0-9]+' | head -1)"
 fi
 #
 # Local-LLM tuning (each verified against the Claude Code source):
@@ -110,6 +120,7 @@ ANTHROPIC_MODEL=${ANTHROPIC_MODEL:-claude-sonnet-4-6} \
 ANTHROPIC_SMALL_FAST_MODEL=${ANTHROPIC_SMALL_FAST_MODEL:-claude-haiku-4-5-20251001} \
 CLAUDE_CODE_AUTO_COMPACT_WINDOW=${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-${KRULL_NUM_CTX:-65536}} \
 MAX_THINKING_TOKENS=${MAX_THINKING_TOKENS:-0} \
+API_TIMEOUT_MS=${API_TIMEOUT_MS:-$(( ${KRULL_UPSTREAM_TIMEOUT:-600} * 1000 ))} \
 DISABLE_PROMPT_CACHING=${DISABLE_PROMPT_CACHING:-1} \
 DISABLE_COST_WARNINGS=${DISABLE_COST_WARNINGS:-1} \
 DISABLE_TELEMETRY=1 \

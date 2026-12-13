@@ -1,6 +1,8 @@
 # Stage 1: build frontend (Vite) and compile server (tsc)
 FROM node:lts-alpine AS build
 WORKDIR /app
+# node:lts (v26+) no longer bundles yarn or corepack; yarn.lock is classic v1.
+RUN npm install -g --no-audit --no-fund yarn@1.22.22
 COPY package.json ./
 RUN yarn install
 COPY tsconfig.json tsconfig.server.json vite.config.ts index.html ./
@@ -9,10 +11,12 @@ COPY public ./public
 COPY server ./server
 RUN yarn build && yarn build:server
 
-# Stage 2: minimal runtime — Node + docker CLI for restarting siblings
+# Stage 2: minimal runtime — Node + docker CLI for restarting siblings.
+# bash, curl and python3 run scripts/install-model.sh and the download-* scripts.
 FROM node:lts-alpine
 WORKDIR /app
-RUN apk add --no-cache docker-cli bash curl
+RUN npm install -g --no-audit --no-fund yarn@1.22.22
+RUN apk add --no-cache docker-cli bash curl python3
 COPY package.json ./
 RUN yarn install --production
 COPY --from=build /app/dist ./dist

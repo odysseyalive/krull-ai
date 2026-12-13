@@ -156,6 +156,105 @@ def get_session_id(request: Request) -> str:
 
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://krull-ollama:11434")
+# Upstream wire protocol for every model call. "ollama" (default) speaks
+# Ollama's native /api/chat at OLLAMA_URL. "openai" speaks OpenAI Chat
+# Completions at {UPSTREAM_URL}/chat/completions, for servers that do not
+# serve /api/chat (llama.cpp's llama-server, Strata). Every request policy
+# still runs: the openai body is derived from the Ollama body
+# (chat_to_openai_request), and the upstream response is folded back into
+# Ollama's shape so the downstream translation, tool-call fixes and stream
+# logging stay single-sourced. Env-selected, the way Claude Code picks its
+# API provider (claude-scripts/utils/model/providers.ts:6).
+UPSTREAM_API = os.environ.get("UPSTREAM_API", "ollama").strip().lower() or "ollama"
+if UPSTREAM_API not in ("ollama", "openai"):
+    raise ValueError(f"UPSTREAM_API must be 'ollama' or 'openai', got {UPSTREAM_API!r}")
+# OpenAI base URL including its /v1 segment. Unset falls back to Ollama's own
+# OpenAI-compatible endpoint, so "openai" mode works against the default stack.
+UPSTREAM_URL = (os.environ.get("UPSTREAM_URL", "").strip().rstrip("/")
+                or f"{OLLAMA_URL}/v1")
+# Server root for non-/v1 passthrough paths (llama-server serves /health there).
+_UPSTREAM_ROOT = UPSTREAM_URL[:-3] if UPSTREAM_URL.endswith("/v1") else UPSTREAM_URL
+# Upstream read-timeout override in seconds, for slow (CPU) inference. Unset
+# keeps each call site's own default (180 s grounded answer, 300 s chat). The
+# override-else-default shape mirrors Claude Code's API_TIMEOUT_MS
+# (claude-scripts/services/api/claude.ts:808).
+UPSTREAM_TIMEOUT_SECONDS = (
+    float(os.environ["UPSTREAM_TIMEOUT_SECONDS"])
+    if os.environ.get("UPSTREAM_TIMEOUT_SECONDS", "").strip() else None
+)
+# Bearer key for an OpenAI upstream launched with one (Strata). Empty sends
+# no Authorization header. Never logged.
+UPSTREAM_API_KEY = os.environ.get("UPSTREAM_API_KEY", "").strip()
+# Log label only; "Ollama" keeps today's log text byte-identical.
+_UPSTREAM_LABEL = "Ollama" if UPSTREAM_API == "ollama" else "OpenAI upstream"
+
+
+def _upstream_headers() -> dict:
+    """Auth header for upstream calls: Bearer UPSTREAM_API_KEY in openai mode
+    when a key is set, otherwise none (Ollama mode never sends one)."""
+    if UPSTREAM_API == "openai" and UPSTREAM_API_KEY:
+        return {"Authorization": f"Bearer {UPSTREAM_API_KEY}"}
+    return {}
+
+
+def _upstream_timeout(default: float) -> float:
+    """Read timeout for an upstream model call: the env override, else the
+    call site's own default."""
+    return UPSTREAM_TIMEOUT_SECONDS or default
+
+
+def _stream_keepalive_seconds() -> float:
+    """Seconds of upstream silence between keepalives on a streaming
+    response (KRULL_STREAM_KEEPALIVE_SECONDS, default 15). Read per request.
+    A silent keep_alive frame on a fixed interval is how Claude Code keeps
+    an idle session alive through intermediaries
+    (claude-scripts/cli/remoteIO.ts:174-195)."""
+    try:
+        seconds = float(os.environ.get("KRULL_STREAM_KEEPALIVE_SECONDS", "") or 15)
+    except ValueError:
+        seconds = 15.0
+    return seconds if seconds > 0 else 15.0
+
+
+def _upstream_exception_error(e: Exception) -> tuple[int, dict]:
+    """HTTP status and error dict for an upstream call that raised: 504 for
+    a timeout, 502 for any other failure (refused or dropped connection)."""
+    timed_out = isinstance(e, httpx.TimeoutException)
+    return (504 if timed_out else 502), {
+        "code": "upstream_timeout" if timed_out else "upstream_unreachable",
+        "message": f"{_UPSTREAM_LABEL} {type(e).__name__}: {e}",
+    }
+
+
+def _upstream_status_error(status: int, body: bytes) -> dict:
+    """Error dict for an upstream HTTP error status. The upstream's own
+    error code/type/message are kept when its body carries them (Ollama sends
+    {"error": "..."}, OpenAI servers {"error": {...}}) so the client can still
+    tell a bad request from a server fault; otherwise the status names it."""
+    err = {"code": f"upstream_http_{status}",
+           "message": body[:500].decode("utf-8", errors="replace")}
+    try:
+        parsed = json.loads(body).get("error")
+    except (ValueError, AttributeError):
+        parsed = None
+    if isinstance(parsed, str):
+        err["message"] = parsed
+    elif isinstance(parsed, dict):
+        for key in ("code", "type", "message"):
+            if parsed.get(key) not in (None, ""):
+                err[key] = str(parsed[key])
+    return err
+
+
+def _upstream_failure_response(e: Exception) -> "Response":
+    """Clean JSON error response for a non-streaming upstream call that
+    raised, in place of an unhandled exception."""
+    status, err = _upstream_exception_error(e)
+    proxy_log("PROXY", f"{_UPSTREAM_LABEL} error: {err['message']}", level="error")
+    return Response(content=json.dumps({"error": err}).encode(), status_code=status,
+                    media_type="application/json")
+
+
 SEARXNG_URL = os.environ.get("SEARXNG_URL", "http://krull-searxng:8080")
 KIWIX_URL = os.environ.get("KIWIX_URL", "http://krull-kiwix:8080")
 ENABLE_WEB_SEARCH = os.environ.get("ENABLE_WEB_SEARCH", "true").lower() == "true"
@@ -2640,28 +2739,76 @@ def _verify_citations(sources_used: list, all_tool_text: str) -> tuple[int, int]
     return verified, total
 
 
+def _grounded_final_text(grounded, messages: list) -> str | None:
+    """The streamed text for a grounded-answer result: the answer plus a
+    citation-verification note, or None when the call failed or returned no
+    answer (the caller falls through to the normal stream)."""
+    if not (grounded and isinstance(grounded.get("answer"), str)):
+        return None
+    answer = grounded["answer"]
+    sources_used = grounded.get("sources_used") or []
+    all_tool_text = _collect_tool_result_text(messages)
+    verified, total = _verify_citations(sources_used, all_tool_text)
+    if total == 0:
+        citation_note = "\n\n[Note: answer not grounded in any cited tool result]"
+    elif verified == total:
+        citation_note = ""  # all good, no need to annotate
+    else:
+        citation_note = (
+            f"\n\n[Note: {verified}/{total} cited sources verified "
+            f"against tool results; {total - verified} could not be "
+            f"verified]"
+        )
+    proxy_log(
+        "FILTER",
+        f"+grounded_answer (cited {total} sources, "
+        f"{verified} verified, {len(answer)} chars)",
+        data={"sources_total": total, "sources_verified": verified,
+              "answer_chars": len(answer)},
+    )
+    return answer + citation_note
+
+
 async def _ollama_grounded_answer_call(
     flattened_messages: list, model: str, num_ctx: int,
 ) -> dict | None:
     """Make a synchronous (non-streaming) Ollama call with format=schema
     and no tools. Returns parsed JSON dict on success, None on failure."""
-    body = {
-        "model": model,
-        "messages": flattened_messages,
-        "stream": False,
-        "format": GROUNDED_ANSWER_SCHEMA,
-        "options": {
-            "temperature": 0.0,
-            "num_ctx": num_ctx,
-            "num_predict": 1500,
-        },
-    }
+    if UPSTREAM_API == "openai":
+        # Same request built through the shared policy (temperature 0, thinking
+        # off for a tool-less bounded call, max_tokens 1500); the schema goes in
+        # OpenAI's response_format. num_ctx has no per-request equivalent.
+        url = f"{UPSTREAM_URL}/chat/completions"
+        body = chat_to_openai_request({
+            "model": model,
+            "messages": flattened_messages,
+            "stream": False,
+            "max_tokens": 1500,
+        })
+        body["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "grounded_answer",
+                            "schema": GROUNDED_ANSWER_SCHEMA},
+        }
+    else:
+        url = f"{OLLAMA_URL}/api/chat"
+        body = {
+            "model": model,
+            "messages": flattened_messages,
+            "stream": False,
+            "format": GROUNDED_ANSWER_SCHEMA,
+            "options": {
+                "temperature": 0.0,
+                "num_ctx": num_ctx,
+                "num_predict": 1500,
+            },
+        }
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
-            resp = await client.post(f"{OLLAMA_URL}/api/chat", json=body)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(_upstream_timeout(180.0), connect=10.0)) as client:
+            resp = await client.post(url, json=body, headers=_upstream_headers())
             if resp.status_code >= 400:
                 return None
-            data = resp.json()
+            data = _as_ollama_response(resp.json())
             content = data.get("message", {}).get("content", "")
             if not isinstance(content, str) or not content.strip():
                 return None
@@ -3238,15 +3385,21 @@ def inject_truth_guard(messages: list) -> list:
 
 
 def inject_date(messages: list) -> list:
-    """Inject current date/time as a system message at the start.
-    See inject_truth_guard for why this stays at position 0."""
-    now = datetime.now()
-    date_str = now.strftime("%A, %B %d, %Y")
-    time_str = now.strftime("%I:%M %p")
+    """Inject the current date as a system message at the start.
+    See inject_truth_guard for why this stays at position 0.
+
+    Date only, no time of day. This message sits in the front block, so it
+    is part of every request's prompt prefix; a minute-resolution clock here
+    changes the prefix on every request and makes a prefix-caching upstream
+    re-read everything after it on every turn. A date is stable all day.
+    Mirrors Claude Code, which injects `Today's date is <date>.` with no time
+    (claude-scripts/context.ts:186) and memoizes it for prompt-cache
+    stability (constants/common.ts:17-24)."""
+    date_str = datetime.now().strftime("%A, %B %d, %Y")
     messages.insert(0, {
         "role": "system",
         "content": (
-            f"Today's date is {date_str}. The current time is {time_str}. "
+            f"Today's date is {date_str}. "
             f"This is a verified fact from the server clock, not a guess. "
             f"You MUST treat this as the actual current date when answering questions. "
             f"Do NOT say your data is outdated or that you cannot verify the date. "
@@ -3600,14 +3753,18 @@ _EXT_RE = re.compile(r"(?:^|[\s/'\"`(])([\w./-]+(\.\w{1,5}))\b")
 def detect_language_context(messages: list) -> list[str]:
     """Return an ordered list of detected language tags for the latest user
     message. Order = priority (extension hits first, then markers, then
-    keywords). Caps at 2 languages to keep the injected block focused."""
-    if not messages:
-        return []
-    last = messages[-1]
-    if last.get("role") != "user":
-        return []
-    text = last.get("content", "")
-    if not isinstance(text, str) or not text:
+    keywords). Caps at 2 languages to keep the injected block focused.
+
+    Keyed on the latest USER message, not the last message: a tool result
+    does not end the user's request, so the block the request earned must
+    render identically on every turn of its tool loop. It sits in the
+    front block (position 1); appearing on the user turn and vanishing on
+    the follow-up would change the prompt prefix and force a
+    prefix-caching upstream to re-read everything after it. Mirrors
+    Claude Code's isHumanTurn (claude-scripts/utils/messagePredicates.ts:6),
+    which keys per-turn logic on the latest human turn, never a tool result."""
+    _, text = _last_user_text(messages)
+    if not text:
         return []
     seen: list[str] = []
 
@@ -5108,6 +5265,289 @@ def ollama_response_to_chat(ollama_resp: dict, model: str = "") -> dict:
     }
 
 
+# ── OpenAI Chat Completions upstream (UPSTREAM_API=openai) ────────────────
+
+def chat_to_openai_request(chat_body: dict) -> dict:
+    """Convert a Chat Completions request to the body sent to an OpenAI
+    Chat Completions upstream. Built FROM chat_to_ollama_request so every
+    proxy policy (thinking rule, temperature/top_p clamps, num_predict cap,
+    tools) is decided in one place; this only re-expresses the result."""
+    ollama_body = chat_to_ollama_request(chat_body)
+    opts = ollama_body["options"]
+    # chat_to_ollama_request parses tool_call arguments into dicts for
+    # Ollama; the OpenAI wire format carries them as JSON strings.
+    messages = []
+    for msg in ollama_body["messages"]:
+        if "tool_calls" in msg:
+            msg = dict(msg)
+            fixed_tcs = []
+            for tc in msg["tool_calls"]:
+                tc = dict(tc)
+                if "function" in tc:
+                    func = dict(tc["function"])
+                    if not isinstance(func.get("arguments"), str):
+                        func["arguments"] = json.dumps(func.get("arguments") or {})
+                    tc["function"] = func
+                fixed_tcs.append(tc)
+            msg["tool_calls"] = fixed_tcs
+        messages.append(msg)
+
+    body = {
+        "model": ollama_body["model"],
+        "messages": messages,
+        "stream": ollama_body["stream"],
+        "temperature": opts["temperature"],
+        "top_p": opts["top_p"],
+    }
+    if "tools" in ollama_body:
+        body["tools"] = ollama_body["tools"]
+    if "num_predict" in opts:
+        body["max_tokens"] = opts["num_predict"]
+    # num_ctx and keep_alive are not sent: an OpenAI server's context size
+    # and model residency are fixed at its launch.
+    #
+    # The think decision, expressed both ways because the two target servers
+    # read different fields: llama.cpp's llama-server honours
+    # chat_template_kwargs.enable_thinking (passed to the model's chat
+    # template); Strata documents reasoning_effort / thinking levels. Each
+    # server ignores the field it does not use, so sending both is safe.
+    if ollama_body["think"]:
+        body["chat_template_kwargs"] = {"enable_thinking": True}
+        effort = str(chat_body.get("reasoning_effort") or "").strip().lower()
+        if effort in ("minimal", "low", "medium", "high"):
+            body["reasoning_effort"] = effort
+    else:
+        body["chat_template_kwargs"] = {"enable_thinking": False}
+        body["reasoning_effort"] = "none"
+    return body
+
+
+def _upstream_chat_request(chat_body: dict) -> tuple[str, dict]:
+    """The upstream chat URL and body for the configured UPSTREAM_API."""
+    if UPSTREAM_API == "openai":
+        return f"{UPSTREAM_URL}/chat/completions", chat_to_openai_request(chat_body)
+    return f"{OLLAMA_URL}/api/chat", chat_to_ollama_request(chat_body)
+
+
+def _set_upstream_stream(body: dict, on: bool) -> None:
+    """Set the stream flag; an OpenAI stream also asks for the usage chunk
+    (Ollama always reports token counts on its final chunk)."""
+    body["stream"] = on
+    if UPSTREAM_API == "openai":
+        if on:
+            body["stream_options"] = {"include_usage": True}
+        else:
+            body.pop("stream_options", None)
+
+
+def openai_response_to_ollama(resp: dict) -> dict:
+    """Fold a non-streaming OpenAI chat.completion into Ollama's /api/chat
+    response shape, so ollama_response_to_chat (tool-call param fixes, fresh
+    call ids, usage) applies to it unchanged."""
+    choices = resp.get("choices") or [{}]
+    msg = choices[0].get("message") or {}
+    out_msg = {"role": msg.get("role") or "assistant",
+               "content": msg.get("content") or ""}
+    tool_calls = []
+    for tc in msg.get("tool_calls") or []:
+        func = tc.get("function") or {}
+        tool_calls.append({"function": {"name": func.get("name", ""),
+                                        "arguments": func.get("arguments") or "{}"}})
+    if tool_calls:
+        out_msg["tool_calls"] = tool_calls
+    usage = resp.get("usage") or {}
+    return {
+        "model": resp.get("model", ""),
+        "message": out_msg,
+        "done": True,
+        "prompt_eval_count": usage.get("prompt_tokens") or 0,
+        "eval_count": usage.get("completion_tokens") or 0,
+    }
+
+
+def _as_ollama_response(resp: dict) -> dict:
+    """Upstream non-streaming response in Ollama's shape, whichever API."""
+    return openai_response_to_ollama(resp) if UPSTREAM_API == "openai" else resp
+
+
+class OpenAIStreamFold:
+    """Folds OpenAI chat.completion.chunk events into Ollama /api/chat stream
+    chunks. Content streams through as it arrives. Tool-call fragments
+    (name first, arguments split across chunks) are accumulated per call
+    and released whole on the final done chunk, because the downstream
+    tool-call fixes parse complete argument JSON — the same rule Claude Code
+    applies, accumulating input_json_delta and parsing only at block end
+    (claude-scripts/services/api/claude.ts:2087). Reasoning deltas are
+    dropped, as the Ollama path drops its thinking channel."""
+
+    def __init__(self):
+        # slot key → {"name", "arguments"}; insertion order is emission order.
+        self.tool_calls = {}
+        self._last_slot = None
+        self.usage = {}
+
+    def _slot_key(self, tc: dict):
+        """Which call a tool-call fragment belongs to. The spec's `index`
+        when sent; without it, the call `id` (a new id is a new call); with
+        neither, the fragment continues the call still open."""
+        if tc.get("index") is not None:
+            return ("index", tc["index"])
+        if tc.get("id"):
+            return ("id", tc["id"])
+        return self._last_slot if self._last_slot is not None else ("index", 0)
+
+    def feed(self, event: dict) -> list:
+        out = []
+        if event.get("usage"):
+            self.usage = event["usage"]
+        for choice in event.get("choices") or []:
+            delta = choice.get("delta") or {}
+            if delta.get("content"):
+                out.append({"message": {"role": "assistant",
+                                        "content": delta["content"]},
+                            "done": False})
+            for tc in delta.get("tool_calls") or []:
+                key = self._slot_key(tc)
+                self._last_slot = key
+                slot = self.tool_calls.setdefault(key, {"name": "", "arguments": ""})
+                func = tc.get("function") or {}
+                if func.get("name"):
+                    slot["name"] = func["name"]
+                if func.get("arguments"):
+                    slot["arguments"] += func["arguments"]
+        return out
+
+    def finish(self) -> dict:
+        msg = {"role": "assistant", "content": ""}
+        if self.tool_calls:
+            msg["tool_calls"] = [
+                {"function": {"name": s["name"], "arguments": s["arguments"] or "{}"}}
+                for s in self.tool_calls.values()
+            ]
+        return {
+            "message": msg,
+            "done": True,
+            "prompt_eval_count": self.usage.get("prompt_tokens") or 0,
+            "eval_count": self.usage.get("completion_tokens") or 0,
+        }
+
+
+def _passthrough_url(path: str) -> str:
+    """Upstream URL for a non-chat request. In openai mode /v1/* maps onto
+    UPSTREAM_URL (which already ends in /v1) and anything else onto the
+    server root; Ollama-native /api/* paths then 404 there, as they should."""
+    if UPSTREAM_API != "openai":
+        return f"{OLLAMA_URL}/{path}"
+    if path == "v1" or path.startswith("v1/"):
+        return f"{UPSTREAM_URL}/{path[3:]}".rstrip("/")
+    return f"{_UPSTREAM_ROOT}/{path}"
+
+
+async def _iter_upstream_chunks(resp):
+    """Yield the upstream stream as Ollama /api/chat chunk dicts. Ollama's
+    NDJSON lines pass through as parsed; an OpenAI SSE stream is folded by
+    OpenAIStreamFold and ends with exactly one chunk that is either the done
+    chunk or, when the upstream sent an SSE error event, an error chunk
+    {"upstream_error": {...}}. The error chunk ends the stream and carries no
+    tool calls: fragments accumulated before the error are discarded, never
+    released as calls. The key is one Ollama NDJSON never carries, so Ollama
+    mode is unaffected."""
+    fold = OpenAIStreamFold() if UPSTREAM_API == "openai" else None
+    buffer = ""
+    async for chunk in resp.aiter_bytes():
+        buffer += chunk.decode("utf-8", errors="replace")
+        while "\n" in buffer:
+            line, buffer = buffer.split("\n", 1)
+            line = line.strip()
+            if not line:
+                continue
+            if fold is None:
+                # Ollama native API uses NDJSON (one JSON per line)
+                try:
+                    parsed = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                yield parsed
+                continue
+            # SSE: only data lines carry events; comments, event: and id: don't.
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                yield fold.finish()
+                return
+            try:
+                event = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("error"):
+                err = event["error"]
+                if not isinstance(err, dict):
+                    err = {"message": str(err)}
+                proxy_log("STREAM", f"UPSTREAM ERROR — {_UPSTREAM_LABEL} stream "
+                          f"error: {json.dumps(err)[:300]}", level="error",
+                          data={"upstream_error": err,
+                                "discarded_tool_calls": len(fold.tool_calls)})
+                yield {"upstream_error": err}
+                return
+            for out in fold.feed(event):
+                yield out
+    if fold is not None:
+        yield fold.finish()
+
+
+# Yielded by _upstream_stream_chunks while the upstream is silent; each
+# streaming endpoint renders it as its own keepalive frame.
+_KEEPALIVE = object()
+
+
+async def _upstream_stream_chunks(upstream: str, body: dict, keepalive_s: float):
+    """The streaming upstream call, run inside an already-started response.
+    Yields _KEEPALIVE every keepalive_s seconds while the upstream is silent
+    (before its response headers and between chunks), and otherwise the
+    chunks of _iter_upstream_chunks. An HTTP error status, or an exception
+    from the send or mid-stream, ends it with one {"upstream_error": ...}
+    chunk, so the endpoint closes its stream with its own error event.
+    Closing this iterator early cancels the pending upstream call."""
+    client = httpx.AsyncClient(timeout=httpx.Timeout(_upstream_timeout(300.0), connect=10.0))
+    resp = chunks = pending = None
+    try:
+        req = client.build_request("POST", upstream, json=body, headers=_upstream_headers())
+        pending = asyncio.ensure_future(client.send(req, stream=True))
+        while True:
+            done, _ = await asyncio.wait({pending}, timeout=keepalive_s)
+            if not done:
+                yield _KEEPALIVE
+                continue
+            result = pending.result()
+            if resp is None:
+                resp = result
+                if resp.status_code >= 400:
+                    error_body = await resp.aread()
+                    proxy_log("PROXY", f"{_UPSTREAM_LABEL} error: {resp.status_code} {error_body[:300]}",
+                              level="error")
+                    yield {"upstream_error": _upstream_status_error(resp.status_code, error_body)}
+                    return
+                chunks = _iter_upstream_chunks(resp)
+            elif result is None:
+                return
+            else:
+                yield result
+            pending = asyncio.ensure_future(anext(chunks, None))
+    except Exception as e:
+        _status, err = _upstream_exception_error(e)
+        proxy_log("PROXY", f"{_UPSTREAM_LABEL} error: {err['message']}", level="error")
+        yield {"upstream_error": err}
+    finally:
+        if pending is not None:
+            pending.cancel()  # no-op once done
+        if resp is not None:
+            await resp.aclose()
+        await client.aclose()
+
+
 # ── Responses API → Chat Completions translation ─────────────────────────
 
 def responses_input_to_messages(input_items):
@@ -5302,14 +5742,23 @@ class StreamAdapter:
     def _emit(self, event_type, data):
         self.pending.append((event_type, data))
 
-    def start(self):
-        base = {
+    def _in_progress_response(self):
+        return {
             "id": self.resp_id, "object": "response", "status": "in_progress",
             "model": self.model, "output": [],
             "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
         }
+
+    def start(self):
+        base = self._in_progress_response()
         self._emit("response.created", {"type": "response.created", "response": base})
         self._emit("response.in_progress", {"type": "response.in_progress", "response": base})
+
+    def keepalive(self):
+        """Re-send response.in_progress while the upstream is silent: a valid
+        Responses API event that adds no output, so bytes keep flowing."""
+        self._emit("response.in_progress", {"type": "response.in_progress",
+                                            "response": self._in_progress_response()})
 
     def feed(self, chunk):
         usage = chunk.get("usage")
@@ -5437,10 +5886,34 @@ class StreamAdapter:
             },
         })
 
+    def fail(self, error: dict):
+        """Close the response as failed: the Responses API's terminal
+        response.failed event, carrying the upstream's error, in place of
+        response.completed. No output items are reported as completed."""
+        self._emit("response.failed", {
+            "type": "response.failed",
+            "response": {
+                "id": self.resp_id, "object": "response", "status": "failed",
+                "model": self.model, "output": [],
+                "error": {"code": str(error.get("code") or "upstream_error"),
+                          "message": str(error.get("message") or "upstream error"),
+                          **({"type": str(error["type"])} if error.get("type") else {})},
+                "usage": {
+                    "input_tokens": self.input_tokens,
+                    "output_tokens": self.output_tokens,
+                    "total_tokens": self.input_tokens + self.output_tokens,
+                },
+            },
+        })
+
     def drain(self):
         events = self.pending
         self.pending = []
         return events
+
+    def drain_sse(self) -> str:
+        """drain() rendered as Responses API SSE frames ("" when empty)."""
+        return "".join(f"event: {et}\ndata: {json.dumps(ed)}\n\n" for et, ed in self.drain())
 
 
 # ── Anthropic SSE patching (for direct /v1/messages passthrough) ──────────
@@ -5963,18 +6436,20 @@ async def proxy(request: Request, path: str):
             proxy_log("FILTER", f"+temp_escalation (loop detected, temp={elevated_temp})",
                       data={"temp": elevated_temp})
 
-        # Convert to Ollama native format (supports options.num_ctx)
-        ollama_body = chat_to_ollama_request(chat_body)
-        upstream = f"{OLLAMA_URL}/api/chat"
+        # Convert to the upstream's format: Ollama native (supports
+        # options.num_ctx) or OpenAI Chat Completions, per UPSTREAM_API.
+        upstream, upstream_body = _upstream_chat_request(chat_body)
+        # Ollama keeps sampling under "options"; an OpenAI body keeps it top-level.
+        _sampling = upstream_body.get("options", upstream_body)
 
-        proxy_log("PROXY", f"Responses API → Ollama (stream={is_streaming} model={original_model} "
+        proxy_log("PROXY", f"Responses API → {_UPSTREAM_LABEL} (stream={is_streaming} model={original_model} "
                   f"msgs={len(chat_body['messages'])} tools={len(chat_body.get('tools', []))})",
                   data={"stream": is_streaming, "model": original_model,
                         "msgs": len(chat_body["messages"]),
                         "tools": len(chat_body.get("tools", [])),
                         "ctx": NUM_CTX,
-                        "temp": ollama_body["options"].get("temperature"),
-                        "top_p": ollama_body["options"].get("top_p")})
+                        "temp": _sampling.get("temperature"),
+                        "top_p": _sampling.get("top_p")})
 
         # TEMPORARY FORENSIC: dump every message's role + length + start/end
         # snippet so we can see exactly what the model is being given when
@@ -6015,210 +6490,180 @@ async def proxy(request: Request, path: str):
                     for t in tc:
                         proxy_log("PROXY", f"    tc: {json.dumps(t)[:300]}")
 
-        # Grounded-answer interception. Fires when the model is at the
-        # structural moment for a final answer (synthesis trigger met)
-        # AND the request is in streaming mode (Claude Code's path).
-        # Replaces the upstream streaming call with a non-streaming
-        # format=schema call, then synthesizes a streaming response from
-        # the unwrapped `answer` field. Citation verification appended
-        # as an annotation. See _should_force_grounded_answer comment
-        # block for the structural rationale.
-        if is_streaming and _should_force_grounded_answer(chat_body["messages"]):
-            flattened = _flatten_messages_for_format(chat_body["messages"])
-            grounded = await _ollama_grounded_answer_call(
-                flattened, ollama_body.get("model", original_model), NUM_CTX,
-            )
-            if grounded and isinstance(grounded.get("answer"), str):
-                answer = grounded["answer"]
-                sources_used = grounded.get("sources_used") or []
-                all_tool_text = _collect_tool_result_text(chat_body["messages"])
-                verified, total = _verify_citations(sources_used, all_tool_text)
-                if total == 0:
-                    citation_note = "\n\n[Note: answer not grounded in any cited tool result]"
-                elif verified == total:
-                    citation_note = ""  # all good, no need to annotate
-                else:
-                    citation_note = (
-                        f"\n\n[Note: {verified}/{total} cited sources verified "
-                        f"against tool results; {total - verified} could not be "
-                        f"verified]"
-                    )
-                final_text = answer + citation_note
-                proxy_log(
-                    "FILTER",
-                    f"+grounded_answer (cited {total} sources, "
-                    f"{verified} verified, {len(answer)} chars)",
-                    data={"sources_total": total, "sources_verified": verified,
-                          "answer_chars": len(answer)},
-                )
-
-                adapter = StreamAdapter(
-                    f"resp_{uuid.uuid4().hex[:24]}",
-                    f"msg_{uuid.uuid4().hex[:24]}",
-                    original_model,
-                )
-                adapter.start()
-                # Feed the answer through the adapter as a single Chat
-                # Completions chunk. Adapter will emit the proper
-                # Responses API SSE events on drain.
-                adapter.feed({
-                    "choices": [{
-                        "index": 0,
-                        "delta": {"role": "assistant", "content": final_text},
-                        "finish_reason": None,
-                    }],
-                })
-                adapter.feed({
-                    "choices": [{
-                        "index": 0,
-                        "delta": {},
-                        "finish_reason": "stop",
-                    }],
-                    "usage": {
-                        "prompt_tokens": len(json.dumps(flattened)) // 4,
-                        "completion_tokens": len(final_text) // 4,
-                    },
-                })
-                proxy_log(
-                    "STREAM",
-                    f"done content_chars={len(final_text)} tool_calls=0 "
-                    f"(grounded)",
-                    data={"content_chars": len(final_text), "tool_calls": 0,
-                          "grounded": True},
-                )
-
-                async def stream_grounded():
-                    for et, ed in adapter.drain():
-                        yield f"event: {et}\ndata: {json.dumps(ed)}\n\n"
-
-                return StreamingResponse(
-                    stream_grounded(), media_type="text/event-stream",
-                )
-            else:
-                proxy_log(
-                    "FILTER",
-                    "+grounded_answer fallthrough (call failed or no JSON)",
-                    level="warn",
-                )
-                # Fall through to normal streaming path
-
+        # Streaming: the response headers and response.created /
+        # response.in_progress go out before any upstream wait, and every
+        # wait (the grounded-answer call, the upstream's response headers,
+        # each chunk) runs inside the stream under a periodic
+        # response.in_progress keepalive. A slow upstream (CPU prompt
+        # reading takes minutes) then never looks like a dead connection to
+        # the client, and an upstream failure after the headers went out
+        # ends the stream with response.failed. Same shape as a silent
+        # keep_alive frame on a fixed interval
+        # (claude-scripts/cli/remoteIO.ts:174-195).
         if is_streaming:
-            ollama_body["stream"] = True
-            client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0))
-            try:
-                req = client.build_request("POST", upstream, json=ollama_body)
-                resp = await client.send(req, stream=True)
-                if resp.status_code >= 400:
-                    error_body = await resp.aread()
-                    await client.aclose()
-                    proxy_log("PROXY", f"Ollama error: {resp.status_code} {error_body[:300]}", level="error")
-                    return Response(content=error_body, status_code=resp.status_code, media_type="application/json")
-            except Exception as e:
-                await client.aclose()
-                return Response(content=json.dumps({"error": str(e)}).encode(), status_code=502)
-
             adapter = StreamAdapter(
                 f"resp_{uuid.uuid4().hex[:24]}",
                 f"msg_{uuid.uuid4().hex[:24]}",
                 original_model,
             )
             adapter.start()
+            keepalive_s = _stream_keepalive_seconds()
+            # Grounded-answer interception. Fires when the model is at the
+            # structural moment for a final answer (synthesis trigger met).
+            # Replaces the upstream streaming call with a non-streaming
+            # format=schema call, then synthesizes a streaming response from
+            # the unwrapped `answer` field. Citation verification appended
+            # as an annotation. See _should_force_grounded_answer comment
+            # block for the structural rationale.
+            grounded_messages = (
+                _flatten_messages_for_format(chat_body["messages"])
+                if _should_force_grounded_answer(chat_body["messages"]) else None
+            )
+            _set_upstream_stream(upstream_body, True)
 
             async def stream_responses():
+                yield adapter.drain_sse()
+
+                if grounded_messages is not None:
+                    task = asyncio.ensure_future(_ollama_grounded_answer_call(
+                        grounded_messages, upstream_body.get("model", original_model), NUM_CTX,
+                    ))
+                    try:
+                        while not (await asyncio.wait({task}, timeout=keepalive_s))[0]:
+                            adapter.keepalive()
+                            yield adapter.drain_sse()
+                    finally:
+                        task.cancel()  # no-op once done
+                    try:
+                        grounded = task.result()
+                    except Exception as e:
+                        proxy_log("FILTER", f"+grounded_answer error: {e}", level="warn")
+                        grounded = None
+                    final_text = _grounded_final_text(grounded, chat_body["messages"])
+                    if final_text is not None:
+                        # Feed the answer through the adapter as a single Chat
+                        # Completions chunk; it emits the Responses API events.
+                        adapter.feed({"choices": [{
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": final_text},
+                            "finish_reason": None,
+                        }]})
+                        adapter.feed({
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            "usage": {
+                                "prompt_tokens": len(json.dumps(grounded_messages)) // 4,
+                                "completion_tokens": len(final_text) // 4,
+                            },
+                        })
+                        proxy_log(
+                            "STREAM",
+                            f"done content_chars={len(final_text)} tool_calls=0 "
+                            f"(grounded)",
+                            data={"content_chars": len(final_text), "tool_calls": 0,
+                                  "grounded": True},
+                        )
+                        yield adapter.drain_sse()
+                        return
+                    proxy_log(
+                        "FILTER",
+                        "+grounded_answer fallthrough (call failed or no JSON)",
+                        level="warn",
+                    )
+                    # Fall through to normal streaming path
+
                 tc_counter = 0  # Running tool call index across chunks
                 content_chars_total = 0
                 tool_calls_total = 0
-                try:
-                    for et, ed in adapter.drain():
-                        yield f"event: {et}\ndata: {json.dumps(ed)}\n\n"
+                async with contextlib.aclosing(
+                    _upstream_stream_chunks(upstream, upstream_body, keepalive_s)
+                ) as chunks:
+                    async for ollama_chunk in chunks:
+                        if ollama_chunk is _KEEPALIVE:
+                            adapter.keepalive()
+                            yield adapter.drain_sse()
+                            continue
+                        if ollama_chunk.get("upstream_error"):
+                            # Upstream failed (logged at the source): end as a
+                            # failed response, not as an empty completion.
+                            adapter.fail(ollama_chunk["upstream_error"])
+                            yield adapter.drain_sse()
+                            break
+                        msg = ollama_chunk.get("message", {})
+                        done = ollama_chunk.get("done", False)
+                        # DEBUG: tally content + tool calls per stream
+                        if msg.get("content"):
+                            content_chars_total += len(msg["content"])
+                        if msg.get("tool_calls"):
+                            tool_calls_total += len(msg["tool_calls"])
+                        if done:
+                            proxy_log("STREAM", f"done content_chars={content_chars_total} "
+                                      f"tool_calls={tool_calls_total}",
+                                      data={"content_chars": content_chars_total,
+                                            "tool_calls": tool_calls_total,
+                                            "prompt_tokens": ollama_chunk.get("prompt_eval_count", 0),
+                                            "completion_tokens": ollama_chunk.get("eval_count", 0)})
+                            if content_chars_total == 0 and tool_calls_total == 0:
+                                proxy_log("STREAM", f"EMPTY OUTPUT — last ollama chunk: "
+                                          f"{json.dumps(ollama_chunk)[:500]}",
+                                          level="warn")
+                        chat_chunk = {
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": None,
+                            }],
+                        }
+                        if msg.get("content"):
+                            chat_chunk["choices"][0]["delta"]["content"] = msg["content"]
+                        if msg.get("role"):
+                            chat_chunk["choices"][0]["delta"]["role"] = msg["role"]
+                        if msg.get("tool_calls"):
+                            tc_deltas = []
+                            for tc in msg["tool_calls"]:
+                                func = tc.get("function", {})
+                                args = func.get("arguments", {})
+                                if isinstance(args, dict):
+                                    args = json.dumps(args)
+                                tool_name = func.get("name", "")
+                                tool_name, args = fix_tool_call_params(tool_name, args)
+                                call_id = f"call_{uuid.uuid4().hex[:8]}"
+                                _tool_call_cache[call_id] = args
+                                tc_deltas.append({
+                                    "index": tc_counter,
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {"name": tool_name, "arguments": args},
+                                })
+                                tc_counter += 1
+                            chat_chunk["choices"][0]["delta"]["tool_calls"] = tc_deltas
+                            proxy_log("PROXY", f"Tool call: {json.dumps(tc_deltas)[:500]}")
+                        if done:
+                            chat_chunk["choices"][0]["finish_reason"] = "tool_calls" if msg.get("tool_calls") else "stop"
+                            chat_chunk["usage"] = {
+                                "prompt_tokens": ollama_chunk.get("prompt_eval_count", 0),
+                                "completion_tokens": ollama_chunk.get("eval_count", 0),
+                            }
 
-                    buffer = ""
-                    async for chunk in resp.aiter_bytes():
-                        buffer += chunk.decode("utf-8", errors="replace")
-                        # Ollama native API uses NDJSON (one JSON per line)
-                        while "\n" in buffer:
-                            line, buffer = buffer.split("\n", 1)
-                            line = line.strip()
-                            if not line:
-                                continue
-                            try:
-                                ollama_chunk = json.loads(line)
-                                msg = ollama_chunk.get("message", {})
-                                done = ollama_chunk.get("done", False)
-                                # DEBUG: tally content + tool calls per stream
-                                if msg.get("content"):
-                                    content_chars_total += len(msg["content"])
-                                if msg.get("tool_calls"):
-                                    tool_calls_total += len(msg["tool_calls"])
-                                if done:
-                                    proxy_log("STREAM", f"done content_chars={content_chars_total} "
-                                              f"tool_calls={tool_calls_total}",
-                                              data={"content_chars": content_chars_total,
-                                                    "tool_calls": tool_calls_total,
-                                                    "prompt_tokens": ollama_chunk.get("prompt_eval_count", 0),
-                                                    "completion_tokens": ollama_chunk.get("eval_count", 0)})
-                                    if content_chars_total == 0 and tool_calls_total == 0:
-                                        proxy_log("STREAM", f"EMPTY OUTPUT — last ollama chunk: "
-                                                  f"{json.dumps(ollama_chunk)[:500]}",
-                                                  level="warn")
-                                chat_chunk = {
-                                    "choices": [{
-                                        "index": 0,
-                                        "delta": {},
-                                        "finish_reason": None,
-                                    }],
-                                }
-                                if msg.get("content"):
-                                    chat_chunk["choices"][0]["delta"]["content"] = msg["content"]
-                                if msg.get("role"):
-                                    chat_chunk["choices"][0]["delta"]["role"] = msg["role"]
-                                if msg.get("tool_calls"):
-                                    tc_deltas = []
-                                    for tc in msg["tool_calls"]:
-                                        func = tc.get("function", {})
-                                        args = func.get("arguments", {})
-                                        if isinstance(args, dict):
-                                            args = json.dumps(args)
-                                        tool_name = func.get("name", "")
-                                        tool_name, args = fix_tool_call_params(tool_name, args)
-                                        call_id = f"call_{uuid.uuid4().hex[:8]}"
-                                        _tool_call_cache[call_id] = args
-                                        tc_deltas.append({
-                                            "index": tc_counter,
-                                            "id": call_id,
-                                            "type": "function",
-                                            "function": {"name": tool_name, "arguments": args},
-                                        })
-                                        tc_counter += 1
-                                    chat_chunk["choices"][0]["delta"]["tool_calls"] = tc_deltas
-                                    proxy_log("PROXY", f"Tool call: {json.dumps(tc_deltas)[:500]}")
-                                if done:
-                                    chat_chunk["choices"][0]["finish_reason"] = "tool_calls" if msg.get("tool_calls") else "stop"
-                                    chat_chunk["usage"] = {
-                                        "prompt_tokens": ollama_chunk.get("prompt_eval_count", 0),
-                                        "completion_tokens": ollama_chunk.get("eval_count", 0),
-                                    }
-
-                                adapter.feed(chat_chunk)
-                                for et, ed in adapter.drain():
-                                    yield f"event: {et}\ndata: {json.dumps(ed)}\n\n"
-                            except json.JSONDecodeError:
-                                pass
-                finally:
-                    await resp.aclose()
-                    await client.aclose()
+                        adapter.feed(chat_chunk)
+                        frames = adapter.drain_sse()
+                        if frames:
+                            yield frames
 
             return StreamingResponse(stream_responses(), media_type="text/event-stream")
 
         else:
-            ollama_body["stream"] = False
-            async with httpx.AsyncClient(timeout=300.0) as client:
-                resp = await client.post(upstream, json=ollama_body)
+            _set_upstream_stream(upstream_body, False)
+            async with httpx.AsyncClient(timeout=_upstream_timeout(300.0)) as client:
+                try:
+                    resp = await client.post(upstream, json=upstream_body,
+                                             headers=_upstream_headers())
+                except httpx.RequestError as e:
+                    return _upstream_failure_response(e)
                 if resp.status_code >= 400:
-                    proxy_log("PROXY", f"Ollama error: {resp.status_code} {resp.content[:300]}", level="error")
+                    proxy_log("PROXY", f"{_UPSTREAM_LABEL} error: {resp.status_code} {resp.content[:300]}", level="error")
                     return Response(content=resp.content, status_code=resp.status_code, media_type="application/json")
                 try:
-                    ollama_resp = resp.json()
+                    ollama_resp = _as_ollama_response(resp.json())
                     chat_resp = ollama_response_to_chat(ollama_resp, original_model)
                     return Response(
                         content=json.dumps(chat_response_to_responses(chat_resp, original_model)).encode(),
@@ -6267,72 +6712,71 @@ async def proxy(request: Request, path: str):
             if elevated_temp > 0:
                 proxy_log("FILTER", f"+temp_escalation (loop detected, temp={elevated_temp})")
 
-            ollama_body = chat_to_ollama_request(data)
-            upstream = f"{OLLAMA_URL}/api/chat"
+            upstream, upstream_body = _upstream_chat_request(data)
             is_streaming = data.get("stream", False)
 
             if is_streaming:
-                ollama_body["stream"] = True
-                client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0))
-                req = client.build_request("POST", upstream, json=ollama_body)
-                resp = await client.send(req, stream=True)
-                if resp.status_code >= 400:
-                    error_body = await resp.aread()
-                    await client.aclose()
-                    return Response(content=error_body, status_code=resp.status_code, media_type="application/json")
+                # Same shape as the /responses stream: headers at once, the
+                # upstream awaited inside the stream, an SSE comment as the
+                # keepalive (OpenAI clients skip comment lines), and an
+                # upstream failure after the headers ended as an error chunk.
+                _set_upstream_stream(upstream_body, True)
+                keepalive_s = _stream_keepalive_seconds()
 
-                # Convert Ollama NDJSON stream to SSE for Chat Completions format
+                # Convert the upstream stream (Ollama NDJSON, or OpenAI SSE folded
+                # to the same chunk shape) to SSE for Chat Completions format
                 async def stream_chat():
-                    try:
-                        buffer = ""
-                        async for chunk in resp.aiter_bytes():
-                            buffer += chunk.decode("utf-8", errors="replace")
-                            while "\n" in buffer:
-                                line, buffer = buffer.split("\n", 1)
-                                line = line.strip()
-                                if not line:
-                                    continue
-                                try:
-                                    ollama_chunk = json.loads(line)
-                                    msg = ollama_chunk.get("message", {})
-                                    done = ollama_chunk.get("done", False)
-                                    chat_chunk = {"choices": [{"index": 0, "delta": {}, "finish_reason": None}]}
-                                    if msg.get("content"):
-                                        chat_chunk["choices"][0]["delta"]["content"] = msg["content"]
-                                    if msg.get("tool_calls"):
-                                        tcs = []
-                                        for i, tc in enumerate(msg["tool_calls"]):
-                                            func = tc.get("function", {})
-                                            args = func.get("arguments", {})
-                                            if isinstance(args, dict):
-                                                args = json.dumps(args)
-                                            tool_name = func.get("name", "")
-                                            tool_name, args = fix_tool_call_params(tool_name, args)
-                                            tcs.append({"index": i, "id": f"call_{uuid.uuid4().hex[:8]}", "type": "function",
-                                                        "function": {"name": tool_name, "arguments": args}})
-                                        chat_chunk["choices"][0]["delta"]["tool_calls"] = tcs
-                                    if done:
-                                        chat_chunk["choices"][0]["finish_reason"] = "stop"
-                                        chat_chunk["usage"] = {
-                                            "prompt_tokens": ollama_chunk.get("prompt_eval_count", 0),
-                                            "completion_tokens": ollama_chunk.get("eval_count", 0),
-                                        }
-                                    yield f"data: {json.dumps(chat_chunk)}\n\n"
-                                except json.JSONDecodeError:
-                                    pass
-                        yield "data: [DONE]\n\n"
-                    finally:
-                        await resp.aclose()
-                        await client.aclose()
+                    async with contextlib.aclosing(
+                        _upstream_stream_chunks(upstream, upstream_body, keepalive_s)
+                    ) as chunks:
+                        async for ollama_chunk in chunks:
+                            if ollama_chunk is _KEEPALIVE:
+                                yield ": keepalive\n\n"
+                                continue
+                            if ollama_chunk.get("upstream_error"):
+                                # Upstream failed (logged at the source): forward
+                                # it as an OpenAI SSE error chunk, which OpenAI
+                                # clients raise as an error.
+                                yield f"data: {json.dumps({'error': ollama_chunk['upstream_error']})}\n\n"
+                                break
+                            msg = ollama_chunk.get("message", {})
+                            done = ollama_chunk.get("done", False)
+                            chat_chunk = {"choices": [{"index": 0, "delta": {}, "finish_reason": None}]}
+                            if msg.get("content"):
+                                chat_chunk["choices"][0]["delta"]["content"] = msg["content"]
+                            if msg.get("tool_calls"):
+                                tcs = []
+                                for i, tc in enumerate(msg["tool_calls"]):
+                                    func = tc.get("function", {})
+                                    args = func.get("arguments", {})
+                                    if isinstance(args, dict):
+                                        args = json.dumps(args)
+                                    tool_name = func.get("name", "")
+                                    tool_name, args = fix_tool_call_params(tool_name, args)
+                                    tcs.append({"index": i, "id": f"call_{uuid.uuid4().hex[:8]}", "type": "function",
+                                                "function": {"name": tool_name, "arguments": args}})
+                                chat_chunk["choices"][0]["delta"]["tool_calls"] = tcs
+                            if done:
+                                chat_chunk["choices"][0]["finish_reason"] = "stop"
+                                chat_chunk["usage"] = {
+                                    "prompt_tokens": ollama_chunk.get("prompt_eval_count", 0),
+                                    "completion_tokens": ollama_chunk.get("eval_count", 0),
+                                }
+                            yield f"data: {json.dumps(chat_chunk)}\n\n"
+                    yield "data: [DONE]\n\n"
 
                 return StreamingResponse(stream_chat(), media_type="text/event-stream")
             else:
-                ollama_body["stream"] = False
-                async with httpx.AsyncClient(timeout=300.0) as client:
-                    resp = await client.post(upstream, json=ollama_body)
+                _set_upstream_stream(upstream_body, False)
+                async with httpx.AsyncClient(timeout=_upstream_timeout(300.0)) as client:
+                    try:
+                        resp = await client.post(upstream, json=upstream_body,
+                                                 headers=_upstream_headers())
+                    except httpx.RequestError as e:
+                        return _upstream_failure_response(e)
                     if resp.status_code >= 400:
                         return Response(content=resp.content, status_code=resp.status_code, media_type="application/json")
-                    ollama_resp = resp.json()
+                    ollama_resp = _as_ollama_response(resp.json())
                     chat_resp = ollama_response_to_chat(ollama_resp)
                     return Response(content=json.dumps(chat_resp).encode(), status_code=200, media_type="application/json")
 
@@ -6341,19 +6785,32 @@ async def proxy(request: Request, path: str):
             return Response(content=json.dumps({"error": str(e)}).encode(), status_code=500)
 
     # ── Generic passthrough ───────────────────────────────────────────
-    upstream = f"{OLLAMA_URL}/{path}"
+    upstream = _passthrough_url(path)
     if request.url.query:
         upstream += f"?{request.url.query}"
 
     proxy_log("PROXY", f"Passthrough {request.method} /{path} -> {upstream}")
 
+    # With an upstream key, the client's own Authorization (e.g. LiteLLM's)
+    # is replaced by the upstream's; with none, headers forward as before.
+    auth = _upstream_headers()
+    if auth:
+        headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+        headers.update(auth)
+
     if request.method == "HEAD":
         async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.head(upstream, headers=headers)
+            try:
+                resp = await client.head(upstream, headers=headers)
+            except httpx.RequestError as e:
+                return _upstream_failure_response(e)
             return Response(content=b"", status_code=resp.status_code)
 
-    async with httpx.AsyncClient(timeout=300.0) as client:
-        resp = await client.request(method=request.method, url=upstream, headers=headers, content=body)
+    async with httpx.AsyncClient(timeout=_upstream_timeout(300.0)) as client:
+        try:
+            resp = await client.request(method=request.method, url=upstream, headers=headers, content=body)
+        except httpx.RequestError as e:
+            return _upstream_failure_response(e)
         return Response(content=resp.content, status_code=resp.status_code,
                         headers={k: v for k, v in resp.headers.items() if k.lower() not in STRIP_HEADERS},
                         media_type=resp.headers.get("content-type"))

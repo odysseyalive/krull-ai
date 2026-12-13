@@ -134,6 +134,25 @@ run_update() {
             fi
         fi
 
+        # Pick the inference engine and write it to .env, as scripts/update.sh
+        # does. Only when .env has none yet (the first update onto this
+        # version): this container sees the host's PCI bus but has no
+        # nvidia-smi, so it would read every NVIDIA card as unsupported.
+        # ./krull start re-detects on the host.
+        # The llm bind source, made here and handed to the repo's owner so
+        # compose does not create it as root (./krull install-model writes it).
+        for d in "$REPO/data/models" "$REPO/data/strata"; do
+            [ -d "$d" ] || { mkdir -p "$d" && chown "$(stat -c %u:%g "$REPO/data")" "$d"; } \
+                || echo "[$(date -Iseconds)] Could not create $d"
+        done
+        if ! grep -q '^KRULL_BACKEND=' "$REPO/.env" 2>/dev/null; then
+            echo "[$(date -Iseconds)] Running detect-backend.sh --write"
+            if ! bash "$REPO/scripts/detect-backend.sh" --write; then
+                write_status "failed" "detect-backend.sh failed"
+                return 1
+            fi
+        fi
+
         write_status "running" "Rebuilding services"
 
         # Rebuild every service EXCEPT this one. If the updater rebuilds

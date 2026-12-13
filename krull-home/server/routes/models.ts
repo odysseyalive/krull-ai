@@ -1,125 +1,90 @@
 import { Router } from "express";
 import path from "node:path";
+import { readEngineConfig, modelStatus, probeEngine, pickEngineModelId } from "../lib/models.js";
+import { createJob, getJob, type Job } from "../lib/jobs.js";
 import {
-  RECOMMENDED_MODELS,
-  listInstalledModels,
-  deleteInstalledModel,
-  computeContextSuggestion,
-} from "../lib/models.js";
-import { createJob } from "../lib/jobs.js";
-import { selectActiveModel, startModelPull } from "../lib/modelInstaller.js";
+  readWebuiDefaultModel,
+  setWebuiDefaultModel,
+  startModelInstall,
+} from "../lib/modelInstaller.js";
 import { readEnvFile, getValue } from "../lib/envFile.js";
-import { detectHardware } from "../lib/hardware.js";
 
 const router = Router();
 const REPO = process.env.KRULL_REPO ?? "/workspace";
 
+/* One install at a time: two curls resuming the same shard would corrupt it. */
+let installJobId: string | null = null;
+
+function runningInstall(): Job | undefined {
+  const job = installJobId ? getJob(installJobId) : undefined;
+  if (!job || job.phase === "done" || job.phase === "failed") return undefined;
+  return job;
+}
+
+async function strataKey(): Promise<string | undefined> {
+  const env = await readEnvFile(path.join(REPO, ".env"));
+  return getValue(env, "KRULL_STRATA_KEY") || undefined;
+}
+
+/**
+ * The model card: the engine the hardware check picked (from .env), whether
+ * it serves, and Open WebUI's current default. The Strata key is used for
+ * the probe and never returned.
+ */
 router.get("/models", async (_req, res) => {
-  const [installed, env, hardware] = await Promise.all([
-    listInstalledModels(),
-    readEnvFile(path.join(REPO, ".env")),
-    detectHardware(),
+  const engine = await readEngineConfig();
+  const [model, chatDefault] = await Promise.all([
+    modelStatus(engine, engine.backend === "strata" ? await strataKey() : undefined),
+    readWebuiDefaultModel(),
   ]);
-  const installedSet = new Set(installed);
-  const active = getValue(env, "OLLAMA_MODEL") ?? "";
-  // Parallelism + KV-cache type shape the per-request VRAM budget, so the
-  // context-window suggestion must account for both.
-  const numParallel = parseInt(getValue(env, "OLLAMA_NUM_PARALLEL") ?? "1", 10);
-  const kvCacheType = getValue(env, "OLLAMA_KV_CACHE_TYPE") ?? "f16";
-  const suggestOpts = {
-    numParallel: Number.isFinite(numParallel) ? numParallel : 1,
-    kvCacheType,
-  };
   res.json({
-    active,
-    recommended: RECOMMENDED_MODELS.map((m) => ({
-      ...m,
-      installed: installedSet.has(m.key),
-      active: m.key === active,
-      contextSuggestion: computeContextSuggestion(m, hardware.gpu, suggestOpts),
-    })),
-    other: installed.filter(
-      (name) => !RECOMMENDED_MODELS.some((m) => m.key === name),
-    ),
+    model,
+    chatDefault,
+    installJobId: runningInstall()?.id ?? null,
+    hostCommand: engine.backend ? "./krull install-model" : "./krull start",
   });
 });
 
-router.post("/models/install", async (req, res) => {
-  const body = req.body as { key?: string } | undefined;
-  if (!body || typeof body.key !== "string") {
-    res.status(400).json({ error: "expected { key }" });
-    return;
-  }
-  const recommended = RECOMMENDED_MODELS.find((m) => m.key === body.key);
-  if (!recommended) {
-    res.status(404).json({ error: `unknown recommended model: ${body.key}` });
-    return;
-  }
-  const job = createJob("model", recommended.key);
-  startModelPull(job, recommended.key);
-  res.json({ jobId: job.id, key: recommended.key });
-});
-
-/**
- * Remove a locally-pulled model. Refuses to delete the currently active
- * model — the user must switch to a different brain first. Mirrors the
- * library /api/library/delete pattern but goes through Ollama's HTTP
- * delete endpoint rather than the library installer.
- */
-router.delete("/models/:key", async (req, res) => {
-  const key = req.params.key;
-  // Same regex selectActiveModel uses to gate yaml substitution. Keeps
-  // the model name from doing anything weird if it ever flows into a
-  // shell or path context.
-  if (!/^[\w./:-]+$/.test(key)) {
-    res.status(400).json({ error: `unsafe model key: ${key}` });
-    return;
-  }
-  const [installed, env] = await Promise.all([
-    listInstalledModels(),
-    readEnvFile(path.join(REPO, ".env")),
-  ]);
-  if (!installed.includes(key)) {
-    res.status(404).json({ error: `model is not installed: ${key}` });
-    return;
-  }
-  const active = getValue(env, "OLLAMA_MODEL") ?? "";
-  if (active === key) {
+router.post("/models/install", async (_req, res) => {
+  const engine = await readEngineConfig();
+  if (engine.backend !== "llamacpp") {
     res.status(409).json({
-      error: `refusing to delete the active model. Switch to a different brain first, then delete this one.`,
+      error: engine.backend
+        ? "This machine runs Strata, which installs on the host: run ./krull install-model."
+        : "No engine detected yet: run ./krull start on the host first.",
     });
     return;
   }
-  try {
-    await deleteInstalledModel(key);
-  } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+  const running = runningInstall();
+  if (running) {
+    res.json({ jobId: running.id, key: engine.model });
     return;
   }
-  res.json({ ok: true, deleted: key });
+  const job = createJob("model", engine.model);
+  installJobId = job.id;
+  startModelInstall(job, engine);
+  res.json({ jobId: job.id, key: engine.model });
 });
 
-router.post("/models/select", async (req, res) => {
-  const body = req.body as { key?: string } | undefined;
-  if (!body || typeof body.key !== "string") {
-    res.status(400).json({ error: "expected { key }" });
-    return;
-  }
-  // Allow both recommended and previously-pulled custom models.
-  const installed = await listInstalledModels();
-  if (!installed.includes(body.key)) {
-    res.status(400).json({
-      error: `model is not installed: ${body.key}. Pull it first.`,
-    });
+/** Point Open WebUI's default model at the id the engine reports. */
+router.post("/models/chat-default", async (_req, res) => {
+  const engine = await readEngineConfig();
+  const probe = await probeEngine(
+    engine,
+    engine.backend === "strata" ? await strataKey() : undefined,
+  );
+  const modelId = pickEngineModelId(probe.modelIds);
+  if (probe.status !== "ready" || !modelId) {
+    res.status(409).json({ error: "The engine is not serving a model yet." });
     return;
   }
   try {
-    await selectActiveModel(body.key);
+    await setWebuiDefaultModel(modelId);
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    res.status(502).json({ error: (err as Error).message });
     return;
   }
-  res.json({ ok: true, active: body.key });
+  res.json({ ok: true, modelId });
 });
 
 export default router;

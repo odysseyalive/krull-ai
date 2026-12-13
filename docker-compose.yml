@@ -1,5 +1,10 @@
 services:
+  # DEPRECATED. Qwen4 runs on Strata or the llm service below, chosen by
+  # scripts/detect-backend.sh. Kept defined so an existing install can still
+  # start it on purpose (COMPOSE_PROFILES=legacy-ollama); it no longer starts
+  # by default. Its ./data/ollama bind mount, and every model in it, stays.
   ollama:
+    profiles: ["legacy-ollama"]
     image: ollama/ollama:latest
     container_name: krull-ollama
     restart: "no"
@@ -25,11 +30,53 @@ services:
       # parallel. Default 1 (serialize) matches Ollama's own default.
       - OLLAMA_NUM_PARALLEL=${OLLAMA_NUM_PARALLEL:-1}
 
+  # CPU inference engine: llama.cpp llama-server serving Qwen4-35B-A3B from
+  # ./data/models (read-only; ./krull install-model downloads the GGUF shards).
+  # Started only on the llamacpp backend: scripts/detect-backend.sh writes
+  # COMPOSE_PROFILES=cpu to .env, which every compose call (start.sh,
+  # update.sh, krull-updater) reads the same way it reads COMPOSE_FILE.
+  # On Strata hardware the engine runs on the host instead (KRULL_STRATA_PORT,
+  # default 8080).
+  #
+  # Image pinned to server-b13043 (Qwen4 support landed at b12973, llama.cpp
+  # v1.1.1). Override with KRULL_LLM_IMAGE=ghcr.io/ggml-org/llama.cpp:server-b<N>.
+  #
+  # Every server flag lives here. KRULL_LLM_FLAGS replaces the tuning flags
+  # as one string; the model path, context and listen address stay fixed.
+  # Reached by sse-proxy and Open WebUI as http://krull-llm:8090/v1. Also
+  # published on host loopback only, for scripts/krull-codex; the host port
+  # is 8091 because kiwix-front already publishes host port 8090.
+  llm:
+    profiles: ["cpu"]
+    image: ${KRULL_LLM_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-b13043}
+    container_name: krull-llm
+    restart: "no"
+    ports:
+      - "127.0.0.1:${KRULL_LLM_HOST_PORT:-8091}:8090"
+    volumes:
+      - ./data/models:/models:ro
+    command: >-
+      -m /models/${KRULL_MODEL:-qwen4-35b-a3b}/Qwen4-35B-A3B-${KRULL_MODEL_VARIANT:-UD-IQ3_XXS}-00001-of-00002.gguf
+      -c ${KRULL_CONTEXT:-65536}
+      --host 0.0.0.0 --port 8090
+      ${KRULL_LLM_FLAGS:--ngl 0 -t 4 --jinja -lm mmap -lzm on --reasoning-format deepseek -np 1}
+    # The image's own HEALTHCHECK probes :8080; this server listens on 8090.
+    # /health answers 503 while the model loads (~30 s from mmap), so allow a
+    # start period before failures count.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
   open-webui:
     image: ghcr.io/open-webui/open-webui:main
     container_name: krull-webui
     depends_on:
-      - ollama
+      llm:
+        condition: service_started
+        required: false
     restart: "no"
     # default for the rest of the stack; web-internal to reach the web broker.
     networks:
@@ -37,9 +84,23 @@ services:
       - web-internal
     ports:
       - "3000:8080"
+    # Strata runs on the host; host.docker.internal reaches it on Linux too.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./data/webui:/app/backend/data
     environment:
+      # Chat goes to the active engine over its OpenAI API (UPSTREAM_URL is
+      # written by scripts/detect-backend.sh). The Ollama connection is off;
+      # OLLAMA_BASE_URL only matters under the legacy-ollama profile.
+      # Open WebUI stores connections in its database after first boot and
+      # then ignores these env values, so scripts/setup.sh (run by ./krull
+      # update, on first boot and by ./krull setup) syncs the saved
+      # connection to UPSTREAM_URL and turns the Ollama connection off.
+      - ENABLE_OLLAMA_API=false
+      - ENABLE_OPENAI_API=true
+      - OPENAI_API_BASE_URL=${UPSTREAM_URL:-http://krull-llm:8090/v1}
+      - OPENAI_API_KEY=${KRULL_STRATA_KEY:-krull-local}
       - OLLAMA_BASE_URL=http://krull-ollama:11434
       - WEBUI_SECRET_KEY=${WEBUI_SECRET_KEY:-changeme-generate-a-real-key}
       - WEBUI_AUTH=False
@@ -178,12 +239,19 @@ services:
     build: ./proxy
     container_name: krull-sse-proxy
     depends_on:
-      - ollama
-      - searxng
-      - photon
+      searxng:
+        condition: service_started
+      photon:
+        condition: service_started
+      llm:
+        condition: service_started
+        required: false
     restart: "no"
     ports:
       - "4001:8081"
+    # Strata runs on the host; host.docker.internal reaches it on Linux too.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     # Mount the user's home read-only at the same path so the proxy can
     # read .claude/skills directories from any project the user is in.
     # Absolute paths Claude Code reports (e.g. cwd) resolve identically
@@ -198,6 +266,14 @@ services:
       - ./proxy:/app
       - ./logs:/app/logs
     environment:
+      # The engine, written to .env by scripts/detect-backend.sh: OpenAI Chat
+      # Completions at UPSTREAM_URL (krull-llm on CPU, host Strata on GPU).
+      # An empty UPSTREAM_TIMEOUT_SECONDS keeps the proxy's own defaults.
+      - UPSTREAM_API=${UPSTREAM_API:-openai}
+      - UPSTREAM_URL=${UPSTREAM_URL:-http://krull-llm:8090/v1}
+      - UPSTREAM_TIMEOUT_SECONDS=${UPSTREAM_TIMEOUT_SECONDS:-}
+      # Strata's API key (empty on llamacpp, which runs without one).
+      - UPSTREAM_API_KEY=${KRULL_STRATA_KEY:-}
       - OLLAMA_URL=http://krull-ollama:11434
       - SEARXNG_URL=http://krull-searxng:8080
       - KIWIX_URL=http://krull-kiwix:8080
@@ -210,8 +286,11 @@ services:
       - PHOTON_URL=http://krull-photon:2322
       - TILESERVER_URL=http://localhost:8070
       - SEARCH_RESULTS=5
-      - OLLAMA_NUM_CTX=${OLLAMA_NUM_CTX:-131072}
-      - CONTEXT_COMPACT_LIMIT=${CONTEXT_COMPACT_LIMIT:-98304}
+      # The proxy's window and compaction point follow the engine the
+      # detector picked (KRULL_COMPACT_LIMIT is 75% of KRULL_CONTEXT); the
+      # proxy reads them under their Ollama-era names.
+      - OLLAMA_NUM_CTX=${KRULL_CONTEXT:-65536}
+      - CONTEXT_COMPACT_LIMIT=${KRULL_COMPACT_LIMIT:-49152}
       - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-30m}
       - KRULL_TOOL_CALL_HARD_CAP=${KRULL_TOOL_CALL_HARD_CAP:-20}
       - KRULL_HOST_HOME=${HOME}
@@ -311,6 +390,9 @@ services:
       - .:/workspace
       # Docker socket so we can restart sibling containers (kiwix, tileserver) after install/delete
       - /var/run/docker.sock:/var/run/docker.sock
+    # The Settings page checks a host-side Strata server (Linux needs this mapping).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       - PORT=8000
       - KRULL_REPO=/workspace

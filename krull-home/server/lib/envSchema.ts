@@ -8,6 +8,9 @@
  * matches what the page shows. Compose passes most of these as `${VAR}`
  * interpolations baked at create-time, so a *recreate* (not a plain restart)
  * is what actually applies a changed value — see routes/env.ts.
+ *
+ * `readOnly` fields are written by scripts/detect-backend.sh on the host
+ * (./krull start). The page shows them; the env route refuses to write them.
  */
 export type EnvFieldKind = "text" | "number" | "secret";
 
@@ -27,126 +30,147 @@ export interface EnvField {
    * OLLAMA_CONTEXT_LENGTH, so it declares { "krull-ollama": "OLLAMA_CONTEXT_LENGTH" }.
    */
   containerEnvNames?: Record<string, string>;
+  /** Shown but never written from the page: the hardware check owns it. */
+  readOnly?: boolean;
 }
+
+const DETECTED =
+  "Set by the hardware check (scripts/detect-backend.sh) when ./krull start runs.";
+const LEGACY = "Legacy (Ollama)";
+const LEGACY_NOTE =
+  "Deprecated Ollama path only (compose profile legacy-ollama, ./krull pull-model with KRULL_ALLOW_OLLAMA=1).";
 
 export const ENV_SCHEMA: EnvField[] = [
   {
-    key: "OLLAMA_MODEL",
+    key: "KRULL_BACKEND",
+    label: "Inference engine",
+    description: `strata (GPU) or llamacpp (CPU). ${DETECTED}`,
+    kind: "text",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
+    key: "KRULL_MODEL",
     label: "Default model",
-    description:
-      "Default model used by ./krull pull-model when no argument is given.",
+    description: `The model Krull installs and serves. ${DETECTED}`,
     kind: "text",
-    default: "gemma4:e2b",
-    group: "Ollama",
-    affects: ["krull-ollama"],
+    default: "qwen4-35b-a3b",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
   },
   {
-    key: "OLLAMA_NUM_CTX",
+    key: "KRULL_MODEL_VARIANT",
+    label: "Model variant",
+    description: `Strata pack (compact, balanced, ultra) or the llama.cpp quant (UD-IQ3_XXS). ${DETECTED}`,
+    kind: "text",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
+    key: "KRULL_CONTEXT",
     label: "Context window",
-    description:
-      "Token context window. Size it to your VRAM — the page suggests a value from detected GPU memory. Too large a window on limited VRAM can make requests die silently mid-generation.",
+    description: `Tokens the engine holds per request. ${DETECTED}`,
     kind: "number",
-    default: "65536",
-    group: "Ollama",
-    affects: ["krull-ollama", "krull-sse-proxy"],
-    containerEnvNames: { "krull-ollama": "OLLAMA_CONTEXT_LENGTH" },
-  },
-  {
-    key: "OLLAMA_PREFERRED_QUANT",
-    label: "Preferred quantization",
-    description:
-      "Preferred quantized variant when pulling models (e.g. q4_0). Applied on the next ./krull pull-model; does not retroactively re-quantize installed models.",
-    kind: "text",
-    default: "q4_0",
-    group: "Ollama",
+    group: "Engine",
     affects: [],
+    readOnly: true,
   },
   {
-    key: "OLLAMA_FLASH_ATTENTION",
-    label: "Flash attention",
-    description:
-      "Enable Ollama flash attention (1 = on). Reduces VRAM use and is required for quantized KV cache. Recommended on for tight-VRAM setups.",
-    kind: "text",
-    default: "1",
-    group: "Ollama",
-    affects: ["krull-ollama"],
-  },
-  {
-    key: "OLLAMA_KV_CACHE_TYPE",
-    label: "KV cache quantization",
-    description:
-      "Quantization for the KV cache (e.g. q8_0, q4_0, f16). q8_0 roughly halves KV-cache VRAM vs f16, letting a larger context window fit. Requires flash attention.",
-    kind: "text",
-    default: "q8_0",
-    group: "Ollama",
-    affects: ["krull-ollama"],
-  },
-  {
-    key: "OLLAMA_NUM_PARALLEL",
-    label: "Parallel request slots",
-    description:
-      "How many requests Ollama serves concurrently for the model — the REAL lever for running agents in parallel. Each slot needs its own KV cache, so VRAM scales as slots × context window (Ollama docs). 1 = serialize (safe, allows the biggest context); higher = agents run concurrently but each context must be smaller. The context-window suggestion below divides by this value.",
-    kind: "number",
-    default: "1",
-    group: "Ollama",
-    affects: ["krull-ollama"],
-  },
-  {
-    key: "OLLAMA_TEMPERATURE",
-    label: "Temperature",
-    description:
-      "0.6–0.7 for code/agent reliability, 0.8 balanced, 0.9 for more varied prose. Baked into the model on save (triggers a re-tune).",
-    kind: "number",
-    default: "0.6",
-    group: "Model parameters",
-    affects: [],
-  },
-  {
-    key: "OLLAMA_TOP_P",
-    label: "Top P",
-    description: "Nucleus sampling threshold. Baked into the model on save.",
-    kind: "number",
-    default: "0.8",
-    group: "Model parameters",
-    affects: [],
-  },
-  {
-    key: "OLLAMA_TOP_K",
-    label: "Top K",
-    description: "Limits sampling to the K most likely tokens. Baked into the model on save.",
-    kind: "number",
-    default: "20",
-    group: "Model parameters",
-    affects: [],
-  },
-  {
-    key: "OLLAMA_PRESENCE_PENALTY",
-    label: "Presence penalty",
-    description: "Discourages topic repetition. Baked into the model on save.",
-    kind: "number",
-    default: "1.5",
-    group: "Model parameters",
-    affects: [],
-  },
-  {
-    key: "OLLAMA_NUM_PREDICT",
-    label: "Max response tokens",
-    description:
-      "Caps tokens generated in a single response, preventing runaway generations. Baked into the model on save (triggers a re-tune).",
-    kind: "number",
-    default: "4096",
-    group: "Model parameters",
-    affects: [],
-  },
-  {
-    key: "CONTEXT_COMPACT_LIMIT",
+    key: "KRULL_COMPACT_LIMIT",
     label: "Auto-compact threshold",
-    description:
-      "Token count at which conversation history is auto-compacted. Should be roughly 75% of the context window.",
+    description: `Token count at which the SSE proxy compacts history: 75% of the context window. ${DETECTED}`,
     kind: "number",
-    default: "49152",
-    group: "Context management",
-    affects: ["krull-sse-proxy"],
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
+    key: "UPSTREAM_API",
+    label: "Engine API",
+    description: `The API the SSE proxy speaks to the engine. ${DETECTED}`,
+    kind: "text",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
+    key: "UPSTREAM_URL",
+    label: "Engine URL",
+    description: `Where the SSE proxy and Open WebUI reach the engine (OpenAI API, ends in /v1). ${DETECTED}`,
+    kind: "text",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
+    key: "UPSTREAM_TIMEOUT_SECONDS",
+    label: "Engine timeout",
+    description: `SSE proxy read timeout in seconds: 1800 on the CPU, empty keeps the proxy's defaults. ${DETECTED}`,
+    kind: "number",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
+    key: "COMPOSE_PROFILES",
+    label: "Compose profiles",
+    description: `cpu starts the krull-llm container; legacy-ollama starts Ollama. ${DETECTED}`,
+    kind: "text",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
+    key: "KRULL_LLM_FLAGS",
+    label: "llama.cpp flags",
+    description:
+      "llama-server tuning flags as one string (threads, GPU layers, reasoning format). Applies on the next ./krull start: the flags are part of the container's command, which a save cannot change.",
+    kind: "text",
+    default: "-ngl 0 -t 4 --jinja -lm mmap -lzm on --reasoning-format deepseek -np 1",
+    group: "Engine",
+    affects: [],
+  },
+  {
+    key: "KRULL_LLM_IMAGE",
+    label: "llama.cpp image",
+    description: "The pinned llama.cpp server image krull-llm runs. Change it in .env by hand.",
+    kind: "text",
+    default: "ghcr.io/ggml-org/llama.cpp:server-b13043",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
+    key: "KRULL_LLM_HOST_PORT",
+    label: "llama.cpp host port",
+    description: "Host loopback port for krull-llm (scripts/krull-codex uses it). Change it in .env by hand.",
+    kind: "number",
+    default: "8091",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
+    key: "KRULL_STRATA_PORT",
+    label: "Strata port",
+    description: "Host port Strata serves on. Change it in .env by hand, then run ./krull start.",
+    kind: "number",
+    default: "8080",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
+    key: "KRULL_STRATA_KEY",
+    label: "Strata API key",
+    description: "Generated by ./krull install-model on Strata machines.",
+    kind: "secret",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
   },
   {
     key: "KRULL_TOOL_CALL_HARD_CAP",
@@ -160,8 +184,7 @@ export const ENV_SCHEMA: EnvField[] = [
   },
   // NOTE: AGENT_MAX_PARALLEL, KRULL_AGENT_TOKEN_BUDGET and KRULL_AGENT_TIMEOUT_SECONDS
   // were removed — they were written to the per-session meta JSON but no consumer
-  // (proxy, krull-claude launcher, or Claude Code) ever read them. Real per-model
-  // request concurrency is OLLAMA_NUM_PARALLEL (see the Ollama group above).
+  // (proxy, krull-claude launcher, or Claude Code) ever read them.
   {
     key: "WEBUI_SECRET_KEY",
     label: "Open WebUI secret key",
@@ -201,6 +224,127 @@ export const ENV_SCHEMA: EnvField[] = [
     group: "FAA charts",
     affects: ["krull-tileserver"],
   },
+  // Legacy Ollama path. Ollama no longer starts by default, and nothing in
+  // krull-home pulls or re-tunes Ollama models any more. OLLAMA_NUM_CTX and
+  // CONTEXT_COMPACT_LIMIT no longer reach the SSE proxy: compose passes it
+  // KRULL_CONTEXT and KRULL_COMPACT_LIMIT under those names, so a save here
+  // must not recreate the proxy with the legacy values.
+  {
+    key: "OLLAMA_MODEL",
+    label: "Ollama model",
+    description: `Model ./krull pull-model pulls when given no argument. ${LEGACY_NOTE}`,
+    kind: "text",
+    group: LEGACY,
+    affects: [],
+  },
+  {
+    key: "OLLAMA_NUM_CTX",
+    label: "Ollama context window",
+    description: `Token context window Ollama loads models with. ${LEGACY_NOTE}`,
+    kind: "number",
+    default: "131072",
+    group: LEGACY,
+    affects: ["krull-ollama"],
+    containerEnvNames: { "krull-ollama": "OLLAMA_CONTEXT_LENGTH" },
+  },
+  {
+    key: "OLLAMA_PREFERRED_QUANT",
+    label: "Preferred quantization",
+    description: `Quantized variant ./krull pull-model tries first (e.g. q4_0). ${LEGACY_NOTE}`,
+    kind: "text",
+    default: "q4_0",
+    group: LEGACY,
+    affects: [],
+  },
+  {
+    key: "OLLAMA_FLASH_ATTENTION",
+    label: "Flash attention",
+    description: `Ollama flash attention (1 = on); required for a quantized KV cache. ${LEGACY_NOTE}`,
+    kind: "text",
+    default: "1",
+    group: LEGACY,
+    affects: ["krull-ollama"],
+  },
+  {
+    key: "OLLAMA_KV_CACHE_TYPE",
+    label: "KV cache quantization",
+    description: `Ollama KV cache quantization (q8_0, q4_0, f16). ${LEGACY_NOTE}`,
+    kind: "text",
+    default: "q8_0",
+    group: LEGACY,
+    affects: ["krull-ollama"],
+  },
+  {
+    key: "OLLAMA_NUM_PARALLEL",
+    label: "Parallel request slots",
+    description: `Requests Ollama serves at once; each slot needs its own KV cache. ${LEGACY_NOTE}`,
+    kind: "number",
+    default: "1",
+    group: LEGACY,
+    affects: ["krull-ollama"],
+  },
+  {
+    key: "OLLAMA_TEMPERATURE",
+    label: "Temperature",
+    description: `Baked into a model by ./krull pull-model. ${LEGACY_NOTE}`,
+    kind: "number",
+    default: "0.8",
+    group: LEGACY,
+    affects: [],
+  },
+  {
+    key: "OLLAMA_TOP_P",
+    label: "Top P",
+    description: `Baked into a model by ./krull pull-model. ${LEGACY_NOTE}`,
+    kind: "number",
+    default: "0.8",
+    group: LEGACY,
+    affects: [],
+  },
+  {
+    key: "OLLAMA_TOP_K",
+    label: "Top K",
+    description: `Baked into a model by ./krull pull-model. ${LEGACY_NOTE}`,
+    kind: "number",
+    default: "20",
+    group: LEGACY,
+    affects: [],
+  },
+  {
+    key: "OLLAMA_PRESENCE_PENALTY",
+    label: "Presence penalty",
+    description: `Baked into a model by ./krull pull-model. ${LEGACY_NOTE}`,
+    kind: "number",
+    default: "1.5",
+    group: LEGACY,
+    affects: [],
+  },
+  {
+    key: "OLLAMA_NUM_PREDICT",
+    label: "Max response tokens",
+    description: `Baked into a model by ./krull pull-model. ${LEGACY_NOTE}`,
+    kind: "number",
+    default: "4096",
+    group: LEGACY,
+    affects: [],
+  },
+  {
+    key: "CONTEXT_COMPACT_LIMIT",
+    label: "Ollama auto-compact threshold",
+    description: `Replaced by KRULL_COMPACT_LIMIT, which the SSE proxy now uses. ${LEGACY_NOTE}`,
+    kind: "number",
+    default: "98304",
+    group: LEGACY,
+    affects: [],
+  },
+  {
+    key: "KRULL_ALLOW_OLLAMA",
+    label: "Allow ./krull pull-model",
+    description: "Set to 1 to allow the deprecated Ollama pull path from the command line.",
+    kind: "text",
+    group: LEGACY,
+    affects: [],
+  },
 ];
 
 export function affectedContainersFor(changedKeys: string[]): string[] {
@@ -212,20 +356,6 @@ export function affectedContainersFor(changedKeys: string[]): string[] {
   return [...out];
 }
 
-/**
- * Sampling / generation parameters that ollama bakes into a model at
- * create-time via the Modelfile. Changing any of these in .env requires
- * re-tuning every installed model — they aren't read per-request, so just
- * writing the new value to .env has no effect on what ollama serves.
- */
-export const MODEL_TUNING_KEYS = [
-  "OLLAMA_TEMPERATURE",
-  "OLLAMA_TOP_P",
-  "OLLAMA_TOP_K",
-  "OLLAMA_PRESENCE_PENALTY",
-  "OLLAMA_NUM_PREDICT",
-] as const;
-
-export function changedKeysRequireRetune(changedKeys: string[]): boolean {
-  return changedKeys.some((k) => (MODEL_TUNING_KEYS as readonly string[]).includes(k));
+export function isReadOnlyKey(key: string): boolean {
+  return ENV_SCHEMA.some((f) => f.key === key && f.readOnly === true);
 }

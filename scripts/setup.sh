@@ -359,6 +359,168 @@ else
     fi
 fi
 
+# --- Point Open WebUI's saved connections at the inference engine ---
+# Open WebUI copies OPENAI_API_BASE_URL and ENABLE_OLLAMA_API from compose
+# into its database on first boot and reads only the database after that, so
+# an install that predates the engine switch keeps its old connections and
+# shows no models. Every run re-asserts them: the engine's OpenAI connection
+# at UPSTREAM_URL (as scripts/detect-backend.sh wrote it, seen from inside
+# the webui container), and the Ollama connection off unless the
+# legacy-ollama profile is on. Only the stock api.openai.com entry with no
+# key, an entry at krull-llm, or one at host.docker.internal on the Strata
+# port is replaced; every other OpenAI connection the user added (a host-side
+# LM Studio on another port, say) is kept. Keys are never printed and
+# go to curl on stdin, never on a command line.
+echo ""
+echo "Pointing Open WebUI at the inference engine..."
+# shellcheck source=lib/krull-backend.sh
+source "$SCRIPT_DIR/lib/krull-backend.sh"
+
+# webui_post_stdin <path>: POST the JSON body read from stdin.
+webui_post_stdin() {
+    docker exec -i "$WEBUI_CONTAINER" curl -s -X POST "$WEBUI_INTERNAL$1" \
+        -H "Authorization: Bearer $TOKEN" \
+        -H "Content-Type: application/json" \
+        --data-binary @- 2>/dev/null
+}
+
+# Same defaults as the webui service in docker-compose.yml.
+ENGINE_URL="$(krull_env_get "$ENV_FILE" UPSTREAM_URL)"
+ENGINE_URL="${ENGINE_URL:-http://krull-llm:8090/v1}"
+ENGINE_KEY="krull-local"
+if [ "$(krull_env_get "$ENV_FILE" KRULL_BACKEND)" = strata ]; then
+    ENGINE_KEY="$(krull_env_get "$ENV_FILE" KRULL_STRATA_KEY)"
+    ENGINE_KEY="${ENGINE_KEY:-krull-local}"
+fi
+
+OPENAI_ACTION=$(CURRENT="$(webui_api GET "/openai/config" || true)" \
+    ENGINE_URL="$ENGINE_URL" ENGINE_KEY="$ENGINE_KEY" \
+    STRATA_PORT="$(krull_strata_port "$ENV_FILE")" python3 << 'PYEOF'
+import json, os
+from urllib.parse import urlsplit
+try:
+    cfg = json.loads(os.environ.get('CURRENT') or '')
+    urls = list(cfg.get('OPENAI_API_BASE_URLS') or [])
+    keys = list(cfg.get('OPENAI_API_KEYS') or [])
+    configs = cfg.get('OPENAI_API_CONFIGS') or {}
+except (ValueError, AttributeError, TypeError):
+    print('ERR')
+    raise SystemExit(0)
+url, key = os.environ['ENGINE_URL'], os.environ['ENGINE_KEY']
+keys += [''] * (len(urls) - len(keys))
+
+strata_port = int(os.environ['STRATA_PORT'])
+
+def krull_managed(u, k):
+    parts = urlsplit(u)
+    host = (parts.hostname or '').lower()
+    try:
+        port = parts.port or (443 if parts.scheme == 'https' else 80)
+    except ValueError:
+        return False
+    return (host == 'krull-llm'
+            or (host == 'host.docker.internal' and port == strata_port)
+            or (host == 'api.openai.com' and not k))
+
+new_urls, new_keys, new_configs, placed = [], [], {}, False
+for i, (u, k) in enumerate(zip(urls, keys)):
+    c = configs.get(str(i), configs.get(u))
+    if krull_managed(u, k):
+        if placed:
+            continue  # a second engine entry: drop the duplicate
+        placed = True
+        if u.rstrip('/') != url.rstrip('/'):
+            c = None  # per-connection settings belonged to the old target
+        u, k = url, key
+    if c is not None:
+        new_configs[str(len(new_urls))] = c
+    new_urls.append(u)
+    new_keys.append(k)
+if not placed:
+    new_urls.append(url)
+    new_keys.append(key)
+out = dict(cfg, ENABLE_OPENAI_API=True, OPENAI_API_BASE_URLS=new_urls,
+           OPENAI_API_KEYS=new_keys, OPENAI_API_CONFIGS=new_configs)
+if out == cfg:
+    print('SAME')
+else:
+    print('SET')
+    print(json.dumps(out))
+PYEOF
+) || OPENAI_ACTION="ERR"
+case "$(echo "$OPENAI_ACTION" | head -n 1)" in
+    SAME) echo "[=] Chat connection already points at $ENGINE_URL" ;;
+    SET)
+        RESP=$(echo "$OPENAI_ACTION" | tail -n +2 | webui_post_stdin "/openai/config/update" || true)
+        if echo "$RESP" | ENGINE_URL="$ENGINE_URL" python3 -c "import os,sys,json; sys.exit(0 if os.environ['ENGINE_URL'] in json.load(sys.stdin).get('OPENAI_API_BASE_URLS', []) else 1)" 2>/dev/null; then
+            echo "[+] Chat connection now points at $ENGINE_URL"
+        else
+            echo "[!] Open WebUI did not accept the chat connection — set it in"
+            echo "    Admin Panel > Settings > Connections: $ENGINE_URL"
+        fi
+        ;;
+    *) echo "[!] Could not read Open WebUI's connections — set the chat connection in"
+       echo "    Admin Panel > Settings > Connections: $ENGINE_URL" ;;
+esac
+
+case ",$(krull_env_get "$ENV_FILE" COMPOSE_PROFILES)," in
+    *,legacy-ollama,*)
+        echo "[=] legacy-ollama profile is on — leaving the Ollama connection as it is" ;;
+    *)
+        OLLAMA_ACTION=$(CURRENT="$(webui_api GET "/ollama/config" || true)" python3 -c "
+import json, os
+try:
+    cfg = json.loads(os.environ.get('CURRENT') or '')
+    off = cfg.get('ENABLE_OLLAMA_API') is False
+except (ValueError, AttributeError):
+    print('ERR'); raise SystemExit(0)
+print('SAME' if off else 'SET')
+if not off:
+    print(json.dumps(dict(cfg, ENABLE_OLLAMA_API=False)))
+" 2>/dev/null) || OLLAMA_ACTION="ERR"
+        case "$(echo "$OLLAMA_ACTION" | head -n 1)" in
+            SAME) echo "[=] Ollama connection already off" ;;
+            SET)
+                RESP=$(echo "$OLLAMA_ACTION" | tail -n +2 | webui_post_stdin "/ollama/config/update" || true)
+                if echo "$RESP" | python3 -c "import sys,json; sys.exit(0 if json.load(sys.stdin).get('ENABLE_OLLAMA_API') is False else 1)" 2>/dev/null; then
+                    echo "[+] Ollama connection turned off"
+                else
+                    echo "[!] Could not turn off the Ollama connection — do it in"
+                    echo "    Admin Panel > Settings > Connections."
+                fi
+                ;;
+            *) echo "[!] Could not read Open WebUI's Ollama connection — skipping" ;;
+        esac
+        ;;
+esac
+
+# Default chat model: krull-home's chat-default endpoint asks the engine which
+# model it serves and saves that id as Open WebUI's default. A default the
+# user picked is left alone while Open WebUI still lists it.
+# The model list goes in on stdin: with many connections it outgrows an env var.
+DEFAULT_STATE=$( { webui_api GET "/api/models" || true; } | \
+    CONFIG="$(webui_api GET "/api/v1/configs/models" || true)" python3 -c "
+import json, os, sys
+try:
+    ids = {m.get('id') for m in json.load(sys.stdin).get('data', [])}
+    chosen = [d for d in (json.loads(os.environ.get('CONFIG') or '').get('DEFAULT_MODELS') or '').split(',') if d]
+except (ValueError, AttributeError):
+    chosen, ids = [], set()
+print('KEEP' if chosen and all(d in ids for d in chosen) else 'SET')
+" 2>/dev/null) || DEFAULT_STATE="SET"
+if [ "$DEFAULT_STATE" = KEEP ]; then
+    echo "[=] Default chat model already set and available"
+else
+    RESP=$(docker exec krull-home curl -s --max-time 15 -X POST \
+        "http://localhost:8000/api/models/chat-default" 2>/dev/null || true)
+    MODEL_ID=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('modelId',''))" 2>/dev/null || echo "")
+    if [ -n "$MODEL_ID" ]; then
+        echo "[+] Default chat model set to $MODEL_ID"
+    else
+        echo "[=] Engine not serving a model yet — default chat model left for the Settings page"
+    fi
+fi
+
 # --- Install krull-claude to ~/.local/bin ---
 echo ""
 echo "Installing krull-claude CLI..."

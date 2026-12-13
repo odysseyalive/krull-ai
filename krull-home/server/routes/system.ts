@@ -5,10 +5,10 @@ import { detectHardware } from "../lib/hardware.js";
 const router = Router();
 
 /**
- * Host hardware probe — RAM + GPU. Powers the HardwarePill in the top
- * nav so the user can see at a glance whether inference will run on
- * GPU or CPU and how much memory they have left. Cached for ~10 s
- * inside detectHardware() to keep nvidia-smi probes cheap.
+ * Host hardware — RAM plus the engine the hardware check picked. Powers
+ * the HardwarePill in the top nav so the user can see at a glance whether
+ * inference runs on the GPU (Strata) or the CPU (llama.cpp) and how much
+ * memory is left. Cached for ~10 s inside detectHardware().
  */
 router.get("/system/hardware", async (_req, res) => {
   try {

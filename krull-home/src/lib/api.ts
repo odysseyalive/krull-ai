@@ -28,6 +28,7 @@ export interface EnvField {
   default?: string;
   group: string;
   affects: string[];
+  readOnly?: boolean;
 }
 export interface EnvPayload {
   path: string;
@@ -50,7 +51,6 @@ export async function saveEnv(
   affects: string[];
   recreated: string[];
   recreateErrors: Record<string, string>;
-  retuneJobId?: string;
 }> {
   const res = await fetch("/api/env", {
     method: "PUT",
@@ -67,7 +67,6 @@ export async function saveEnv(
     affects: string[];
     recreated: string[];
     recreateErrors: Record<string, string>;
-    retuneJobId?: string;
   };
 }
 
@@ -161,25 +160,34 @@ export async function deletePackage(
   return (await res.json()) as { jobId: string; position: number };
 }
 
-export interface ContextSuggestion {
-  numCtx: number;
-  compactLimit: number;
-  rationale: string;
-}
-export interface RecommendedModel {
+export type Backend = "strata" | "llamacpp";
+export type ModelState =
+  | "ready"
+  | "loading"
+  | "files-present"
+  | "partial"
+  | "not-installed"
+  | "engine-down"
+  | "not-detected";
+export interface ModelStatus {
   key: string;
   label: string;
-  vram: string;
-  description: string;
-  bestFor: string;
-  installed: boolean;
-  active: boolean;
-  contextSuggestion?: ContextSuggestion;
+  backend: Backend | null;
+  variant: string;
+  context: number | null;
+  state: ModelState;
+  engineModelId?: string;
+  downloadParts: Array<{ label: string; gb: number }>;
+  files?: { bytes: number; total: number };
 }
 export interface ModelsPayload {
-  active: string;
-  recommended: RecommendedModel[];
-  other: string[];
+  model: ModelStatus;
+  /** Open WebUI's default model, or null when it can't be read. */
+  chatDefault: string | null;
+  /** A running install to re-attach to after a reload. */
+  installJobId: string | null;
+  /** The command to run on the host when the page can't install. */
+  hostCommand: string;
 }
 
 export async function fetchModels(): Promise<ModelsPayload> {
@@ -192,15 +200,14 @@ export interface HardwareRam {
   totalBytes: number;
   availableBytes: number;
 }
-export interface HardwareGpu {
-  vendor: "nvidia" | "none";
-  name?: string;
-  totalBytes?: number;
-  freeBytes?: number;
+export interface HardwareEngine {
+  backend: Backend | null;
+  variant: string;
+  gpu: "strata" | "none";
 }
 export interface Hardware {
   ram: HardwareRam;
-  gpu: HardwareGpu;
+  engine: HardwareEngine;
 }
 
 export async function fetchHardware(): Promise<{ hardware: Hardware }> {
@@ -209,34 +216,25 @@ export async function fetchHardware(): Promise<{ hardware: Hardware }> {
   return (await res.json()) as { hardware: Hardware };
 }
 
-export async function deleteModel(key: string): Promise<{ ok: true; deleted: string }> {
-  const res = await fetch(`/api/models/${encodeURIComponent(key)}`, {
-    method: "DELETE",
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`delete failed (${res.status}): ${text}`);
-  }
-  return (await res.json()) as { ok: true; deleted: string };
-}
-
-export async function pullModel(key: string): Promise<{ jobId: string }> {
-  const res = await fetch("/api/models/install", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ key }),
-  });
-  if (!res.ok) throw new Error(`pull failed: ${await res.text()}`);
+export async function installModel(): Promise<{ jobId: string }> {
+  const res = await fetch("/api/models/install", { method: "POST" });
+  if (!res.ok) throw new Error(await errorText(res));
   return (await res.json()) as { jobId: string };
 }
 
-export async function selectModel(key: string): Promise<void> {
-  const res = await fetch("/api/models/select", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ key }),
-  });
-  if (!res.ok) throw new Error(`select failed: ${await res.text()}`);
+export async function setChatDefault(): Promise<{ modelId: string }> {
+  const res = await fetch("/api/models/chat-default", { method: "POST" });
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as { modelId: string };
+}
+
+async function errorText(res: Response): Promise<string> {
+  const text = await res.text();
+  try {
+    return (JSON.parse(text) as { error?: string }).error ?? text;
+  } catch {
+    return text || `HTTP ${res.status}`;
+  }
 }
 
 export interface VersionInfo {

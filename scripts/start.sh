@@ -148,8 +148,7 @@ if [ ! -f "$ENV_FILE" ]; then
         echo "[+] Created .env from .env.sample"
     else
         cat > "$ENV_FILE" << 'ENV_EOF'
-OLLAMA_MODEL=frob/qwen3.5-instruct:9b
-OLLAMA_NUM_CTX=131072
+KRULL_MODEL=qwen4-35b-a3b
 ENV_EOF
     fi
 fi
@@ -164,7 +163,6 @@ ensure_env_default() {
     grep -q "^${key}=" "$ENV_FILE" || echo "${key}=${value}" >> "$ENV_FILE"
 }
 
-ensure_env_default OLLAMA_MODEL            "frob/qwen3.5-instruct:9b"
 ensure_env_default OLLAMA_NUM_CTX          "131072"
 ensure_env_default OLLAMA_TEMPERATURE      "0.8"
 ensure_env_default OLLAMA_TOP_P            "0.8"
@@ -176,6 +174,15 @@ ensure_env_default LITELLM_MASTER_KEY      "sk-local-dev-key"
 ensure_env_default FAA_EDITION             "03-19-2026"
 # PHOTON_COUNTRY_CODE intentionally not defaulted — empty means worldwide coverage.
 
+# Pick the inference engine from the hardware (Strata on a supported GPU,
+# llama.cpp on the CPU otherwise) and write it to .env: KRULL_BACKEND,
+# KRULL_MODEL, KRULL_CONTEXT, UPSTREAM_*, and COMPOSE_PROFILES=cpu for the
+# krull-llm container.
+echo "[+] Detecting inference engine..."
+"$SCRIPT_DIR/detect-backend.sh" --write
+# shellcheck source=lib/krull-backend.sh
+source "$SCRIPT_DIR/lib/krull-backend.sh"
+
 # Source .env so we can use the values in this script
 set -a
 source "$ENV_FILE"
@@ -185,18 +192,9 @@ set +a
 COMPOSE_FILES="-f $PROJECT_DIR/docker-compose.yml"
 
 if $IS_MACOS; then
-    # macOS: use native Ollama for Metal GPU acceleration (Docker has no GPU passthrough on macOS)
+    # macOS: Apple silicon runs Strata on the host (Metal); Intel Macs use
+    # the krull-llm CPU container. Either way detect-backend.sh decided above.
     COMPOSE_FILES="$COMPOSE_FILES -f $PROJECT_DIR/docker-compose.macos.yml"
-
-    if curl -sf http://localhost:11434/api/tags &>/dev/null; then
-        echo "[+] Native Ollama detected (Metal GPU acceleration)"
-    else
-        echo "[!] Ollama is not running on this Mac."
-        install_hint ollama
-        echo "    Start with: ollama serve"
-        echo ""
-        echo "    Continuing anyway — Ollama can be started later."
-    fi
 
     sedi '/^COMPOSE_FILE=/d' "$ENV_FILE"
     echo "COMPOSE_FILE=docker-compose.yml:docker-compose.macos.yml" >> "$ENV_FILE"
@@ -204,8 +202,26 @@ else
     # Linux: add linux-specific mounts
     COMPOSE_FILES="$COMPOSE_FILES -f $PROJECT_DIR/docker-compose.linux.yml"
 
-    # Check NVIDIA — verify both the container runtime AND that the driver is actually loaded
-    if docker info 2>/dev/null | grep -qi nvidia && nvidia-smi &>/dev/null; then
+    # Check NVIDIA — first for a card on the PCI bus (vendor 0x10de, display class 0x03xx),
+    # then that the container runtime is present AND the driver is actually loaded
+    HAS_NVIDIA_GPU=false
+    for dev in /sys/bus/pci/devices/*; do
+        [ -r "$dev/vendor" ] && [ -r "$dev/class" ] || continue
+        vendor=$(cat "$dev/vendor" 2>/dev/null) || continue
+        class=$(cat "$dev/class" 2>/dev/null) || continue
+        case "$vendor:$class" in
+            0x10de:0x03*) HAS_NVIDIA_GPU=true; break ;;
+        esac
+    done
+
+    if ! $HAS_NVIDIA_GPU; then
+        echo "[!] No NVIDIA GPU in this machine — CPU only."
+        sedi '/^COMPOSE_FILE=/d' "$ENV_FILE"
+        echo "COMPOSE_FILE=docker-compose.yml:docker-compose.linux.yml" >> "$ENV_FILE"
+        if command -v nvidia-smi &>/dev/null; then
+            echo "    NVIDIA packages are installed but unused (no NVIDIA card found)."
+        fi
+    elif docker info 2>/dev/null | grep -qi nvidia && nvidia-smi &>/dev/null; then
         echo "[+] NVIDIA GPU available (driver loaded)"
         COMPOSE_FILES="$COMPOSE_FILES -f $PROJECT_DIR/docker-compose.gpu.yml"
         sedi '/^COMPOSE_FILE=/d' "$ENV_FILE"
@@ -219,6 +235,7 @@ else
         elif ! nvidia-smi &>/dev/null; then
             echo "    nvidia-container-toolkit is installed but the driver is not loaded."
             echo "    Check: sudo modprobe nvidia  or reboot after a kernel/driver update."
+            echo "    Hint: if this is a Pascal card (MX250, GTX 10 series), nvidia-open likely won't drive it (it needs Turing or newer); try NVIDIA's proprietary legacy driver branch."
         fi
     fi
 fi
@@ -246,6 +263,7 @@ echo "[+] start.sh will not pull updates — use ./scripts/update.sh for that"
 # Ensure bind-mount directories exist with correct ownership
 mkdir -p "$PROJECT_DIR/data/ollama" "$PROJECT_DIR/data/webui" "$PROJECT_DIR/data/tiles" "$PROJECT_DIR/data/photon"
 mkdir -p "$PROJECT_DIR/data/searxng"
+mkdir -p "$PROJECT_DIR/data/models" "$PROJECT_DIR/data/strata"
 
 # Write default SearXNG config if it doesn't exist
 if [ ! -f "$PROJECT_DIR/data/searxng/settings.yml" ]; then
@@ -289,8 +307,9 @@ SEARXNG_EOF
 fi
 
 # Update LiteLLM config with current model from .env
-echo "[+] Model: $OLLAMA_MODEL (context: $OLLAMA_NUM_CTX)"
-sedi "s|model: openai/[^ ]*|model: openai/$OLLAMA_MODEL|g" "$PROJECT_DIR/litellm/config.yaml"
+KRULL_MODEL="${KRULL_MODEL:-$KRULL_DEFAULT_MODEL}"
+echo "[+] Model: $KRULL_MODEL on $KRULL_BACKEND (variant: $KRULL_MODEL_VARIANT, context: $KRULL_CONTEXT)"
+sedi "s|model: openai/[^ ]*|model: openai/$KRULL_MODEL|g" "$PROJECT_DIR/litellm/config.yaml"
 
 # The web broker's image is built from the sibling ../e2e-proof-mcp checkout.
 # Ensure it BEFORE compose, so a fresh machine's first build has it (setup.sh
@@ -309,37 +328,38 @@ echo ""
 echo "Waiting for services to be ready..."
 sleep 5
 
-# Auto-pull model if not present
-if $IS_MACOS; then
-    if ollama list 2>/dev/null | grep -q "$OLLAMA_MODEL"; then
-        echo "[+] $OLLAMA_MODEL model found"
+# Check the inference engine (the model is installed by ./krull install-model)
+if [ "$KRULL_BACKEND" = strata ]; then
+    STRATA_BIN="$(krull_strata_bin)"
+    krull_strata_launch_args "$PROJECT_DIR" "$KRULL_MODEL_VARIANT" "$KRULL_CONTEXT" "$(krull_strata_port "$ENV_FILE")"
+    # --status exits 0 even when nothing runs ("Nothing from `strata launch`
+    # is running."), so read what it says rather than its exit code.
+    if [ -n "$STRATA_BIN" ] && STRATA_STATUS="$("$STRATA_BIN" launch --status 2>&1)" \
+        && ! printf '%s' "$STRATA_STATUS" | grep -q 'Nothing from'; then
+        echo "[+] Strata engine: running"
     else
-        echo "[!] $OLLAMA_MODEL not found. Pulling model..."
-        "$SCRIPT_DIR/pull-model.sh" "$OLLAMA_MODEL"
+        echo "[!] Strata engine is not running. Start it with: ./krull install-model"
+        echo "    which runs: KRULL_STRATA_KEY=<from .env> strata ${KRULL_STRATA_ARGS[*]}"
+        [ -n "$STRATA_BIN" ] || echo "    Strata is not installed; install it first (see Strata's INSTALL.md)."
     fi
 else
-    if docker exec krull-ollama ollama list 2>/dev/null | grep -q "$OLLAMA_MODEL"; then
-        echo "[+] $OLLAMA_MODEL model found"
+    MISSING_SHARDS=0
+    while read -r shard; do
+        [ -f "$PROJECT_DIR/data/models/$KRULL_MODEL/$shard" ] || MISSING_SHARDS=1
+    done < <(krull_gguf_shards "$KRULL_MODEL_VARIANT")
+    if [ "$MISSING_SHARDS" -eq 0 ]; then
+        echo "[+] $KRULL_MODEL ($KRULL_MODEL_VARIANT) model files found"
     else
-        echo "[!] $OLLAMA_MODEL not found. Pulling model..."
-        "$SCRIPT_DIR/pull-model.sh" "$OLLAMA_MODEL"
+        echo "[!] $KRULL_MODEL model files are missing from data/models/$KRULL_MODEL/."
+        echo "    Download them with: ./krull install-model   (krull-llm cannot start until then)"
     fi
 fi
 
 echo ""
 
 # Check each service
-if $IS_MACOS; then
-    # Check native Ollama
-    if curl -sf http://localhost:11434/api/tags &>/dev/null; then
-        echo "[+] ollama (native): running"
-    else
-        echo "[-] ollama (native): not running — start with 'ollama serve'"
-    fi
-    SERVICES="krull-webui krull-searxng krull-web-broker krull-egress-proxy krull-litellm krull-tileserver krull-photon krull-kiwix"
-else
-    SERVICES="krull-ollama krull-webui krull-searxng krull-web-broker krull-egress-proxy krull-litellm krull-tileserver krull-photon krull-kiwix"
-fi
+SERVICES="krull-webui krull-searxng krull-web-broker krull-egress-proxy krull-litellm krull-tileserver krull-photon krull-kiwix"
+[ "$KRULL_BACKEND" = llamacpp ] && SERVICES="krull-llm $SERVICES"
 for svc in $SERVICES; do
     STATUS=$(docker inspect --format='{{.State.Status}}' "$svc" 2>/dev/null || echo "not found")
     if [ "$STATUS" = "running" ]; then

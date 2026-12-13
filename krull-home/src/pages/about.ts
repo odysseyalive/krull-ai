@@ -8,7 +8,7 @@ interface OfflineRow {
 }
 
 const OFFLINE_MATRIX: OfflineRow[] = [
-  { component: "LLM inference (Ollama)", status: "yes", notes: "Models run locally on GPU/CPU." },
+  { component: "LLM inference (Strata or llama.cpp)", status: "yes", notes: "Qwen4 runs locally, on the GPU with Strata or the CPU with llama.cpp." },
   { component: "Chat UI (Open WebUI)", status: "yes", notes: "Served locally." },
   { component: "Map viewer", status: "yes", notes: "Tiles served from Martin / PMTiles." },
   { component: "Map search", status: "yes", notes: "Place index + Photon geocoding, all local." },

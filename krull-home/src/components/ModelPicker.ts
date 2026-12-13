@@ -1,20 +1,85 @@
 import {
   fetchModels,
-  pullModel,
-  selectModel,
-  deleteModel,
+  installModel,
+  setChatDefault,
   streamJob,
-  formatBytes,
   type ModelsPayload,
-  type RecommendedModel,
+  type ModelStatus,
 } from "../lib/api";
 import { toast } from "./Toast";
 
 /**
- * Renders the recommended-model picker. Three cards (4B / 9B / 27B).
- * Click an installed card → set as active.
- * Click an uninstalled card → pull, then set as active.
+ * The model card. Krull installs one model, Qwen4-35B-A3B, on the engine
+ * the hardware check picked when ./krull start ran (Strata on a supported
+ * GPU, llama.cpp on the CPU). There is no engine chooser: the card states
+ * the facts from .env and offers the one action that fits.
+ *
+ *   llama.cpp, not installed  → Install (runs scripts/install-model.sh here)
+ *   Strata, or not detected   → the host command, with a Copy button
+ *   ready                     → Set as chat default (Open WebUI)
  */
+
+const STATE_BADGE: Record<ModelStatus["state"], string> = {
+  ready: "Ready",
+  loading: "Loading",
+  "files-present": "Installed",
+  partial: "Partly downloaded",
+  "not-installed": "Not installed",
+  "engine-down": "Not running",
+  "not-detected": "Not detected",
+};
+
+const PACK_LABEL: Record<string, string> = {
+  compact: "Compact pack",
+  balanced: "Balanced pack",
+  ultra: "Ultra pack",
+};
+
+function engineFacts(m: ModelStatus): string {
+  const parts: string[] = [];
+  if (m.backend === "llamacpp") {
+    parts.push("llama.cpp (CPU)");
+    if (m.variant) parts.push(m.variant.startsWith("UD-IQ3") ? `Unsloth 3-bit ${m.variant}` : m.variant);
+  } else if (m.backend === "strata") {
+    parts.push("Strata (GPU)");
+    if (m.variant) parts.push(PACK_LABEL[m.variant] ?? m.variant);
+  }
+  if (m.context) parts.push(`${Math.round(m.context / 1024)}K context`);
+  return `Runs on: ${parts.join(" · ")}`;
+}
+
+/** Decimal GB, the way the download sizes are published. */
+function gb(n: number): string {
+  return `${n.toFixed(2)} GB`;
+}
+
+function sizeChip(m: ModelStatus): string {
+  if (m.downloadParts.length === 0) return "";
+  return m.downloadParts.map((p) => gb(p.gb)).join(" + ");
+}
+
+function sizeLine(m: ModelStatus): string {
+  if (m.downloadParts.length === 0) return "";
+  return `Download: ${m.downloadParts.map((p) => `${gb(p.gb)} ${p.label}`).join(" + ")}.`;
+}
+
+async function copyText(text: string, source: HTMLElement): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // No clipboard API over plain http on a LAN address: select and copy.
+    const range = document.createRange();
+    range.selectNodeContents(source);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    const ok = document.execCommand("copy");
+    sel?.removeAllRanges();
+    return ok;
+  }
+}
+
 export function ModelPicker(): HTMLElement {
   const wrap = document.createElement("section");
   wrap.className = "model-picker";
@@ -23,99 +88,88 @@ export function ModelPicker(): HTMLElement {
   head.className = "model-picker__head";
   const eyebrow = document.createElement("p");
   eyebrow.className = "section__eyebrow";
-  eyebrow.textContent = "Recommended models";
+  eyebrow.textContent = "Model";
   const title = document.createElement("h2");
   title.className = "section__title";
-  title.textContent = "Pick a brain";
+  title.textContent = "The brain";
   const sub = document.createElement("p");
   sub.className = "model-picker__sub";
   sub.textContent =
-    "Google Gemma 4 in two sizes: a light e2b for small-VRAM and laptop setups, and a sharper e4b for 12+ GB GPUs. Both share the native 128k context window. Pick the one that fits your GPU and Krull will pull it and wire it into the LiteLLM gateway.";
+    "Krull runs Qwen4-35B-A3B. It picked the engine from your hardware when ./krull start ran, so there is nothing to choose.";
   head.append(eyebrow, title, sub);
   wrap.append(head);
 
   const grid = document.createElement("div");
-  grid.className = "model-grid";
+  grid.className = "model-grid model-grid--single";
   wrap.append(grid);
 
-  // Initial loading state
   const loading = document.createElement("p");
   loading.className = "form-status";
-  loading.textContent = "Loading recommended models…";
+  loading.textContent = "Loading the model…";
   grid.append(loading);
 
+  let stopStream: (() => void) | null = null;
   void refresh();
 
   async function refresh() {
     try {
       const data = await fetchModels();
-      renderGrid(data);
+      grid.replaceChildren(renderCard(data));
     } catch (err) {
-      grid.replaceChildren();
       const msg = document.createElement("p");
       msg.className = "form-status";
-      msg.textContent = `Failed to load models: ${(err as Error).message}`;
-      grid.append(msg);
+      msg.textContent = `Failed to load the model: ${(err as Error).message}`;
+      grid.replaceChildren(msg);
     }
   }
 
-  function renderGrid(data: ModelsPayload) {
-    grid.replaceChildren();
-    for (const model of data.recommended) {
-      grid.append(renderCard(model));
-    }
-  }
-
-  function renderCard(model: RecommendedModel): HTMLElement {
+  function renderCard(data: ModelsPayload): HTMLElement {
+    const m = data.model;
+    const isChatDefault = !!m.engineModelId && data.chatDefault === m.engineModelId;
     const card = document.createElement("article");
-    const stateClass = model.active
+    const stateClass = isChatDefault
       ? "model-card--active"
-      : model.installed
+      : m.state === "ready" || m.state === "files-present" || m.state === "loading"
         ? "model-card--installed"
         : "model-card--available";
     card.className = `model-card ${stateClass}`;
-    card.dataset.key = model.key;
+    card.dataset.key = m.key;
 
     const top = document.createElement("div");
     top.className = "model-card__top";
-
     const labelRow = document.createElement("div");
     labelRow.className = "model-card__label-row";
     const label = document.createElement("h3");
     label.className = "model-card__label";
-    label.textContent = model.label;
-    const vram = document.createElement("span");
-    vram.className = "model-card__vram";
-    vram.textContent = model.vram;
-    labelRow.append(label, vram);
-
-    const desc = document.createElement("p");
-    desc.className = "model-card__desc";
-    desc.textContent = model.description;
-
-    const bestFor = document.createElement("p");
-    bestFor.className = "model-card__best-for";
-    bestFor.textContent = model.bestFor;
-
-    top.append(labelRow, desc, bestFor);
-
-    const status = document.createElement("div");
-    status.className = "model-card__status";
-    if (model.active) {
-      const badge = document.createElement("span");
-      badge.className = "model-card__badge model-card__badge--active";
-      badge.textContent = "Active";
-      status.append(badge);
-    } else if (model.installed) {
-      const badge = document.createElement("span");
-      badge.className = "model-card__badge";
-      badge.textContent = "Installed";
-      status.append(badge);
+    label.textContent = m.label;
+    labelRow.append(label);
+    const chip = sizeChip(m);
+    if (chip) {
+      const size = document.createElement("span");
+      size.className = "model-card__vram";
+      size.textContent = chip;
+      labelRow.append(size);
+    }
+    const facts = document.createElement("p");
+    facts.className = "model-card__desc";
+    facts.textContent = m.backend
+      ? engineFacts(m)
+      : "No engine detected yet. Run ./krull start on the host; it checks the hardware and picks Strata or llama.cpp.";
+    top.append(labelRow, facts);
+    const size = sizeLine(m);
+    if (size) {
+      const sizeEl = document.createElement("p");
+      sizeEl.className = "model-card__best-for";
+      sizeEl.textContent = size;
+      top.append(sizeEl);
+    }
+    if (m.state === "partial" && m.files && m.files.total > 0) {
+      const part = document.createElement("p");
+      part.className = "model-card__best-for";
+      part.textContent = `${gb(m.files.bytes / 1e9)} of ${gb(m.files.total / 1e9)} on disk. Install resumes where it stopped.`;
+      top.append(part);
     }
 
-    // Progress strip — appears during a pull. Indeterminate, because
-    // ollama pull's progress format is opaque enough that an honest
-    // "something is happening" stripe is better than a fake percentage.
     const progress = document.createElement("div");
     progress.className = "krull-progress model-card__progress";
     const fill = document.createElement("div");
@@ -124,151 +178,128 @@ export function ModelPicker(): HTMLElement {
     pLabel.className = "krull-progress__label";
     progress.append(fill, pLabel);
 
-    const action = document.createElement("button");
-    action.type = "button";
-    action.className = "btn btn--sm";
-    if (model.active) {
-      action.className += " btn--ghost";
-      action.textContent = "Active";
-      action.disabled = true;
-    } else if (model.installed) {
-      action.className += " btn--primary";
-      action.textContent = "Set as active";
-      action.addEventListener("click", () => handleSelect(model, action));
-    } else {
-      action.className += " btn--primary";
-      action.textContent = "Pull & activate";
-      action.addEventListener("click", () => handlePull(model, action));
-    }
+    const status = document.createElement("div");
+    status.className = "model-card__status";
+    const badge = document.createElement("span");
+    const healthy = m.state === "ready" || m.state === "loading" || m.state === "files-present";
+    badge.className = `model-card__badge${
+      isChatDefault ? " model-card__badge--active" : healthy ? "" : " model-card__badge--pending"
+    }`;
+    badge.textContent = isChatDefault ? "Chat default" : STATE_BADGE[m.state];
+    status.append(badge);
 
     const bottom = document.createElement("div");
     bottom.className = "model-card__bottom";
-    bottom.append(status, action);
+    bottom.append(status);
 
-    // Removal: only offered for installed-but-not-active cards. The
-    // active model is protected — switch to a different brain first.
-    // Two-click confirmation: first click arms, second click commits.
-    // Avoids a modal but also avoids deleting 24 GB on a stray click.
-    if (model.installed && !model.active) {
-      const remove = document.createElement("button");
-      remove.type = "button";
-      remove.className = "btn btn--ghost btn--sm model-card__remove";
-      remove.textContent = "Remove";
-      remove.title = `Delete ${model.label} from local Ollama storage.`;
-      let armed = false;
-      let armTimer: number | undefined;
-      remove.addEventListener("click", () => {
-        if (!armed) {
-          armed = true;
-          remove.textContent = "Click again to confirm";
-          remove.classList.add("model-card__remove--armed");
-          armTimer = window.setTimeout(() => {
-            armed = false;
-            remove.textContent = "Remove";
-            remove.classList.remove("model-card__remove--armed");
-          }, 4000);
-          return;
-        }
-        if (armTimer) window.clearTimeout(armTimer);
-        void handleDelete(model, remove);
-      });
-      bottom.append(remove);
+    const canInstallHere =
+      m.backend === "llamacpp" && (m.state === "not-installed" || m.state === "partial");
+    if (m.state === "ready") {
+      const action = document.createElement("button");
+      action.type = "button";
+      action.className = `btn btn--sm ${isChatDefault ? "btn--ghost" : "btn--primary"}`;
+      action.textContent = isChatDefault ? "Chat default" : "Set as chat default";
+      action.disabled = isChatDefault;
+      action.title = `Open WebUI starts new chats on ${m.engineModelId ?? m.label}.`;
+      action.addEventListener("click", () => void handleChatDefault(action));
+      bottom.append(action);
+    } else if (canInstallHere) {
+      const action = document.createElement("button");
+      action.type = "button";
+      action.className = "btn btn--sm btn--primary";
+      action.textContent = m.state === "partial" ? "Resume install" : "Install";
+      action.addEventListener("click", () => void handleInstall(card, action));
+      bottom.append(action);
+      if (data.installJobId) attach(data.installJobId, card, action);
+    } else if (m.backend === "strata" || m.state === "not-detected" || m.state === "files-present") {
+      // Strata installs on the host; files-present just needs the engine started.
+      bottom.append(commandRow(m.state === "files-present" ? "./krull start" : data.hostCommand));
     }
 
     card.append(top, progress, bottom);
     return card;
   }
 
-  async function handleDelete(model: RecommendedModel, button: HTMLButtonElement) {
+  function commandRow(text: string): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "model-card__command";
+    const hint = document.createElement("span");
+    hint.className = "model-card__command-hint";
+    hint.textContent = "On the host:";
+    const code = document.createElement("code");
+    code.className = "env-field__key";
+    code.textContent = text;
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "btn btn--ghost btn--sm";
+    copy.textContent = "Copy";
+    copy.setAttribute("aria-label", `Copy ${text}`);
+    copy.addEventListener("click", async () => {
+      const ok = await copyText(text, code);
+      toast(ok ? `Copied ${text}` : "Copy failed; select the command and copy it.", ok ? "success" : "error");
+    });
+    row.append(hint, code, copy);
+    return row;
+  }
+
+  async function handleChatDefault(button: HTMLButtonElement) {
     button.disabled = true;
-    button.textContent = "Removing…";
+    button.textContent = "Setting…";
     try {
-      await deleteModel(model.key);
-      toast(`${model.label} removed.`, "success");
+      const { modelId } = await setChatDefault();
+      toast(`Open WebUI now starts chats on ${modelId}.`, "success");
       await refresh();
     } catch (err) {
-      toast(`Remove failed: ${(err as Error).message}`, "error", 6000);
+      toast(`Couldn't set the chat default: ${(err as Error).message}`, "error", 6000);
       button.disabled = false;
-      button.textContent = "Remove";
-      button.classList.remove("model-card__remove--armed");
+      button.textContent = "Set as chat default";
     }
   }
 
-  async function handleSelect(model: RecommendedModel, button: HTMLButtonElement) {
-    button.disabled = true;
-    button.textContent = "Activating…";
-    try {
-      await selectModel(model.key);
-      // Notify the surrounding page so any OLLAMA_MODEL form input
-      // can stay in sync. Without this, saving the env form afterwards
-      // would silently overwrite the picker's change.
-      window.dispatchEvent(
-        new CustomEvent("krull:model-changed", { detail: { key: model.key } }),
-      );
-      toast(`${model.label} is now active. Restarting LiteLLM…`, "success");
-      await refresh();
-    } catch (err) {
-      toast(`Activate failed: ${(err as Error).message}`, "error", 6000);
-      button.disabled = false;
-      button.textContent = "Set as active";
-    }
-  }
-
-  async function handlePull(model: RecommendedModel, button: HTMLButtonElement) {
-    const card = button.closest(".model-card") as HTMLElement | null;
-    const pLabel = card?.querySelector(".krull-progress__label") as HTMLElement | null;
-    const pFill = card?.querySelector(".krull-progress__fill") as HTMLElement | null;
-    card?.classList.add("model-card--pulling", "model-card--pulling-determinate");
-    if (pLabel) pLabel.textContent = "Starting…";
-    if (pFill) pFill.style.width = "0%";
+  async function handleInstall(card: HTMLElement, button: HTMLButtonElement) {
     button.disabled = true;
     button.textContent = "Starting…";
     try {
-      const { jobId } = await pullModel(model.key);
-      const stop = streamJob(jobId, async (ev) => {
-        if (ev.phase === "downloading") {
-          // Real per-byte progress when ollama gives us total + completed,
-          // otherwise fall back to whatever status string the daemon sent
-          // (e.g. "pulling manifest", "verifying sha256 digest", "writing
-          // manifest", "Applying tuned parameters…").
-          if (typeof ev.percent === "number" && typeof ev.total === "number" && ev.total > 0) {
-            if (pFill) pFill.style.width = `${ev.percent}%`;
-            const completed = ev.bytes ?? 0;
-            if (pLabel) pLabel.textContent = `${ev.percent}%  ·  ${formatBytes(completed)} / ${formatBytes(ev.total)}`;
-            button.textContent = `Pulling ${ev.percent}%`;
-          } else if (ev.message) {
-            if (pLabel) pLabel.textContent = ev.message;
-            button.textContent = "Pulling…";
-          }
-        } else if (ev.phase === "done") {
-          stop();
-          card?.classList.remove("model-card--pulling-determinate");
-          if (pFill) pFill.style.width = "100%";
-          button.textContent = "Activating…";
-          try {
-            await selectModel(model.key);
-            window.dispatchEvent(
-              new CustomEvent("krull:model-changed", { detail: { key: model.key } }),
-            );
-            toast(`${model.label} pulled and activated.`, "success");
-          } catch (err) {
-            toast(`Activate failed: ${(err as Error).message}`, "error", 6000);
-          }
-          await refresh();
-        } else if (ev.phase === "failed") {
-          stop();
-          card?.classList.remove("model-card--pulling-determinate");
-          toast(`Pull failed: ${ev.error ?? "unknown error"}`, "error", 6000);
-          button.disabled = false;
-          button.textContent = "Pull & activate";
-        }
-      });
+      const { jobId } = await installModel();
+      attach(jobId, card, button);
     } catch (err) {
-      card?.classList.remove("model-card--pulling-determinate");
-      toast((err as Error).message, "error", 6000);
+      toast(`Install failed: ${(err as Error).message}`, "error", 6000);
       button.disabled = false;
-      button.textContent = "Pull & activate";
+      button.textContent = "Install";
     }
+  }
+
+  /** Stream an install job into the card's progress strip. */
+  function attach(jobId: string, card: HTMLElement, button: HTMLButtonElement) {
+    const pLabel = card.querySelector(".krull-progress__label") as HTMLElement | null;
+    const pFill = card.querySelector(".krull-progress__fill") as HTMLElement | null;
+    card.classList.add("model-card--pulling", "model-card--pulling-determinate");
+    button.disabled = true;
+    stopStream?.();
+    const stop = streamJob(jobId, async (ev) => {
+      if (ev.phase === "downloading" || ev.phase === "queued") {
+        if (typeof ev.percent === "number") {
+          if (pFill) pFill.style.width = `${ev.percent}%`;
+          button.textContent = `Installing ${ev.percent}%`;
+        }
+        if (pLabel && typeof ev.bytes === "number" && ev.total) {
+          pLabel.textContent = `${ev.message ? `${ev.message} · ` : ""}${gb(ev.bytes / 1e9)} / ${gb(ev.total / 1e9)}`;
+        } else if (pLabel && ev.message) {
+          pLabel.textContent = ev.message;
+        }
+      } else if (ev.phase === "restarting") {
+        if (pLabel) pLabel.textContent = ev.message ?? "Starting the engine…";
+      } else if (ev.phase === "done" || ev.phase === "failed") {
+        stop();
+        stopStream = null;
+        card.classList.remove("model-card--pulling", "model-card--pulling-determinate");
+        if (ev.phase === "done") toast(ev.message ?? "Installed.", "success", 7000);
+        else toast(`Install failed: ${ev.error ?? "unknown error"}`, "error", 8000);
+        window.dispatchEvent(new CustomEvent("krull:models-changed"));
+        await refresh();
+      }
+    });
+    stopStream = stop;
   }
 
   return wrap;

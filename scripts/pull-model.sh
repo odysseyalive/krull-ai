@@ -4,6 +4,16 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
+if [ "${KRULL_ALLOW_OLLAMA:-0}" != 1 ]; then
+    echo "DEPRECATED: Krull no longer runs its models on Ollama. The model is now"
+    echo "Qwen4-35B-A3B, served by Strata on a supported GPU or by llama.cpp on the"
+    echo "CPU, and the engine is picked from your hardware automatically. Install"
+    echo "the model with: ./krull install-model. To use this old Ollama pull path"
+    echo "anyway (it needs the legacy-ollama compose profile running), re-run with"
+    echo "KRULL_ALLOW_OLLAMA=1."
+    exit 1
+fi
+
 # Source .env for model parameters if available
 ENV_FILE="$PROJECT_DIR/.env"
 if [ -f "$ENV_FILE" ]; then

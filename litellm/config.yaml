@@ -3,13 +3,19 @@ general_settings:
 
 litellm_settings:
   drop_params: true
+  # On the CPU engine (llama.cpp) the first turn of a Claude Code session
+  # re-reads its whole ~15K-token prompt: measured 22 min on an i7-10510U.
+  # Match the proxy's UPSTREAM_TIMEOUT_SECONDS (3600 on CPU) so LiteLLM does
+  # not cut the request off first. Harmless on Strata, which answers fast.
+  request_timeout: 3600
 
 model_list:
   # Routes through SSE Proxy which:
   # 1. Applies inlet filters (date, web search, kiwix) to messages
   # 2. Translates Responses API → Chat Completions format
-  # 3. Forwards to Ollama with tools preserved
-  # Flow: Claude Code → LiteLLM → SSE Proxy (filters) → Ollama → GPU
+  # 3. Forwards to the detected engine (llama.cpp on CPU, or Strata on a
+  #    supported GPU; UPSTREAM_API/UPSTREAM_URL in .env) with tools preserved
+  # Flow: Claude Code → LiteLLM → SSE Proxy (filters) → engine
   #
   # api_key is read from the KRULL_WEBUI_API_KEY environment variable
   # (set in .env, which is gitignored) via LiteLLM's os.environ/ syntax.
@@ -19,42 +25,72 @@ model_list:
 
   - model_name: claude-sonnet-4-6
     litellm_params:
-      model: openai/gemma4:e2b
+      model: openai/qwen4-35b-a3b
       api_base: http://krull-sse-proxy:8081
       api_key: os.environ/KRULL_WEBUI_API_KEY
+      # Per-route limits win over litellm_settings.request_timeout, which this
+      # LiteLLM build ignored (requests died at its 600 s default). 3600 s
+      # covers a first Claude Code turn on the CPU engine (~22 min measured).
+      timeout: 3600
+      stream_timeout: 3600
 
   - model_name: claude-sonnet-4-20250514
     litellm_params:
-      model: openai/gemma4:e2b
+      model: openai/qwen4-35b-a3b
       api_base: http://krull-sse-proxy:8081
       api_key: os.environ/KRULL_WEBUI_API_KEY
+      # Per-route limits win over litellm_settings.request_timeout, which this
+      # LiteLLM build ignored (requests died at its 600 s default). 3600 s
+      # covers a first Claude Code turn on the CPU engine (~22 min measured).
+      timeout: 3600
+      stream_timeout: 3600
 
   - model_name: claude-opus-4-6
     litellm_params:
-      model: openai/gemma4:e2b
+      model: openai/qwen4-35b-a3b
       api_base: http://krull-sse-proxy:8081
       api_key: os.environ/KRULL_WEBUI_API_KEY
+      # Per-route limits win over litellm_settings.request_timeout, which this
+      # LiteLLM build ignored (requests died at its 600 s default). 3600 s
+      # covers a first Claude Code turn on the CPU engine (~22 min measured).
+      timeout: 3600
+      stream_timeout: 3600
 
   - model_name: claude-opus-4-20250514
     litellm_params:
-      model: openai/gemma4:e2b
+      model: openai/qwen4-35b-a3b
       api_base: http://krull-sse-proxy:8081
       api_key: os.environ/KRULL_WEBUI_API_KEY
+      # Per-route limits win over litellm_settings.request_timeout, which this
+      # LiteLLM build ignored (requests died at its 600 s default). 3600 s
+      # covers a first Claude Code turn on the CPU engine (~22 min measured).
+      timeout: 3600
+      stream_timeout: 3600
 
   - model_name: claude-haiku-4-5-20251001
     litellm_params:
-      model: openai/gemma4:e2b
+      model: openai/qwen4-35b-a3b
       api_base: http://krull-sse-proxy:8081
       api_key: os.environ/KRULL_WEBUI_API_KEY
+      # Per-route limits win over litellm_settings.request_timeout, which this
+      # LiteLLM build ignored (requests died at its 600 s default). 3600 s
+      # covers a first Claude Code turn on the CPU engine (~22 min measured).
+      timeout: 3600
+      stream_timeout: 3600
 
   # Claude Code's background calls (session titles, summaries, WebFetch)
   # default to the bare alias claude-haiku-4-5 when ANTHROPIC_SMALL_FAST_MODEL
   # is unset — e.g. when claude is launched without the krull-claude shim.
   - model_name: claude-haiku-4-5
     litellm_params:
-      model: openai/gemma4:e2b
+      model: openai/qwen4-35b-a3b
       api_base: http://krull-sse-proxy:8081
       api_key: os.environ/KRULL_WEBUI_API_KEY
+      # Per-route limits win over litellm_settings.request_timeout, which this
+      # LiteLLM build ignored (requests died at its 600 s default). 3600 s
+      # covers a first Claude Code turn on the CPU engine (~22 min measured).
+      timeout: 3600
+      stream_timeout: 3600
 
   # Wildcard catch-all — any model ID not matched above (e.g. agent-pinned
   # IDs from claude-workforce: claude-opus-4-8, claude-opus-5, claude-fable-5,
@@ -62,9 +98,14 @@ model_list:
   # LiteLLM matches explicit model_name entries first and falls through to
   # "*" only when none match, so the named routes above are unaffected. Same
   # proxy api_base as every other entry — not a bypass. start.sh's sed keeps
-  # the `model:` target synced to the active OLLAMA_MODEL.
+  # the `model:` target synced to the active KRULL_MODEL.
   - model_name: "*"
     litellm_params:
-      model: openai/gemma4:e2b
+      model: openai/qwen4-35b-a3b
       api_base: http://krull-sse-proxy:8081
       api_key: os.environ/KRULL_WEBUI_API_KEY
+      # Per-route limits win over litellm_settings.request_timeout, which this
+      # LiteLLM build ignored (requests died at its 600 s default). 3600 s
+      # covers a first Claude Code turn on the CPU engine (~22 min measured).
+      timeout: 3600
+      stream_timeout: 3600

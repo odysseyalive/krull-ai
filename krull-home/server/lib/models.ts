@@ -1,265 +1,263 @@
 /**
- * Recommended models + Ollama state.
+ * The model Krull installs (Qwen4-35B-A3B) and the state of the engine
+ * that serves it.
  *
- * Two brains, both empirically verified end-to-end through the SSE proxy
- * (BM25 passage retrieval + grounded-answer pass) on the same fixture:
- * `/study-prep translate My name is Francis. How are you doing?`. Both
- * produce the Opus-reference output `Francis nayka yax̣al. qʰata mayka?`
- * across two consecutive runs. Anything else the user wants is supported
- * via the .env OLLAMA_MODEL field directly — this list is purely for the
- * picker UX.
+ * There is no choice to make here. scripts/detect-backend.sh runs on the
+ * host (./krull start, ./krull update, ./krull install-model) and writes
+ * the engine it picked into .env:
+ *   KRULL_BACKEND        strata | llamacpp
+ *   KRULL_MODEL          qwen4-35b-a3b
+ *   KRULL_MODEL_VARIANT  Strata pack (compact|balanced|ultra) or GGUF quant
+ *   KRULL_CONTEXT        context window in tokens
+ *   UPSTREAM_URL         the engine's OpenAI API base (ends in /v1)
+ * This module only reads those keys and asks the engine whether it is up.
  */
-/* Ollama HTTP endpoint inside the docker network. The container hostname
- * matches the compose service name. We hit /api/tags rather than shelling
- * out to `ollama list` so we get clean JSON instead of TTY-mangled text. */
-const OLLAMA_URL = process.env.OLLAMA_URL ?? "http://krull-ollama:11434";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { readEnvFile, getValue } from "./envFile.js";
 
-/**
- * Optional per-model recommendation for OLLAMA_NUM_CTX and CONTEXT_COMPACT_LIMIT.
- * Surfaced on the picker card so the user can see the model's "natural" context
- * budget alongside the VRAM tier. Not auto-applied — env settings still come
- * from the env editor; this is a hint, not a side-effect.
- */
-export interface ContextSuggestion {
-  numCtx: number;
-  compactLimit: number;
-  rationale: string;
+const REPO = process.env.KRULL_REPO ?? "/workspace";
+/* krull-llm, the llama.cpp llama-server container, on the compose network. */
+const LLM_URL = process.env.KRULL_LLM_URL ?? "http://krull-llm:8090";
+
+export const DEFAULT_MODEL = "qwen4-35b-a3b";
+export const MODEL_LABEL = "Qwen4-35B-A3B";
+
+export type Backend = "strata" | "llamacpp";
+
+export interface EngineConfig {
+  /** null until detect-backend.sh has written .env (./krull start). */
+  backend: Backend | null;
+  model: string;
+  variant: string;
+  context: number | null;
+  upstreamUrl: string;
 }
 
-export interface RecommendedModel {
+/**
+ * The llama.cpp GGUF shards, named the way scripts/lib/krull-backend.sh
+ * (krull_gguf_shards) names them. Byte sizes are the Hugging Face listing of
+ * unsloth/Qwen4-35B-A3B-GGUF, read 2026-12-07; install-model.sh checks the
+ * same listing when it downloads.
+ */
+const GGUF_SHARD_BYTES: Record<string, [number, number]> = {
+  "UD-IQ3_XXS": [17_214_963_808, 11_520_258_240],
+};
+
+/** Strata pack sizes in GB (decimal), each downloaded with the lookup table. */
+const STRATA_PACK_GB: Record<string, number> = {
+  compact: 11.49,
+  balanced: 22.64,
+  ultra: 28.08,
+};
+const STRATA_LOOKUP_TABLE_GB = 11.52;
+
+/* .env values end up in a file path, so only plain names are accepted. */
+const SAFE_NAME = /^[A-Za-z0-9._-]+$/;
+
+export async function readEngineConfig(): Promise<EngineConfig> {
+  const env = await readEnvFile(path.join(REPO, ".env"));
+  const rawBackend = getValue(env, "KRULL_BACKEND");
+  const backend: Backend | null =
+    rawBackend === "strata" || rawBackend === "llamacpp" ? rawBackend : null;
+  const model = getValue(env, "KRULL_MODEL") ?? "";
+  const variant = getValue(env, "KRULL_MODEL_VARIANT") ?? "";
+  const context = parseInt(getValue(env, "KRULL_CONTEXT") ?? "", 10);
+  return {
+    backend,
+    model: SAFE_NAME.test(model) ? model : DEFAULT_MODEL,
+    variant: SAFE_NAME.test(variant) ? variant : "",
+    context: Number.isFinite(context) && context > 0 ? context : null,
+    upstreamUrl: getValue(env, "UPSTREAM_URL") ?? "",
+  };
+}
+
+export interface ShardFile {
+  file: string;
+  path: string;
+  /** Expected size, or null for a variant whose listing we do not carry. */
+  expectedBytes: number | null;
+}
+
+export function ggufShards(engine: EngineConfig): ShardFile[] {
+  const sizes = GGUF_SHARD_BYTES[engine.variant];
+  return [1, 2].map((n, i) => {
+    const file = `Qwen4-35B-A3B-${engine.variant}-0000${n}-of-00002.gguf`;
+    return {
+      file,
+      path: path.join(REPO, "data", "models", engine.model, file),
+      expectedBytes: sizes ? sizes[i] : null,
+    };
+  });
+}
+
+/** Bytes on disk for each shard (0 when absent). */
+export async function shardBytesOnDisk(shards: ShardFile[]): Promise<number[]> {
+  return Promise.all(
+    shards.map(async (s) => {
+      try {
+        return (await fs.stat(s.path)).size;
+      } catch {
+        return 0;
+      }
+    }),
+  );
+}
+
+/** What gets downloaded, in decimal GB, for the card's size line. */
+export function downloadParts(engine: EngineConfig): Array<{ label: string; gb: number }> {
+  if (engine.backend === "llamacpp") {
+    const sizes = GGUF_SHARD_BYTES[engine.variant];
+    if (!sizes) return [];
+    return [
+      { label: "weights", gb: sizes[0] / 1e9 },
+      { label: "lookup table", gb: sizes[1] / 1e9 },
+    ];
+  }
+  if (engine.backend === "strata") {
+    const pack = STRATA_PACK_GB[engine.variant];
+    if (pack === undefined) return [];
+    return [
+      { label: "pack", gb: pack },
+      { label: "lookup table", gb: STRATA_LOOKUP_TABLE_GB },
+    ];
+  }
+  return [];
+}
+
+async function fetchWithTimeout(
+  url: string,
+  headers: Record<string, string> = {},
+  timeoutMs = 3000,
+): Promise<{ status: number; body: unknown } | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { headers, signal: ctrl.signal });
+    const body = await res.json().catch(() => null);
+    return { status: res.status, body };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function modelIdsOf(body: unknown): string[] {
+  const data = (body as { data?: Array<{ id?: unknown }> } | null)?.data;
+  if (!Array.isArray(data)) return [];
+  return data
+    .map((m) => m.id)
+    .filter((id): id is string => typeof id === "string" && id.length > 0);
+}
+
+export interface EngineProbe {
+  /** loading = llama-server is up but still reading the weights (503). */
+  status: "ready" | "loading" | "down";
+  /** Model ids the engine lists at /v1/models, as the engine names them. */
+  modelIds: string[];
+}
+
+/**
+ * Ask the engine whether it serves. llama.cpp: /health returns ok and
+ * /v1/models lists a model. Strata: {UPSTREAM_URL}/models answers 200 to
+ * the API key. The key is sent only to an http(s) UPSTREAM_URL.
+ */
+export async function probeEngine(
+  engine: EngineConfig,
+  strataKey: string | undefined,
+): Promise<EngineProbe> {
+  if (engine.backend === "llamacpp") {
+    const health = await fetchWithTimeout(`${LLM_URL}/health`);
+    if (!health) return { status: "down", modelIds: [] };
+    if (health.status === 503) return { status: "loading", modelIds: [] };
+    const ok = (health.body as { status?: unknown } | null)?.status === "ok";
+    if (health.status !== 200 || !ok) return { status: "down", modelIds: [] };
+    const models = await fetchWithTimeout(`${LLM_URL}/v1/models`);
+    const modelIds = models?.status === 200 ? modelIdsOf(models.body) : [];
+    return { status: modelIds.length > 0 ? "ready" : "loading", modelIds };
+  }
+  if (engine.backend === "strata") {
+    if (!/^https?:\/\//.test(engine.upstreamUrl)) return { status: "down", modelIds: [] };
+    const headers: Record<string, string> = strataKey
+      ? { Authorization: `Bearer ${strataKey}` }
+      : {};
+    const res = await fetchWithTimeout(
+      `${engine.upstreamUrl.replace(/\/+$/, "")}/models`,
+      headers,
+    );
+    if (res?.status === 200) return { status: "ready", modelIds: modelIdsOf(res.body) };
+    return { status: "down", modelIds: [] };
+  }
+  return { status: "down", modelIds: [] };
+}
+
+/**
+ * The id to hand Open WebUI: the one the engine itself reports. llama-server
+ * names the model after its file, so prefer an id that mentions the model.
+ */
+export function pickEngineModelId(modelIds: string[]): string | undefined {
+  return (
+    modelIds.find((id) => /qwen4/i.test(id)) ??
+    modelIds.find((id) => id.toLowerCase().includes(DEFAULT_MODEL)) ??
+    modelIds[0]
+  );
+}
+
+export type ModelState =
+  | "ready"
+  | "loading"
+  | "files-present"
+  | "partial"
+  | "not-installed"
+  | "engine-down"
+  | "not-detected";
+
+export interface ModelStatus {
   key: string;
   label: string;
-  vram: string;
-  description: string;
-  bestFor: string;
-  /** Approximate VRAM occupied by the weights alone (bytes). Used to
-   * compute how much VRAM is left for the KV cache. */
-  weightBytes: number;
-  /** Approximate KV cache footprint per context token at Ollama's
-   * default KV quantization (fp16). Rough estimate — drives the
-   * dynamic context suggestion. */
-  kvBytesPerToken: number;
-  /** Model's native context window — the suggestion never exceeds this
-   * even when VRAM would technically allow more. */
-  nativeMaxCtx: number;
-  contextSuggestion?: ContextSuggestion;
+  backend: Backend | null;
+  variant: string;
+  context: number | null;
+  state: ModelState;
+  engineModelId?: string;
+  downloadParts: Array<{ label: string; gb: number }>;
+  /** llama.cpp only: bytes of the two shards on disk vs. expected. */
+  files?: { bytes: number; total: number };
 }
 
-export const RECOMMENDED_MODELS: RecommendedModel[] = [
-  {
-    key: "gemma4:e2b",
-    label: "Gemma 4 · e2b",
-    vram: "~4 GB",
-    description:
-      "Google Gemma 4 effective-2B variant. Light footprint, fast first-token latency, clean structured output. The small-VRAM default.",
-    bestFor: "4–8 GB GPUs, laptops, or anyone who wants snappy responses over maximum depth.",
-    weightBytes: 4 * 1024 * 1024 * 1024,
-    kvBytesPerToken: 70 * 1024,
-    nativeMaxCtx: 131072,
-  },
-  {
-    key: "gemma4:e4b",
-    label: "Gemma 4 · e4b",
-    vram: "~10 GB",
-    description:
-      "Google Gemma 4 effective-4B variant. Sharper reasoning and more precise citations than e2b; larger VRAM footprint.",
-    bestFor: "12+ GB GPUs where citation precision and output structure matter more than footprint.",
-    weightBytes: 10 * 1024 * 1024 * 1024,
-    kvBytesPerToken: 120 * 1024,
-    nativeMaxCtx: 131072,
-  },
-];
-
-/**
- * Context window + auto-compact threshold suggestion, computed from the
- * host's free VRAM after subtracting the model weights and a runtime
- * overhead. Falls back to a conservative 8k window when GPU VRAM is not
- * detectable (Apple Silicon, CPU-only hosts).
- *
- * The math is deliberately rough: Ollama's actual KV cache footprint
- * shifts with KV quantization, flash attention, and how Ollama batches
- * prefill. We apply an 85% safety margin on the computed token count
- * so minor estimation error doesn't push the user over the edge into
- * an OOM during a long conversation.
- */
-export interface ContextSuggestionOpts {
-  /** OLLAMA_NUM_PARALLEL — concurrent request slots. Each slot needs its own
-   * KV cache, so the per-request window budget is divided by this. */
-  numParallel?: number;
-  /** OLLAMA_KV_CACHE_TYPE — q8_0 halves KV memory vs f16, q4_0 quarters it. */
-  kvCacheType?: string;
-}
-
-export function computeContextSuggestion(
-  model: RecommendedModel,
-  gpu: { vendor: "nvidia" | "none"; totalBytes?: number; name?: string },
-  opts: ContextSuggestionOpts = {},
-): ContextSuggestion {
-  const numParallel = Math.max(1, Math.floor(opts.numParallel ?? 1));
-  // Ollama allocates a full KV cache per parallel slot, so effective per-token
-  // cost is the same but the budget is shared across `numParallel` contexts.
-  const kvFactor =
-    opts.kvCacheType === "q8_0" ? 0.5 : opts.kvCacheType === "q4_0" ? 0.25 : 1;
-  const effKvBytesPerToken = model.kvBytesPerToken * kvFactor;
-
-  const gbFmt = (bytes: number): string =>
-    `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
-  const tokenFmt = (n: number): string => `${Math.round(n / 1024)}k tokens`;
-  const roundToTier = (n: number): number => {
-    const tiers = [131072, 65536, 32768, 16384, 8192, 4096, 2048];
-    for (const t of tiers) if (n >= t) return t;
-    return 2048;
+export async function modelStatus(
+  engine: EngineConfig,
+  strataKey: string | undefined,
+): Promise<ModelStatus> {
+  const base = {
+    key: engine.model,
+    label: MODEL_LABEL,
+    backend: engine.backend,
+    variant: engine.variant,
+    context: engine.context,
+    downloadParts: downloadParts(engine),
   };
+  if (!engine.backend) return { ...base, state: "not-detected" };
 
-  // Fallback: no detected GPU — suggest a conservative 8k window so
-  // the user at least gets a sensible starting point.
-  if (gpu.vendor === "none" || !gpu.totalBytes) {
-    const numCtx = roundToTier(Math.floor(8192 / numParallel));
-    return {
-      numCtx,
-      compactLimit: Math.round(numCtx * 0.75),
-      rationale:
-        `No GPU detected, so this is a conservative CPU-friendly default` +
-        (numParallel > 1 ? ` (divided across ${numParallel} parallel slots)` : ``) +
-        `. If you're on Apple Silicon, set OLLAMA_NUM_CTX manually — unified ` +
-        `memory can usually go much higher than 8k, but krull-home can't ` +
-        `introspect Metal from inside the container. Auto-compact at 75%.`,
-    };
+  const probe = await probeEngine(engine, strataKey);
+  if (probe.status === "ready") {
+    return { ...base, state: "ready", engineModelId: pickEngineModelId(probe.modelIds) };
   }
+  if (engine.backend === "strata") return { ...base, state: "engine-down" };
 
-  // Budget: total VRAM minus weights minus ~1 GB runtime overhead
-  // (CUDA kernels, Ollama allocator slack, fragmentation).
-  const overheadBytes = 1 * 1024 * 1024 * 1024;
-  const kvBudget = Math.max(
-    0,
-    gpu.totalBytes - model.weightBytes - overheadBytes,
-  );
-  // Divide the KV budget across the parallel slots — every concurrent agent
-  // request needs its own context-sized cache resident at once.
-  const perSlotBudget = kvBudget / numParallel;
-  const rawMaxTokens = perSlotBudget / effKvBytesPerToken;
-  // 85% safety margin on the computed KV token count.
-  const safeMaxTokens = Math.floor(rawMaxTokens * 0.85);
-  const numCtx = Math.min(model.nativeMaxCtx, roundToTier(safeMaxTokens));
-  const compactLimit = Math.round(numCtx * 0.75);
-
-  const kvNote =
-    kvFactor < 1
-      ? `${opts.kvCacheType} KV cache (~${Math.round(effKvBytesPerToken / 1024)} KB/token)`
-      : `f16 KV cache (~${Math.round(effKvBytesPerToken / 1024)} KB/token)`;
-  const parallelNote =
-    numParallel > 1
-      ? ` Split across ${numParallel} parallel slots (OLLAMA_NUM_PARALLEL), each slot gets ${gbFmt(perSlotBudget)}.`
-      : ``;
-
-  const rationale =
-    `Your ${gpu.name ?? "GPU"} reports ${gbFmt(gpu.totalBytes)} total VRAM. ` +
-    `After the ${model.label} weights (~${gbFmt(model.weightBytes)}) and ` +
-    `~1 GB runtime overhead, ${gbFmt(kvBudget)} is left for the KV cache.` +
-    parallelNote +
-    ` With ${kvNote} that fits roughly ${tokenFmt(rawMaxTokens)} per request; ` +
-    `rounded down with an 85% safety margin gives ${tokenFmt(numCtx)}` +
-    (numCtx >= model.nativeMaxCtx
-      ? ` — capped at Gemma 4's native 128k window.`
-      : `.`) +
-    ` Auto-compact fires at 75% (${tokenFmt(compactLimit)}) so the model ` +
-    `never bumps the hard wall mid-turn.`;
-
-  return { numCtx, compactLimit, rationale };
-}
-
-interface OllamaTagsResponse {
-  models?: Array<{ name?: string }>;
-}
-
-/**
- * List locally-pulled Ollama models via Ollama's own HTTP API.
- * Returns model names (e.g. "frob/qwen3.5-instruct:9b").
- * Returns [] if Ollama is unreachable — the picker degrades to "no
- * models installed" rather than throwing.
- */
-export async function listInstalledModels(): Promise<string[]> {
-  try {
-    const ctrl = new AbortController();
-    const timeout = setTimeout(() => ctrl.abort(), 4000);
-    const res = await fetch(`${OLLAMA_URL}/api/tags`, { signal: ctrl.signal });
-    clearTimeout(timeout);
-    if (!res.ok) return [];
-    const data = (await res.json()) as OllamaTagsResponse;
-    return (data.models ?? [])
-      .map((m) => m.name)
-      .filter((name): name is string => typeof name === "string" && name.length > 0);
-  } catch {
-    return [];
+  // llama.cpp is not serving: fall back to what is on disk.
+  const shards = ggufShards(engine);
+  const have = await shardBytesOnDisk(shards);
+  const bytes = have.reduce((a, b) => a + b, 0);
+  const known = shards.every((s) => s.expectedBytes !== null);
+  const total = known ? shards.reduce((a, s) => a + (s.expectedBytes ?? 0), 0) : 0;
+  const complete = known
+    ? shards.every((s, i) => have[i] === s.expectedBytes)
+    : have.every((n) => n > 0);
+  const files = { bytes, total };
+  if (complete) {
+    return { ...base, state: probe.status === "loading" ? "loading" : "files-present", files };
   }
-}
-
-export interface ModelTuningParams {
-  temperature?: number;
-  top_p?: number;
-  top_k?: number;
-  presence_penalty?: number;
-  num_predict?: number;
-}
-
-/**
- * Re-tune an already-local model in place by re-running ollama create
- * against itself with new sampling parameters baked into the manifest.
- * Pure local operation — does NOT touch the registry, so it works
- * fully offline. Typically completes in well under a second per model.
- */
-export async function retuneModel(
-  modelKey: string,
-  params: ModelTuningParams,
-): Promise<void> {
-  const body = {
-    model: modelKey,
-    from: modelKey,
-    parameters: params,
-  };
-  const ctrl = new AbortController();
-  const timeout = setTimeout(() => ctrl.abort(), 30000);
-  const res = await fetch(`${OLLAMA_URL}/api/create`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-    signal: ctrl.signal,
-  });
-  clearTimeout(timeout);
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`ollama create failed (${res.status}): ${text.slice(-200)}`);
-  }
-  // The endpoint streams NDJSON status events. Drain it so we don't
-  // leave the socket half-open.
-  if (res.body) {
-    const reader = res.body.getReader();
-    while (true) {
-      const { done } = await reader.read();
-      if (done) break;
-    }
-  }
-}
-
-/**
- * Delete a locally-pulled Ollama model. Calls Ollama's HTTP delete endpoint
- * directly — same channel as listInstalledModels and retuneModel — so it
- * works without shelling out to docker exec.
- *
- * Throws if the model doesn't exist or the daemon refuses the request.
- */
-export async function deleteInstalledModel(modelKey: string): Promise<void> {
-  const ctrl = new AbortController();
-  const timeout = setTimeout(() => ctrl.abort(), 15000);
-  const res = await fetch(`${OLLAMA_URL}/api/delete`, {
-    method: "DELETE",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ model: modelKey, name: modelKey }),
-    signal: ctrl.signal,
-  });
-  clearTimeout(timeout);
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(`ollama delete failed (${res.status}): ${text.slice(-200)}`);
-  }
+  return { ...base, state: bytes > 0 ? "partial" : "not-installed", files };
 }

@@ -16,7 +16,7 @@ When the network is down, when the company is gone, when the API has been turned
 
 - **A homepage** at `http://localhost:8000` — three big doors to the AI chat, the maps, and the offline knowledge base, plus a Library of Alexandria for browsing and installing knowledge packages and a Settings page for editing your `.env` without touching a terminal.
 - **Open WebUI** — browser-based chat with RAG, web search, tools, and pipelines.
-- **Ollama** — GPU-accelerated local LLM inference.
+- **Qwen4-35B-A3B** — the local language model, run by Strata on a supported GPU or by llama.cpp on the CPU. Krull picks the engine from your hardware.
 - **LiteLLM** — API gateway so Claude Code can talk to local models through the same filters as the chat UI.
 - **Offline maps** — terrain, NOAA nautical charts, FAA VFR sectionals, place search, distance measurement.
 - **Kiwix** — Wikipedia, Project Gutenberg, Stack Exchange, dev docs, survival manuals — anything you can download as a ZIM.
@@ -45,11 +45,11 @@ You shouldn't have to change how you work just because the brain behind it is lo
 
 - **Docker** and **Docker Compose** (v2 plugin)
 - **curl**
-- **NVIDIA GPU** with `nvidia-container-toolkit` — optional but recommended
+- **A supported GPU** with [Strata](https://github.com/Niko1221/Strata) installed on the host — optional but recommended. Without one, the model runs on the CPU (see [The model](#the-model)).
 
 The start script checks all of these and tells you exactly what to install for your OS (Arch, Ubuntu, Fedora, macOS).
 
-Everything else — Node.js, bash scripts, model runtimes — ships inside the containers. `./krull download-*` commands are proxied into the `krull-home` container via `docker exec`, so you don't need Node or a Python runtime on the host.
+Everything else — Node.js, bash scripts, the llama.cpp CPU engine — ships inside the containers. `./krull download-*` commands are proxied into the `krull-home` container via `docker exec`, so you don't need Node or a Python runtime on the host.
 
 ### Clone and start
 
@@ -65,11 +65,19 @@ cd krull-ai
 ./krull start
 ```
 
-First run pulls Docker images (~10 GB), starts every service, and brings up the homepage. Takes a few minutes.
+First run checks your hardware, picks the engine, pulls Docker images (~10 GB), starts every service, and brings up the homepage. Takes a few minutes. It does not download the model; that's the next step.
 
-### macOS (Apple Silicon)
+### Install the model
 
-On Apple Silicon Macs, Ollama has to run **natively on the host**, not inside Docker. Docker Desktop on macOS runs containers in a Linux VM, and Apple's `Virtualization.framework` does not expose the GPU — so a containerized Ollama would be CPU-only and unusable for anything above a toy model. Run it natively and you get full Metal acceleration.
+```bash
+./krull install-model
+```
+
+On a CPU machine this downloads the model files into `data/models/` (about 29 GB; an interrupted download resumes where it stopped). On a Strata machine it launches Strata with the right pack. When it finishes, run `./krull start` again so the engine comes up. You can also do this from the homepage's Settings page.
+
+### macOS
+
+On Apple silicon the hardware check picks Strata, running natively on the host with Metal. Docker Desktop runs containers in a Linux VM that does not expose the GPU, so the model can't run in a container there. Intel Macs have no supported GPU and use the llama.cpp CPU container like any other CPU machine.
 
 One-time setup before `./krull start`:
 
@@ -79,17 +87,7 @@ Docker Desktop:
 brew install --cask docker
 ```
 
-Ollama:
-
-```bash
-brew install ollama
-```
-
-Start Ollama (or: `brew services start ollama`):
-
-```bash
-ollama serve
-```
+Strata (Apple silicon only): see [The model](#the-model) for the install command.
 
 Start Krull (auto-detects macOS):
 
@@ -97,12 +95,10 @@ Start Krull (auto-detects macOS):
 ./krull start
 ```
 
-`./krull start` detects macOS, points Open WebUI / the SSE proxy / Krull Home at `host.docker.internal:11434`, and pulls your active model through the native daemon.
-
 Two things to know:
 
-- **Models live in `~/.ollama`**, not in this repo's `./data/ollama/`. That's native Ollama's own cache. If you later move this machine to Linux (container mode), you'll re-pull.
-- **The hardware panel won't show your GPU.** Krull Home's GPU detector is NVIDIA-only today; on Apple Silicon it reports no GPU. Inference is still fully Metal-accelerated — the panel just can't see it yet.
+- **Ollama is no longer used.** Models a native Ollama stored in `~/.ollama` are not read and not removed.
+- **The hardware panel shows GPU or CPU, not your GPU's name.** It reports the engine the hardware check picked (Strata means GPU, llama.cpp means CPU) and your system RAM.
 
 ### Open the homepage
 
@@ -114,7 +110,7 @@ http://localhost:8000
   <img src="assets/readme-homepage.jpg" alt="Krull homepage — lighthouse painting over a sea of books with three doors to AI Chat, Maps, and Knowledge" width="100%">
 </p>
 
-That's it. Everything else — pulling a model, installing knowledge packages, downloading maps, editing your `.env`, restarting services — happens from the homepage.
+That's it. Everything else — installing the model, installing knowledge packages, downloading maps, editing your `.env`, restarting services — happens from the homepage.
 
 You'll see three doors:
 
@@ -132,24 +128,49 @@ The **Update** button in the top-right of the Krull Home nav (visible on every p
 
 ### First things to do
 
-1. **Pick a model.** Open the homepage's **Settings** page. The "Pick a brain" panel at the top has two recommended models — pick the one that fits your GPU (see the table below). Click "Pull & activate" or "Set as active". Krull pulls the model, wires it into the LiteLLM gateway, and restarts the gateway for you.
+1. **Install the model.** If you skipped `./krull install-model`, open the homepage's **Settings** page. The model card at the top says which engine the hardware check picked. On the CPU engine, click **Install** (a partial download resumes). On a Strata machine the card shows the host command to run, with a Copy button. Once the model is ready, **Set as chat default** makes it the default for new Open WebUI chats.
 2. **Install some knowledge.** From the homepage, click **Library of Alexandria**. Browse the Knowledge / Wikipedia / Maps tabs. Click Install on anything that looks useful. The download bar fills, the affected service auto-restarts, and the new content shows up in the corresponding door.
-3. **Check your settings.** Below the model picker on the Settings page, every environment variable is editable inline. Click Save; click "Restart affected services" if needed.
+3. **Check your settings.** Below the model card on the Settings page, every environment variable is editable inline. Click Save; click "Restart affected services" if needed.
 
-### Recommended models
+### The model
 
-Two brains, both from Google's Gemma 4 family. The "Pick a brain" panel on the Settings page lets you pull and activate either one with one click. Clicking a model points every Claude alias (sonnet, opus, haiku) at that brain and makes it the default for new Open WebUI chats at the same time.
+Krull runs one model: **Qwen4-35B-A3B** (Apache 2.0). It has 35B parameters in total but uses only about 3B for each token, so it runs far faster than its size suggests. Every Claude alias (sonnet, opus, haiku) and Open WebUI's chat point at it.
 
-| Model | VRAM | Best for |
-|---|---|---|
-| `gemma4:e2b` | ~4 GB | **Small-VRAM default.** Light footprint, fast first-token latency, clean structured output. 4 to 8 GB GPUs, laptops, or anyone who wants snappy responses over maximum depth |
-| `gemma4:e4b` | ~10 GB | Sharper reasoning and more precise citations than e2b; 12+ GB GPUs where output structure and citation quality matter more than footprint |
+There is no engine to choose. `scripts/detect-backend.sh` reads your hardware whenever you run `./krull start`, `./krull update` or `./krull install-model`, and writes its pick to `.env`:
 
-> **Why these two?** Both produce Anthropic-style `tool_use` blocks that Claude Code requires and share Gemma 4's native 128k context window. The e2b variant keeps that full window at a fraction of the VRAM because the model itself is small, so it's the right pick anywhere GPU budget is tight; e4b trades roughly 6 GB of VRAM for sharper reasoning and cleaner file-line citations. Other models can be installed via `./krull pull-model <name>` and selected by editing `OLLAMA_MODEL` in the Settings page; see [TECHNICAL.md](TECHNICAL.md#pulling-models) for details.
+| Your hardware | Engine | What it downloads | Context |
+|---|---|---|---|
+| NVIDIA RTX 20 series or newer with 6 GB+ VRAM; AMD Radeon RX 6000 / 7000 / 9000 or AI PRO R9700; AMD Ryzen AI Max (Strix Halo); Apple silicon | **Strata** on the host, on the GPU | One pack, sized to your memory (below), plus an 11.52 GB lookup table | 32K to 128K |
+| Everything else, including Intel integrated graphics and 2 GB cards like the MX250 or GT-class | **llama.cpp** `llama-server` on the CPU, in the `krull-llm` container | Unsloth UD-IQ3_XXS: 17.21 GB, plus an 11.52 GB lookup table read from the SSD as needed | 64K |
 
-#### Context window + auto-compact suggestion
+Strata packs, picked by GPU memory (unified memory on Apple silicon and Strix Halo):
 
-The Settings page computes a recommended `OLLAMA_NUM_CTX` and `CONTEXT_COMPACT_LIMIT` dynamically from your actual hardware. It reads your GPU's total VRAM, subtracts the active model's weight footprint and ~1 GB of runtime overhead, then divides the remaining budget by the model's per-token KV cache size. An 85% safety margin is applied to absorb estimation error, the result is rounded down to a friendly tier (8k / 16k / 32k / 64k / 128k), and capped at the model's native 128k window. Auto-compact is set to 75% of that number so the conversation never hits the hard wall mid-turn. Click the **Apply** button next to either field to copy the suggestion into your `.env`; it's a hint, never applied automatically. Hosts with no detectable NVIDIA GPU (Apple Silicon, CPU-only) fall back to a conservative 8k default — set the value manually if your unified memory can go higher.
+| Memory | Pack | Size | Context |
+|---|---|---|---|
+| 96 GB+ unified | Ultra | 28.08 GB | 131,072 |
+| 24 GB+ | Balanced | 22.64 GB | 65,536 |
+| 12 GB+ | Compact | 11.49 GB | 65,536 |
+| 6 to 11 GB | Compact | 11.49 GB | 32,768 |
+
+Strata is installed on the host, not in Docker. Download its installer, read it, then run it:
+
+```bash
+curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh
+```
+
+```bash
+sh install.sh
+```
+
+After that, `./krull install-model` launches Strata with the right pack.
+
+> **How fast is the CPU path?** It works, but the first turn of a session is slow. On a ThinkPad T490 (i7-10510U, Intel UHD 620, 30 GB RAM) the model loads in about 30 seconds, reads a prompt at 10 to 14 tokens a second, and writes at 2.2 to 3.2 tokens a second. Claude Code opens every session with a prompt of about 20,800 tokens, so the first reply takes 20 to 35 minutes. Later turns reuse llama.cpp's prompt cache and read only the new tokens, so they're fast. The server peaked at 18.9 GB of RAM and left at least 15.6 GB free. A supported GPU with Strata is the intended experience; the CPU path is there so Krull still works without one. See [TECHNICAL.md](TECHNICAL.md#installing-the-model) for the measurements and the timeouts that make it work.
+
+> **Ollama is retired.** It no longer starts, and `./krull pull-model` prints a deprecation notice and stops. Anything already in `data/ollama/` is left exactly where it is.
+
+#### Context window and auto-compact
+
+The hardware check sets the context window along with the engine: 64K on the CPU, and 32K to 128K on Strata depending on the pack (table above). The SSE proxy compacts the conversation at 75% of it (`KRULL_COMPACT_LIMIT`), and `krull-claude` gives Claude Code the same window. There's nothing to tune by hand.
 
 ---
 
@@ -163,6 +184,10 @@ krull-claude         # launches Claude Code pre-configured to use your local sta
 
 Your existing Claude Code skills, plan mode, hooks, and workflows all keep working — Krull plugs in at the model layer.
 
+On the CPU engine, the first reply of each session takes 20 to 35 minutes while the model reads Claude Code's opening prompt (see [The model](#the-model)). `krull-claude` waits for it, and later turns are quick.
+
+**Codex.** `scripts/krull-codex` runs OpenAI Codex against the same model. It talks to the engine directly and skips the SSE proxy, so none of Krull's filters (web search, offline knowledge, compaction, tool-call fixes) apply. Use `krull-claude` when you want them.
+
 See [TECHNICAL.md](TECHNICAL.md#using-with-claude-code) for the full Claude Code integration guide, model mapping, and the complete feature compatibility matrix.
 
 ---
@@ -173,7 +198,7 @@ Once everything's downloaded, the entire stack works without internet:
 
 | Component | Offline? |
 |---|---|
-| LLM inference (Ollama) | Yes |
+| LLM inference (Strata or llama.cpp) | Yes |
 | Chat UI (Open WebUI) | Yes |
 | Map viewer + map search | Yes |
 | Wikipedia / knowledge (Kiwix) | Yes |

@@ -1,13 +1,7 @@
 import { Router } from "express";
 import path from "node:path";
 import { listEntries, readEnvFile, setValue, writeEnvFile, getValue } from "../lib/envFile.js";
-import {
-  ENV_SCHEMA,
-  affectedContainersFor,
-  changedKeysRequireRetune,
-} from "../lib/envSchema.js";
-import { createJob } from "../lib/jobs.js";
-import { startModelRetune } from "../lib/modelInstaller.js";
+import { ENV_SCHEMA, affectedContainersFor, isReadOnlyKey } from "../lib/envSchema.js";
 import { isRecreatable, recreateContainerWithEnv } from "../lib/docker.js";
 
 const router = Router();
@@ -41,6 +35,9 @@ router.put("/env", async (req, res) => {
   for (const [key, val] of Object.entries(body.values)) {
     if (typeof val !== "string") continue;
     if (!/^[A-Z_][A-Z0-9_]*$/i.test(key)) continue; // safety: only valid env keys
+    // The hardware check owns these (engine, URL, Strata key): a page save
+    // must never redirect the engine or where its key is sent.
+    if (isReadOnlyKey(key)) continue;
     const existedBefore = Object.prototype.hasOwnProperty.call(before, key);
     // Skip writing an empty value for a key that wasn't in the file —
     // the form renders schema fields blank when they're absent, and submitting
@@ -58,8 +55,7 @@ router.put("/env", async (req, res) => {
   // Apply container-affecting changes by recreating each affected container
   // with the new value(s) injected. Compose bakes ${VAR} values at
   // create-time, so a recreate — not a restart — is what makes the running
-  // config match what the page just saved. Done before the model re-tune so
-  // a freshly-recreated ollama is up before /api/create runs against it.
+  // config match what the page just saved.
   const affected = affectedContainersFor(changed);
   const recreated: string[] = [];
   const recreateErrors: Record<string, string> = {};
@@ -81,43 +77,13 @@ router.put("/env", async (req, res) => {
     }
   }
 
-  // Sampling parameters (temperature, top_p, top_k, presence_penalty)
-  // are baked into each Ollama model at create-time, NOT read at
-  // request-time, so just writing them to .env has no runtime effect.
-  // When any of those keys changed, kick off a job that calls
-  // ollama's local /api/create endpoint for every installed model
-  // with the new parameters. The frontend can stream this job to
-  // show progress.
-  let retuneJobId: string | undefined;
-  if (changedKeysRequireRetune(changed)) {
-    const params = {
-      temperature: numberOrUndefined(getValue(fresh, "OLLAMA_TEMPERATURE")),
-      top_p: numberOrUndefined(getValue(fresh, "OLLAMA_TOP_P")),
-      top_k: numberOrUndefined(getValue(fresh, "OLLAMA_TOP_K")),
-      presence_penalty: numberOrUndefined(getValue(fresh, "OLLAMA_PRESENCE_PENALTY")),
-      num_predict: numberOrUndefined(getValue(fresh, "OLLAMA_NUM_PREDICT")),
-    };
-    const job = createJob("model-retune", "all-installed");
-    retuneJobId = job.id;
-    // Fire-and-forget: the job streams its own progress through the
-    // events emitter; the frontend subscribes via /api/jobs/:id/stream.
-    void startModelRetune(job, params);
-  }
-
   res.json({
     ok: true,
     changed,
     affects: affected,
     recreated,
     recreateErrors,
-    retuneJobId,
   });
 });
-
-function numberOrUndefined(s: string | undefined): number | undefined {
-  if (s === undefined || s === "") return undefined;
-  const n = Number(s);
-  return Number.isFinite(n) ? n : undefined;
-}
 
 export default router;

@@ -9,6 +9,9 @@ HOOKSDIR="$SCRIPT_DIR/update-hooks.d"
 
 # Ensure data directories exist
 mkdir -p "$PROJECT_DIR/data" "$PROJECT_DIR/data/webui" "$PROJECT_DIR/data/logs"
+# Engine model dirs: created here as the user, before compose can create the
+# llm bind source as root (install-model must be able to write into it).
+mkdir -p "$PROJECT_DIR/data/models" "$PROJECT_DIR/data/strata"
 
 # Parse args
 FORCE=0
@@ -112,6 +115,20 @@ if [ -f "$SCRIPT_DIR/merge-env.sh" ]; then
   "$SCRIPT_DIR/merge-env.sh"
 fi
 
+# Pick the inference engine from the hardware and write it to .env, then
+# re-read .env: a COMPOSE_PROFILES exported by the source above would
+# otherwise outrank the new value in every compose call below.
+echo "Detecting inference engine..."
+"$SCRIPT_DIR/detect-backend.sh" --write
+# The detector may have removed these; a stale export would still win.
+unset COMPOSE_PROFILES UPSTREAM_TIMEOUT_SECONDS
+set -a
+# shellcheck disable=SC1091
+source .env || echo "Warning: .env could not be fully sourced; continuing."
+set +a
+# shellcheck source=lib/krull-backend.sh
+source "$SCRIPT_DIR/lib/krull-backend.sh"
+
 # The web broker's image is built from the sibling ../e2e-proof-mcp checkout;
 # ensure it before the build below (an existing checkout is left as it is).
 # shellcheck source=lib/e2e-proof-mcp.sh
@@ -183,14 +200,24 @@ check_litellm() { curl -sf -o /dev/null http://localhost:4000/; }
 # The SSE proxy is published on :4001; it has no dedicated health route,
 # but its catch-all returns 200 at the root.
 check_proxy()   { curl -sf -o /dev/null http://localhost:4001/; }
-# Ollama's port is not published to the host and its image has no curl,
-# so check it from inside the container with the ollama CLI.
-check_ollama()  { docker exec krull-ollama ollama list; }
+# The inference engine: krull-llm's /health on its loopback port (llamacpp;
+# 503 while the model loads), or `strata launch --status` (strata).
+check_engine() {
+  if [ "${KRULL_BACKEND:-llamacpp}" = strata ]; then
+    local bin out; bin="$(krull_strata_bin)"
+    [ -n "$bin" ] || return 1
+    # --status exits 0 even when nothing runs, so read what it says.
+    out="$("$bin" launch --status 2>&1)" || return 1
+    ! printf '%s' "$out" | grep -q 'Nothing from'
+  else
+    curl -sf -o /dev/null "http://127.0.0.1:${KRULL_LLM_HOST_PORT:-8091}/health"
+  fi
+}
 
 wait_for "Open WebUI" 30 check_webui   || HEALTH_OK=0
 wait_for "LiteLLM"    60 check_litellm || HEALTH_OK=0
 wait_for "SSE proxy"  30 check_proxy   || HEALTH_OK=0
-wait_for "Ollama"     30 check_ollama  || HEALTH_OK=0
+wait_for "Engine (${KRULL_BACKEND:-llamacpp})" 180 check_engine || HEALTH_OK=0
 
 if [ "$HEALTH_OK" -eq 1 ]; then
   write_status complete "Update completed successfully"

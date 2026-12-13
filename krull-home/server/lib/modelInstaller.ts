@@ -1,461 +1,279 @@
 /**
- * Pull an Ollama model with real per-byte progress, then bake in tuned
- * sampling parameters from .env (matching scripts/pull-model.sh's defaults).
+ * Install Qwen4 for the llama.cpp engine from inside krull-home, and point
+ * Open WebUI's default model at what the engine serves.
  *
- * Rewritten from a `pull-model.sh` shell-out to a direct call to Ollama's
- * HTTP /api/pull endpoint (NDJSON stream of `{status, total, completed,
- * digest}` events) so the picker UI can show real percent/byte progress
- * instead of an indeterminate stripe. The shell script is still around for
- * CLI users; this just uses the same underlying ollama HTTP API the script
- * shells out to.
+ * The install runs scripts/install-model.sh, the same script `./krull
+ * install-model` runs on the host, the way the library installer runs the
+ * download-* scripts (bash in /workspace). Two things make the container
+ * differ from the host, and both are handled here rather than in the script:
  *
- * Selecting a model patches litellm/config.yaml and restarts krull-litellm.
+ *   - install-model.sh always runs detect-backend.sh --write first, and the
+ *     container cannot see what the host sees (no nvidia-smi, never
+ *     Darwin). So the script gets KRULL_ENV_FILE pointing at a throwaway
+ *     copy of .env: the detection it writes never reaches the real .env,
+ *     and if it picks anything but llamacpp the job stops before the first
+ *     byte is downloaded.
+ *   - Strata cannot be installed from a container at all (`strata launch`
+ *     runs on the host), so only llamacpp is accepted. The picker shows the
+ *     host command for Strata instead.
+ *
+ * Progress: the script writes no state file, so the job polls the two shard
+ * files against their expected sizes. The script's ERROR: lines go to
+ * stdout (stderr is curl's progress meter), so failures are read from there.
  */
+import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { restartContainer, isRestartable } from "./docker.js";
+import { getContainerState, restartContainer } from "./docker.js";
 import { type Job, pushEvent } from "./jobs.js";
-import { readEnvFile, getValue, setValue, writeEnvFile } from "./envFile.js";
-import { listInstalledModels, retuneModel, type ModelTuningParams } from "./models.js";
+import { readEnvFile, getValue } from "./envFile.js";
+import { type EngineConfig, ggufShards, shardBytesOnDisk } from "./models.js";
 
 const REPO = process.env.KRULL_REPO ?? "/workspace";
-const OLLAMA_URL = process.env.OLLAMA_URL ?? "http://krull-ollama:11434";
 const WEBUI_URL = process.env.WEBUI_INTERNAL_URL ?? "http://krull-webui:8080";
+const LLM_CONTAINER = "krull-llm";
 
-// Optional preferred quantization suffix (e.g. q4_0, q8_0). When set, the
-// installer will try a pull of modelKey-<PREFERRED_QUANT> first and fall back
-// to the base model if that artifact isn't available in the Ollama registry.
-const PREFERRED_QUANT = process.env.OLLAMA_PREFERRED_QUANT ?? "";
+/** Resolves true when `cmd --version` runs. */
+function hasCommand(cmd: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, ["--version"], { stdio: "ignore" });
+    child.on("error", () => resolve(false));
+    child.on("close", (code) => resolve(code === 0));
+  });
+}
+
+export function startModelInstall(job: Job, engine: EngineConfig): void {
+  // Fire-and-forget: the job's event stream is what the caller watches.
+  void runModelInstall(job, engine).catch((err) => {
+    pushEvent(job, {
+      phase: "failed",
+      error: `install crashed: ${(err as Error).message}`,
+      timestamp: Date.now(),
+    });
+  });
+}
+
+async function runModelInstall(job: Job, engine: EngineConfig): Promise<void> {
+  const fail = (error: string) =>
+    pushEvent(job, { phase: "failed", error, timestamp: Date.now() });
+
+  if (engine.backend !== "llamacpp") {
+    fail("Only the llama.cpp engine installs from here. Run ./krull install-model on the host.");
+    return;
+  }
+  // install-model.sh reads the Hugging Face listing with python3. An image
+  // built before python3 was added to the Dockerfile lacks it, and the
+  // script would then report every shard as missing from the listing.
+  if (!(await hasCommand("python3"))) {
+    fail(
+      "This krull-home image has no python3, which the install script needs. " +
+        "Run ./krull install-model on the host, or rebuild krull-home first.",
+    );
+    return;
+  }
+
+  const shards = ggufShards(engine);
+  const total = shards.reduce((a, s) => a + (s.expectedBytes ?? 0), 0);
+  const progress = async (message?: string) => {
+    const have = await shardBytesOnDisk(shards);
+    const bytes = have.reduce((a, b) => a + b, 0);
+    pushEvent(job, {
+      phase: "downloading",
+      percent: total > 0 ? Math.min(100, Math.floor((bytes / total) * 100)) : undefined,
+      bytes,
+      total,
+      message,
+      timestamp: Date.now(),
+    });
+  };
+  await progress("Checking the model files…");
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "krull-install-"));
+  const tmpEnv = path.join(tmpDir, ".env");
+  try {
+    await fs.copyFile(path.join(REPO, ".env"), tmpEnv);
+  } catch (err) {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+    fail(`could not read .env: ${(err as Error).message}`);
+    return;
+  }
+
+  const child = spawn("bash", ["scripts/install-model.sh"], {
+    cwd: REPO,
+    env: { ...process.env, KRULL_REPO: REPO, KRULL_ENV_FILE: tmpEnv },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  let stdoutBuf = "";
+  let stdoutTail: string[] = [];
+  let scriptError = "";
+  let message = "Starting…";
+  let stoppedBecause = "";
+
+  child.stdout.on("data", (chunk: Buffer) => {
+    stdoutBuf += chunk.toString();
+    let nl: number;
+    while ((nl = stdoutBuf.indexOf("\n")) >= 0) {
+      const line = stdoutBuf.slice(0, nl).trim();
+      stdoutBuf = stdoutBuf.slice(nl + 1);
+      if (!line) continue;
+      stdoutTail = [...stdoutTail, line].slice(-6);
+      const backend = /^KRULL_BACKEND=(.*)$/.exec(line);
+      if (backend && backend[1] !== "llamacpp") {
+        stoppedBecause =
+          `Inside the container the hardware check picked "${backend[1]}", but .env says llamacpp. ` +
+          "Nothing was downloaded. Run ./krull install-model on the host.";
+        child.kill("SIGTERM");
+      }
+      const dl = /^\[\+\] Downloading (\S+)/.exec(line);
+      if (dl) {
+        const n = shards.findIndex((s) => s.file === dl[1]);
+        message = n >= 0 ? `Downloading file ${n + 1} of ${shards.length}` : `Downloading ${dl[1]}`;
+      }
+      if (/^\[\+\] \S+ complete/.test(line)) message = "Checking the model files…";
+      if (line.startsWith("ERROR:")) scriptError = line.replace(/^ERROR:\s*/, "");
+    }
+  });
+  child.stderr.on("data", () => {
+    /* curl's progress meter; progress comes from the file sizes instead */
+  });
+
+  const poll = setInterval(() => void progress(message).catch(() => {}), 1000);
+
+  // 'close' can follow 'error', so only the first of them reports.
+  let finished = false;
+  child.on("error", (err) => {
+    if (finished) return;
+    finished = true;
+    clearInterval(poll);
+    void fs.rm(tmpDir, { recursive: true, force: true });
+    fail(`spawn failed: ${err.message}`);
+  });
+
+  child.on("close", async (code) => {
+    if (finished) return;
+    finished = true;
+    clearInterval(poll);
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    if (stoppedBecause) {
+      fail(stoppedBecause);
+      return;
+    }
+    if (code !== 0) {
+      fail(scriptError || `install-model.sh exited ${code}: ${stdoutTail.join(" · ")}`);
+      return;
+    }
+    const have = await shardBytesOnDisk(shards);
+    if (!shards.every((s, i) => s.expectedBytes === null || have[i] === s.expectedBytes)) {
+      fail("The download finished but the file sizes do not match. Click Install again to resume.");
+      return;
+    }
+    await progress("Model files complete");
+
+    // Start the engine the way the library restarts kiwix after a ZIM
+    // lands. krull-llm only exists once ./krull start has run with the
+    // cpu compose profile; otherwise that is the next step.
+    if ((await getContainerState(LLM_CONTAINER)) === "missing") {
+      pushEvent(job, {
+        phase: "done",
+        message: "Installed. Run ./krull start to start the engine.",
+        timestamp: Date.now(),
+      });
+      return;
+    }
+    pushEvent(job, {
+      phase: "restarting",
+      message: `Starting ${LLM_CONTAINER}`,
+      timestamp: Date.now(),
+    });
+    try {
+      await restartContainer(LLM_CONTAINER);
+    } catch (err) {
+      fail(`Installed, but ${LLM_CONTAINER} did not start: ${(err as Error).message}`);
+      return;
+    }
+    pushEvent(job, {
+      phase: "done",
+      message: "Installed. The engine is loading the model; this takes a minute or two.",
+      timestamp: Date.now(),
+    });
+  });
+}
 
 /**
- * Read the WebUI / SSE-proxy API key out of litellm/config.yaml. That
- * file is the canonical place the key lives in this repo (it was
- * provisioned there by ./krull setup), so reading it from there keeps
- * us from duplicating the secret in a second config. Returns null if
- * we can't find it; callers must treat the WebUI default-model update
- * as best-effort.
+ * Open WebUI's API key. ./krull setup provisions it into .env as
+ * KRULL_WEBUI_API_KEY (litellm/config.yaml reads it from the environment).
  */
 async function readWebuiApiKey(): Promise<string | null> {
+  const env = await readEnvFile(path.join(REPO, ".env"));
+  return getValue(env, "KRULL_WEBUI_API_KEY") || null;
+}
+
+async function webuiRequest(
+  apiKey: string,
+  method: "GET" | "POST",
+  body?: unknown,
+): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 4000);
   try {
-    const text = await fs.readFile(
-      path.join(REPO, "litellm", "config.yaml"),
-      "utf8",
-    );
-    const m = text.match(/api_key:\s*"([^"]+)"/);
-    return m?.[1] ?? null;
+    return await fetch(`${WEBUI_URL}/api/v1/configs/models`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        ...(body ? { "content-type": "application/json" } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: ctrl.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Open WebUI's current default model, or null when it can't be read. */
+export async function readWebuiDefaultModel(): Promise<string | null> {
+  const apiKey = await readWebuiApiKey();
+  if (!apiKey) return null;
+  try {
+    const res = await webuiRequest(apiKey, "GET");
+    if (!res.ok) return null;
+    const cfg = (await res.json()) as { DEFAULT_MODELS?: unknown };
+    return typeof cfg.DEFAULT_MODELS === "string" ? cfg.DEFAULT_MODELS : null;
   } catch {
     return null;
   }
 }
 
 /**
- * Tell Open WebUI which model to default to in its chat UI. Without
- * this, activating a brain in the picker would update LiteLLM (and
- * therefore Claude Code) but leave the WebUI dropdown pointing at
- * whatever model it last remembered — confusing for users who switch
- * between the two surfaces. Best-effort: a WebUI failure should not
- * break LiteLLM activation, since the litellm path is the more critical
- * of the two for Claude Code traffic.
+ * Make `modelId` (the id the engine reports at /v1/models) the default for
+ * new chats in Open WebUI. Read-modify-write, so unrelated keys
+ * (PINNED_MODELS, MODEL_ORDER_LIST, …) survive. Throws on failure: this is
+ * the action the user clicked.
  */
-async function setWebuiDefaultModel(modelKey: string): Promise<void> {
+export async function setWebuiDefaultModel(modelId: string): Promise<void> {
   const apiKey = await readWebuiApiKey();
   if (!apiKey) {
-    console.warn(
-      "[selectActiveModel] could not read WebUI API key from litellm/config.yaml — skipping WebUI default update",
-    );
-    return;
+    throw new Error("KRULL_WEBUI_API_KEY is not in .env; run ./krull setup first.");
   }
-  // Read-modify-write: fetch the current config so we don't blow away
-  // unrelated keys (PINNED_MODELS, MODEL_ORDER_LIST, …) that the user
-  // may have set elsewhere.
-  let current: Record<string, unknown> = {};
+  // Without the current config, a POST would reset the keys it leaves out.
+  let current: Record<string, unknown>;
   try {
-    const ctrl = new AbortController();
-    const timeout = setTimeout(() => ctrl.abort(), 4000);
-    const res = await fetch(`${WEBUI_URL}/api/v1/configs/models`, {
-      headers: { Authorization: `Bearer ${apiKey}` },
-      signal: ctrl.signal,
-    });
-    clearTimeout(timeout);
-    if (res.ok) {
-      current = (await res.json()) as Record<string, unknown>;
-    }
+    const res = await webuiRequest(apiKey, "GET");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    current = (await res.json()) as Record<string, unknown>;
   } catch (err) {
-    console.warn(
-      `[selectActiveModel] could not read WebUI default-models config: ${(err as Error).message}`,
-    );
+    throw new Error(`could not read Open WebUI's model settings: ${(err as Error).message}`);
   }
-  const body = { ...current, DEFAULT_MODELS: modelKey };
+  let res: Response;
   try {
-    const ctrl = new AbortController();
-    const timeout = setTimeout(() => ctrl.abort(), 4000);
-    const res = await fetch(`${WEBUI_URL}/api/v1/configs/models`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify(body),
-      signal: ctrl.signal,
-    });
-    clearTimeout(timeout);
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      console.warn(
-        `[selectActiveModel] WebUI default-models POST failed (${res.status}): ${text.slice(-200)}`,
-      );
-      return;
-    }
-    console.log(`[selectActiveModel] set WebUI default model to ${modelKey}`);
+    res = await webuiRequest(apiKey, "POST", { ...current, DEFAULT_MODELS: modelId });
   } catch (err) {
-    console.warn(
-      `[selectActiveModel] WebUI default-models POST threw: ${(err as Error).message}`,
-    );
+    throw new Error(`Open WebUI did not answer: ${(err as Error).message}`);
   }
-}
-
-/** Defaults mirror scripts/pull-model.sh and envSchema.ts. */
-const TUNING_DEFAULTS = {
-  OLLAMA_TEMPERATURE: 0.6,
-  OLLAMA_TOP_P: 0.8,
-  OLLAMA_TOP_K: 20,
-  OLLAMA_PRESENCE_PENALTY: 1.5,
-  OLLAMA_NUM_PREDICT: 4096,
-};
-
-async function tuningParamsFromEnv(): Promise<ModelTuningParams> {
-  const parsed = await readEnvFile(path.join(REPO, ".env"));
-  const num = (k: keyof typeof TUNING_DEFAULTS): number => {
-    const raw = getValue(parsed, k);
-    const n = raw !== undefined ? parseFloat(raw) : NaN;
-    return Number.isFinite(n) ? n : TUNING_DEFAULTS[k];
-  };
-  return {
-    temperature: num("OLLAMA_TEMPERATURE"),
-    top_p: num("OLLAMA_TOP_P"),
-    top_k: num("OLLAMA_TOP_K"),
-    presence_penalty: num("OLLAMA_PRESENCE_PENALTY"),
-    num_predict: num("OLLAMA_NUM_PREDICT"),
-  };
-}
-
-export function startModelPull(job: Job, modelKey: string): void {
-  // Fire-and-forget — the job/SSE machinery is the source of truth for
-  // anything the caller cares about, so we don't need to await this.
-  void runModelPull(job, modelKey).catch((err) => {
-    pushEvent(job, {
-      phase: "failed",
-      error: `pull crashed: ${(err as Error).message}`,
-      timestamp: Date.now(),
-    });
-  });
-}
-
-async function runModelPull(job: Job, modelKey: string): Promise<void> {
-  pushEvent(job, {
-    phase: "downloading",
-    percent: 0,
-    bytes: 0,
-    total: 0,
-    message: `Starting pull of ${modelKey}…`,
-    timestamp: Date.now(),
-  });
-
-  // Pull a single candidate model tag and return whether it succeeded.
-  // A failure here is non-fatal to the overall job: the caller tries the
-  // next candidate (base model) before declaring the pull failed.
-  async function pullCandidate(candidate: string): Promise<boolean> {
-    const res = await fetch(`${OLLAMA_URL}/api/pull`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: candidate, name: candidate, stream: true }),
-    });
-    if (!res.ok || !res.body) {
-      const text = await res.text().catch(() => "");
-      // phase stays "downloading" (not "failed") — this candidate missing
-      // just means we fall back to the next one.
-      pushEvent(job, {
-        phase: "downloading",
-        error: `ollama /api/pull failed (${res.status}): ${text.slice(-300)}`,
-        timestamp: Date.now(),
-      });
-      return false;
-    }
-
-    // NDJSON stream parser. ollama emits one JSON object per line; large
-    // layers can produce many events per second so we throttle UI updates
-    // to ~5/s by suppressing identical-percent events. The final {status:
-    // "success"} (or any non-progress status) is always forwarded.
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    let lastEmittedPercent = -1;
-    let lastEmitMs = 0;
-    let sawSuccess = false;
-
-    const handleLine = (line: string) => {
-      if (!line.trim()) return;
-      let ev: {
-        status?: string;
-        digest?: string;
-        total?: number;
-        completed?: number;
-        error?: string;
-      };
-      try {
-        ev = JSON.parse(line);
-      } catch {
-        // Ignore unparseable lines — usually a partial flush from the daemon.
-        return;
-      }
-      if (ev.error) {
-        // Non-terminal: a missing candidate (e.g. a preferred-quant tag that
-        // doesn't exist in the registry) streams its error here. Stay in
-        // "downloading" — matching the !res.ok branch — so the job isn't
-        // marked failed and the caller can fall back to the next candidate.
-        // The only terminal failure is the "all candidates" push below.
-        pushEvent(job, { phase: "downloading", error: ev.error, timestamp: Date.now() });
-        return;
-      }
-      if (typeof ev.total === "number" && typeof ev.completed === "number" && ev.total > 0) {
-        const percent = Math.min(100, Math.floor((ev.completed / ev.total) * 100));
-        const now = Date.now();
-        // Throttle: only emit on percent change AND at most every 200 ms.
-        if (percent !== lastEmittedPercent && now - lastEmitMs >= 200) {
-          lastEmittedPercent = percent;
-          lastEmitMs = now;
-          pushEvent(job, {
-            phase: "downloading",
-            percent,
-            bytes: ev.completed,
-            total: ev.total,
-            message: ev.status ?? `Pulling ${candidate}`,
-            timestamp: now,
-          });
-        }
-      } else if (ev.status) {
-        // Non-byte status updates: "pulling manifest", "verifying sha256
-        // digest", "writing manifest", "success".
-        pushEvent(job, { phase: "downloading", message: ev.status, timestamp: Date.now() });
-        if (ev.status === "success") sawSuccess = true;
-      }
-    };
-
-    try {
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        let nl: number;
-        while ((nl = buf.indexOf("\n")) >= 0) {
-          const line = buf.slice(0, nl);
-          buf = buf.slice(nl + 1);
-          handleLine(line);
-        }
-      }
-      if (buf.length > 0) handleLine(buf);
-    } catch (err) {
-      pushEvent(job, {
-        phase: "failed",
-        error: `pull stream error: ${(err as Error).message}`,
-        timestamp: Date.now(),
-      });
-      return false;
-    }
-
-    return sawSuccess;
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`Open WebUI refused (${res.status}): ${text.slice(-200)}`);
   }
-
-  // If a preferred quant is set, try it first, then fall back to the base model.
-  const candidates: string[] = [];
-  if (PREFERRED_QUANT) {
-    const qc = `${modelKey}-${PREFERRED_QUANT}`;
-    if (qc !== modelKey) candidates.push(qc);
-  }
-  candidates.push(modelKey);
-
-  let pulledSuccessfully = false;
-  let pulledName = modelKey;
-  for (const cand of candidates) {
-    pushEvent(job, { phase: "downloading", message: `Starting pull of ${cand}…`, timestamp: Date.now() });
-    const ok = await pullCandidate(cand);
-    if (ok) {
-      pulledSuccessfully = true;
-      pulledName = cand;
-      break;
-    }
-    // otherwise try next candidate
-  }
-  if (!pulledSuccessfully) {
-    pushEvent(job, {
-      phase: "failed",
-      error: "ollama /api/pull ended without a success event for all candidates",
-      timestamp: Date.now(),
-    });
-    return;
-  }
-
-  // Pull is done — bake in the tuned sampling params, matching what the
-  // pull-model.sh shell script would have done. This is local-only
-  // (calls /api/create against the same daemon) and typically completes
-  // in well under a second. Note: we retune the actual pulledName so
-  // quantized candidate tuning is applied to the correct model.
-  pushEvent(job, {
-    phase: "downloading",
-    percent: 100,
-    message: "Applying tuned parameters…",
-    timestamp: Date.now(),
-  });
-  try {
-    const params = await tuningParamsFromEnv();
-    await retuneModel(pulledName, params);
-  } catch (err) {
-    pushEvent(job, {
-      phase: "failed",
-      error: `tuning failed: ${(err as Error).message}`,
-      timestamp: Date.now(),
-    });
-    return;
-  }
-
-  pushEvent(job, {
-    phase: "done",
-    message: `Pulled ${pulledName}`,
-    timestamp: Date.now(),
-  });
-}
-
-/**
- * Re-tune every installed model with new sampling parameters. Runs the
- * ollama create call sequentially per model and reports per-model
- * progress through the job's event stream. Fully offline — uses
- * Ollama's local /api/create endpoint, not pull-model.sh.
- */
-export async function startModelRetune(
-  job: Job,
-  params: ModelTuningParams,
-): Promise<void> {
-  const installed = await listInstalledModels();
-  if (installed.length === 0) {
-    pushEvent(job, {
-      phase: "done",
-      message: "No installed models to re-tune.",
-      timestamp: Date.now(),
-    });
-    return;
-  }
-
-  pushEvent(job, {
-    phase: "downloading",
-    percent: 0,
-    bytes: 0,
-    total: installed.length,
-    message: `Re-tuning ${installed.length} model${installed.length === 1 ? "" : "s"}…`,
-    timestamp: Date.now(),
-  });
-
-  for (let i = 0; i < installed.length; i++) {
-    const name = installed[i];
-    pushEvent(job, {
-      phase: "downloading",
-      percent: Math.round((i / installed.length) * 100),
-      bytes: i,
-      total: installed.length,
-      message: `Re-tuning ${name}…`,
-      timestamp: Date.now(),
-    });
-    try {
-      await retuneModel(name, params);
-    } catch (err) {
-      pushEvent(job, {
-        phase: "failed",
-        error: `Re-tune of ${name} failed: ${(err as Error).message}`,
-        timestamp: Date.now(),
-      });
-      return;
-    }
-  }
-
-  pushEvent(job, {
-    phase: "done",
-    message: `Re-tuned ${installed.length} model${installed.length === 1 ? "" : "s"}.`,
-    timestamp: Date.now(),
-  });
-}
-
-/**
- * Make a model the active default: write OLLAMA_MODEL into .env, patch
- * litellm/config.yaml so every claude-* mapping points at the new model,
- * restart krull-litellm so the new config takes effect, AND tell Open
- * WebUI to default new chats to the same model. Without that last step
- * the picker would update Claude Code's gateway but leave the WebUI
- * dropdown pointing at whatever it last remembered, confusing users
- * who switch between the two surfaces.
- */
-/**
- * Resolve a recommended model key to the tag that is actually installed. A
- * quant-preferred pull installs under e.g. "<key>-q4_0" rather than the bare
- * key, so activating must point litellm / WebUI / OLLAMA_MODEL at the tag that
- * really exists — otherwise inference 404s against a tag that was never
- * pulled. Prefer an exact match, then the preferred-quant variant, then any
- * "<key>-*" variant. Falls back to the bare key (e.g. a pull still in flight).
- */
-async function resolveInstalledTag(modelKey: string): Promise<string> {
-  let installed: string[] = [];
-  try {
-    installed = await listInstalledModels();
-  } catch {
-    return modelKey;
-  }
-  if (installed.includes(modelKey)) return modelKey;
-  if (PREFERRED_QUANT) {
-    const quantTag = `${modelKey}-${PREFERRED_QUANT}`;
-    if (installed.includes(quantTag)) return quantTag;
-  }
-  const variant = installed.find((m) => m.startsWith(`${modelKey}-`));
-  return variant ?? modelKey;
-}
-
-export async function selectActiveModel(modelKey: string): Promise<void> {
-  // Reject anything that isn't a plausible ollama model name up-front
-  // so a bad key never reaches the .env write or the yaml substitution.
-  if (!/^[\w./:-]+$/.test(modelKey)) {
-    throw new Error(`refusing to use unsafe model key: ${modelKey}`);
-  }
-
-  // Point everything at the tag that is actually installed (a quant pull
-  // lands under "<key>-<quant>", not the bare key).
-  const activeTag = await resolveInstalledTag(modelKey);
-
-  // 1. Update .env
-  const envPath = path.join(REPO, ".env");
-  const parsed = await readEnvFile(envPath);
-  setValue(parsed, "OLLAMA_MODEL", activeTag);
-  await writeEnvFile(envPath, parsed);
-
-  // 2. Patch litellm/config.yaml. Every line of the form
-  //      model: openai/<something>
-  //    becomes
-  //      model: openai/<activeTag>
-  const configPath = path.join(REPO, "litellm", "config.yaml");
-  const original = await fs.readFile(configPath, "utf8");
-  const patched = original.replace(
-    /^(\s*model:\s*)openai\/[^\s#]+/gm,
-    `$1openai/${activeTag}`,
-  );
-  if (patched !== original) {
-    await fs.writeFile(configPath, patched, "utf8");
-  }
-
-  // 3. Restart litellm so the patched config takes effect.
-  if (isRestartable("krull-litellm")) {
-    await restartContainer("krull-litellm");
-  }
-
-  // 4. Tell Open WebUI to default to this brain too. Best-effort —
-  //    a WebUI failure does not roll back the litellm change above,
-  //    since the litellm path is the more critical of the two for
-  //    Claude Code traffic and the user can correct the WebUI dropdown
-  //    manually if it gets out of sync.
-  await setWebuiDefaultModel(activeTag);
 }

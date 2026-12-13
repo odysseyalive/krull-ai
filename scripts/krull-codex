@@ -1,0 +1,56 @@
+#!/bin/bash
+# Run OpenAI Codex against Krull's local inference engine.
+#
+# WARNING: Codex talks DIRECTLY to the engine (krull-llm or Strata). It
+# BYPASSES the LiteLLM -> krull-sse-proxy path, so none of the proxy's
+# filters, tool-call fixes or compaction apply. Use krull-claude for the
+# filtered path.
+#
+# Everything is passed as inline -c overrides; nothing is written to ~/.codex.
+# The engine is read from the repo .env (KRULL_BACKEND, written by
+# scripts/detect-backend.sh). KRULL_ENV_FILE, or KRULL_REPO/.env, points at
+# the checkout; otherwise ../.env next to this script.
+KRULL_ENV_FILE="${KRULL_ENV_FILE:-${KRULL_REPO:+$KRULL_REPO/.env}}"
+if [ -z "$KRULL_ENV_FILE" ]; then
+  _krull_self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  KRULL_ENV_FILE="$_krull_self_dir/../.env"
+fi
+
+env_get() {
+  [ -f "$KRULL_ENV_FILE" ] || return 0
+  grep -E "^$1=" "$KRULL_ENV_FILE" | tail -1 | cut -d= -f2-
+}
+
+backend="$(env_get KRULL_BACKEND)"
+model="$(env_get KRULL_MODEL)"
+context="$(env_get KRULL_CONTEXT | grep -oE '[0-9]+' | head -1)"
+
+if [ "$backend" = strata ]; then
+  port="${KRULL_STRATA_PORT:-$(env_get KRULL_STRATA_PORT)}"
+  base_url="http://127.0.0.1:${port:-8080}/v1"
+  # Strata checks the key it was launched with (./krull install-model).
+  KRULL_ENGINE_KEY="${KRULL_ENGINE_KEY:-$(env_get KRULL_STRATA_KEY)}"
+else
+  port="${KRULL_LLM_HOST_PORT:-$(env_get KRULL_LLM_HOST_PORT)}"
+  base_url="http://127.0.0.1:${port:-8091}/v1"
+fi
+# Codex refuses an empty env_key variable; llama-server ignores the value.
+export KRULL_ENGINE_KEY="${KRULL_ENGINE_KEY:-krull-local}"
+
+# Qwen4's chat template accepts reasoning effort low, high or xhigh only, and
+# rejects Codex's default "medium" with HTTP 400. Default to high, the model's
+# own default; KRULL_CODEX_REASONING_EFFORT=low is faster on the CPU engine.
+reasoning="${KRULL_CODEX_REASONING_EFFORT:-high}"
+# Codex talks to the engine directly, and llama.cpp sends nothing while it
+# reads the prompt (Codex's ~8.6K-token prompt took ~30 min on an i7-10510U),
+# so the idle limit follows the proxy's upstream timeout (3600 s on CPU).
+idle_s="$(env_get UPSTREAM_TIMEOUT_SECONDS | grep -oE '[0-9]+' | head -1)"
+idle_ms=$(( ${idle_s:-600} * 1000 ))
+
+exec codex \
+  -c model_provider=krull \
+  -c "model_reasoning_effort=$reasoning" \
+  -c "model=${model:-qwen4-35b-a3b}" \
+  -c "model_providers.krull={name=\"Krull (local)\",base_url=\"$base_url\",wire_api=\"responses\",env_key=\"KRULL_ENGINE_KEY\",stream_idle_timeout_ms=$idle_ms}" \
+  -c "model_context_window=${context:-65536}" \
+  "$@"

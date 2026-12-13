@@ -1,6 +1,8 @@
 # macOS overrides (auto-included by start.sh on macOS)
 # Replaces Docker Ollama with a lightweight stub — native Ollama provides
 # Metal GPU acceleration which Docker cannot pass through on macOS.
+# The stub only applies under the deprecated legacy-ollama profile. On Apple
+# silicon the engine is Strata on the host (scripts/detect-backend.sh).
 services:
   ollama:
     image: busybox:latest

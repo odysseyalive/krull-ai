@@ -8,6 +8,7 @@ on any failure. Add a case whenever a real-world input misclassifies.
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -573,6 +574,636 @@ def test_inlet_twins_untrusted_label() -> bool:
     return ok
 
 
+# ---------------------------------------------------------------------------
+# UPSTREAM_API=openai: request mapping + stubbed round trips
+# ---------------------------------------------------------------------------
+_MAP_INPUT = {
+    "model": "m",
+    "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "lookup", "arguments": "{\"q\": 1}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ],
+    "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {}}}],
+    "max_tokens": 32000, "temperature": 0.3, "top_p": 0.95, "stream": True,
+}
+
+
+def test_openai_request_mapping() -> bool:
+    print("\n=== chat_to_openai_request / UPSTREAM_API default ===")
+    ok = True
+    # Default mode and the unchanged Ollama body (golden captured before the
+    # openai mode existed).
+    if os.environ.get("UPSTREAM_API") is None:
+        ok = _check("UPSTREAM_API default", sse_patch.UPSTREAM_API, "ollama") and ok
+    ollama = sse_patch.chat_to_ollama_request(_MAP_INPUT)
+    ok = _check("ollama body unchanged", ollama, {
+        "model": "m", "stream": True, "keep_alive": "30m", "think": True,
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "lookup", "arguments": {"q": 1}}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        ],
+        "options": {"num_ctx": sse_patch.NUM_CTX, "num_predict": 4096,
+                    "temperature": 0.3, "top_p": 0.8},
+        "tools": _MAP_INPUT["tools"],
+    }) and ok
+    saved = sse_patch.UPSTREAM_API
+    try:
+        sse_patch.UPSTREAM_API = "ollama"
+        url, body = sse_patch._upstream_chat_request(_MAP_INPUT)
+        ok = _check("ollama mode url", url, f"{sse_patch.OLLAMA_URL}/api/chat") and ok
+        ok = _check("ollama mode body", body, ollama) and ok
+    finally:
+        sse_patch.UPSTREAM_API = saved
+
+    # think False (no tools, no client opt-in) → both disable fields.
+    off = sse_patch.chat_to_openai_request(
+        {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100})
+    ok = _check("think off → chat_template_kwargs", off.get("chat_template_kwargs"),
+                {"enable_thinking": False}) and ok
+    ok = _check("think off → reasoning_effort", off.get("reasoning_effort"), "none") and ok
+    ok = _check("num_predict → max_tokens", off.get("max_tokens"), 100) and ok
+    ok = _check("no num_ctx/options/keep_alive/think",
+                [k for k in ("num_ctx", "options", "keep_alive", "think") if k in off], []) and ok
+    ok = _check("model kept", off["model"], "m") and ok
+
+    on = sse_patch.chat_to_openai_request(_MAP_INPUT)
+    ok = _check("tools kept", on.get("tools"), _MAP_INPUT["tools"]) and ok
+    ok = _check("max_tokens clamped", on.get("max_tokens"), 4096) and ok
+    ok = _check("sampling clamps carried", (on["temperature"], on["top_p"]), (0.3, 0.8)) and ok
+    ok = _check("think on → enable_thinking", on.get("chat_template_kwargs"),
+                {"enable_thinking": True}) and ok
+    ok = _check("think on, no client effort → none sent", "reasoning_effort" in on, False) and ok
+    ok = _check("tool_call arguments re-stringified",
+                on["messages"][1]["tool_calls"][0]["function"]["arguments"], "{\"q\": 1}") and ok
+    ok = _check("caller's input not mutated",
+                _MAP_INPUT["messages"][1]["tool_calls"][0]["function"]["arguments"],
+                "{\"q\": 1}") and ok
+    return ok
+
+
+def _openai_harness(post_json=None, stream_bytes=None):
+    """Fake httpx + Request/Response recorders for driving proxy() offline."""
+    class _Sent(list):
+        headers: list  # Authorization value (or None) per upstream request
+    sent = _Sent()
+    sent.headers = []
+
+    def _auth(headers):
+        sent.headers.append({k.lower(): v for k, v in (headers or {}).items()}
+                            .get("authorization"))
+
+    class _Resp:
+        status_code = 200
+        content = b""
+        headers = {}
+        def json(self): return post_json
+        async def aiter_bytes(self):
+            for b in stream_bytes:
+                yield b
+        async def aread(self): return b""
+        async def aclose(self): pass
+
+    class _Client:
+        def __init__(self, *a, **kw): sent.append(("timeout", kw.get("timeout")))
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def post(self, url, json=None, headers=None):
+            sent.append((url, json)); _auth(headers); return _Resp()
+        def build_request(self, method, url, json=None, headers=None):
+            sent.append((url, json)); _auth(headers); return None
+        async def request(self, method=None, url=None, headers=None, content=None):
+            sent.append((url, None)); _auth(headers); return _Resp()
+        async def send(self, req, stream=False): return _Resp()
+        async def aclose(self): pass
+
+    fake = types.ModuleType("httpx")
+    fake.AsyncClient = _Client
+    fake.Timeout = lambda read, connect=None: ("Timeout", read, connect)
+    fake.RequestError = type("RequestError", (Exception,), {})
+
+    class _Rec:
+        def __init__(self, content=None, status_code=200, **kw):
+            self.content, self.status_code = content, status_code
+
+    class _Req:
+        def __init__(self, path_body, method="POST", headers=None):
+            self.method = method
+            self.headers = {"x-krull-session": "test", **(headers or {})}
+            self._b = json.dumps(path_body).encode()
+            self.url = types.SimpleNamespace(query="")
+        async def body(self): return self._b
+
+    return sent, fake, _Rec, _Req
+
+
+def _drive_openai(path, req_body, key="", method="POST", req_headers=None, **harness):
+    import asyncio
+    sent, fake, rec, req_cls = _openai_harness(**harness)
+
+    async def _no_filters(messages, **kw): return messages
+
+    names = ("httpx", "Response", "StreamingResponse", "apply_filters",
+             "UPSTREAM_API", "UPSTREAM_URL", "UPSTREAM_API_KEY")
+    saved = {n: getattr(sse_patch, n) for n in names}
+    sse_patch.httpx, sse_patch.Response, sse_patch.StreamingResponse = fake, rec, rec
+    sse_patch.apply_filters = _no_filters
+    sse_patch.UPSTREAM_API, sse_patch.UPSTREAM_URL = "openai", "http://up.test/v1"
+    sse_patch.UPSTREAM_API_KEY = key
+    try:
+        async def run():
+            r = await sse_patch.proxy(req_cls(req_body, method, req_headers), path)
+            if hasattr(r.content, "__aiter__"):
+                r.text = "".join([c async for c in r.content])
+            return r
+        return asyncio.run(run()), sent
+    finally:
+        for n, v in saved.items():
+            setattr(sse_patch, n, v)
+
+
+def test_openai_roundtrips() -> bool:
+    print("\n=== UPSTREAM_API=openai round trips (stubbed) ===")
+    ok = True
+    # Non-streaming /chat/completions: upstream returns chat.completion shape.
+    upstream_resp = {
+        "model": "served", "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+            "role": "assistant", "content": None, "tool_calls": [
+                {"id": "x", "type": "function",
+                 "function": {"name": "lookup", "arguments": "{\"q\": \"alpha\"}"}}]}}],
+        "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
+    }
+    r, sent = _drive_openai("chat/completions",
+                            {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                             "tools": _MAP_INPUT["tools"], "stream": False},
+                            post_json=upstream_resp)
+    url, body = sent[-1]
+    ok = _check("non-stream url", url, "http://up.test/v1/chat/completions") and ok
+    ok = _check("non-stream body has no stream_options", "stream_options" in body, False) and ok
+    ok = _check("default read timeout kept", sent[0], ("timeout", 300.0)) and ok
+    out = json.loads(r.content)
+    msg = out["choices"][0]["message"]
+    ok = _check("non-stream content None → ''", msg["content"], "") and ok
+    ok = _check("non-stream tool call", (msg["tool_calls"][0]["function"]["name"],
+                json.loads(msg["tool_calls"][0]["function"]["arguments"])),
+                ("lookup", {"q": "alpha"})) and ok
+    ok = _check("non-stream usage", out["usage"],
+                {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}) and ok
+
+    # Streaming /responses: OpenAI SSE with split tool args, a comment line,
+    # reasoning and empty-content deltas, and usage after finish_reason.
+    def ev(d): return f"data: {json.dumps(d)}\n\n"
+    sse = (
+        ": keepalive\n\n"
+        + ev({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "",
+                                                    "reasoning_content": "hmm"}}]})
+        + ev({"choices": [{"index": 0, "delta": {"content": "Hi"}}]})
+        + ev({"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "id": "u1", "type": "function",
+             "function": {"name": "lookup", "arguments": "{\"q\": "}}]}}]})
+        + ev({"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": "\"alpha\"}"}}]}}]})
+        + ev({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+        + ev({"choices": [], "usage": {"prompt_tokens": 21, "completion_tokens": 9}})
+        + "data: [DONE]\n\n"
+    ).encode()
+    # Split mid-line to exercise buffering across byte chunks.
+    chunks = [sse[i:i + 37] for i in range(0, len(sse), 37)]
+    r, sent = _drive_openai("responses",
+                            {"model": "m", "input": "hi", "stream": True,
+                             "tools": [{"type": "function", "name": "lookup", "parameters": {}}]},
+                            stream_bytes=chunks)
+    url, body = sent[-1]
+    ok = _check("stream url", url, "http://up.test/v1/chat/completions") and ok
+    ok = _check("stream asks for usage", body.get("stream_options"), {"include_usage": True}) and ok
+    ok = _check("stream body has no ollama options", "options" in body, False) and ok
+    events = [json.loads(b.split("data: ", 1)[1]) for b in r.text.split("\n\n") if "data: " in b]
+    done = [e for e in events if e.get("type") == "response.completed"]
+    ok = _check("exactly one response.completed", len(done), 1) and ok
+    output = done[0]["response"]["output"] if done else []
+    texts = [c["text"] for o in output if o["type"] == "message" for c in o["content"]]
+    calls = [(o["name"], json.loads(o["arguments"])) for o in output if o["type"] == "function_call"]
+    ok = _check("stream text (reasoning dropped)", texts, ["Hi"]) and ok
+    ok = _check("stream tool call assembled", calls, [("lookup", {"q": "alpha"})]) and ok
+    ok = _check("stream usage from trailing chunk",
+                (done[0]["response"]["usage"]["input_tokens"],
+                 done[0]["response"]["usage"]["output_tokens"]) if done else None, (21, 9)) and ok
+    return ok
+
+
+def test_openai_upstream_auth() -> bool:
+    """UPSTREAM_API_KEY: Bearer header on every upstream call in openai mode
+    when set; no header when empty; never sent in Ollama mode."""
+    print("\n=== UPSTREAM_API_KEY bearer header ===")
+    ok = True
+    chat = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    resp = {"choices": [{"message": {"role": "assistant", "content": "x"}}]}
+    stream = [b'data: {"choices":[{"delta":{"content":"x"}}]}\n\n', b"data: [DONE]\n\n"]
+    for key, want in (("k-test", "Bearer k-test"), ("", None)):
+        for label, path, body, kw in (
+            ("chat non-stream", "chat/completions", {**chat, "stream": False}, {"post_json": resp}),
+            ("chat stream", "chat/completions", {**chat, "stream": True}, {"stream_bytes": stream}),
+            ("responses non-stream", "responses", {"model": "m", "input": "hi"}, {"post_json": resp}),
+            ("responses stream", "responses", {"model": "m", "input": "hi", "stream": True},
+             {"stream_bytes": stream}),
+            ("passthrough", "v1/models", {}, {"post_json": {}}),
+        ):
+            method = "GET" if label == "passthrough" else "POST"
+            _r, sent = _drive_openai(path, body, key=key, method=method,
+                                     req_headers={"Authorization": "Bearer client"}
+                                     if label == "passthrough" else None, **kw)
+            got = sent.headers[-1] if sent.headers else "no request"
+            if label == "passthrough" and not key:
+                want_here = "Bearer client"  # client header forwards as before
+            else:
+                want_here = want
+            ok = _check(f"{label} key={'set' if key else 'empty'}", got, want_here) and ok
+    # The grounded-answer call (third model call site) goes through the same helper.
+    saved = (sse_patch.UPSTREAM_API, sse_patch.UPSTREAM_API_KEY)
+    try:
+        sse_patch.UPSTREAM_API, sse_patch.UPSTREAM_API_KEY = "openai", "k-test"
+        ok = _check("helper openai+key", sse_patch._upstream_headers(),
+                    {"Authorization": "Bearer k-test"}) and ok
+        sse_patch.UPSTREAM_API = "ollama"
+        ok = _check("helper ollama mode ignores key", sse_patch._upstream_headers(), {}) and ok
+    finally:
+        sse_patch.UPSTREAM_API, sse_patch.UPSTREAM_API_KEY = saved
+    return ok
+
+
+def _slow_upstream_harness(header_delay, chunk_delay, stream_bytes, status=200,
+                           raise_mid=None, raise_on_send=None):
+    """Fake httpx whose send() answers after header_delay s and whose body
+    yields its first bytes after chunk_delay s. state["answered"] flips when
+    send() returns, so a test can tell what the client got before that."""
+    import asyncio
+    state = {"answered": False}
+    fake = types.ModuleType("httpx")
+    fake.RequestError = type("RequestError", (Exception,), {})
+    fake.TimeoutException = type("TimeoutException", (fake.RequestError,), {})
+    fake.ReadTimeout = type("ReadTimeout", (fake.TimeoutException,), {})
+    fake.Timeout = lambda read, connect=None: ("Timeout", read, connect)
+
+    class _Resp:
+        status_code = status
+        content = b""
+        headers = {}
+        async def aiter_bytes(self):
+            await asyncio.sleep(chunk_delay)
+            for b in stream_bytes:
+                yield b
+            if raise_mid is not None:
+                raise raise_mid(fake)
+        async def aread(self): return b'{"error": {"message": "boom", "type": "server_error"}}'
+        async def aclose(self): pass
+
+    class _Client:
+        def __init__(self, *a, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        def build_request(self, method, url, json=None, headers=None): return None
+        async def send(self, req, stream=False):
+            await asyncio.sleep(header_delay)
+            if raise_on_send is not None:
+                raise raise_on_send(fake)
+            state["answered"] = True
+            return _Resp()
+        async def post(self, *a, **kw):
+            raise fake.ReadTimeout("timed out")
+        async def request(self, *a, **kw):
+            raise fake.ReadTimeout("timed out")
+        async def head(self, *a, **kw):
+            raise fake.ReadTimeout("timed out")
+        async def aclose(self): pass
+
+    fake.AsyncClient = _Client
+    return state, fake
+
+
+def _drive_slow(path, req_body, mode, state, fake, method="POST"):
+    """Run proxy() against the fake; returns (response, [(answered, frame)])."""
+    import asyncio
+    _sent, _f, rec, req_cls = _openai_harness()
+
+    async def _no_filters(messages, **kw): return messages
+
+    names = ("httpx", "Response", "StreamingResponse", "apply_filters",
+             "UPSTREAM_API", "UPSTREAM_URL")
+    saved = {n: getattr(sse_patch, n) for n in names}
+    saved_env = os.environ.get("KRULL_STREAM_KEEPALIVE_SECONDS")
+    os.environ["KRULL_STREAM_KEEPALIVE_SECONDS"] = "0.02"
+    sse_patch.httpx, sse_patch.Response, sse_patch.StreamingResponse = fake, rec, rec
+    sse_patch.apply_filters = _no_filters
+    sse_patch.UPSTREAM_API, sse_patch.UPSTREAM_URL = mode, "http://up.test/v1"
+    try:
+        async def run():
+            r = await sse_patch.proxy(req_cls(req_body, method), path)
+            frames = []
+            if hasattr(r.content, "__aiter__"):
+                frames.append((state["answered"], "<<returned>>"))
+                async for c in r.content:
+                    frames.append((state["answered"], c))
+            return r, frames
+        return asyncio.run(run())
+    finally:
+        for n, v in saved.items():
+            setattr(sse_patch, n, v)
+        if saved_env is None:
+            os.environ.pop("KRULL_STREAM_KEEPALIVE_SECONDS", None)
+        else:
+            os.environ["KRULL_STREAM_KEEPALIVE_SECONDS"] = saved_env
+
+
+def test_stream_starts_before_upstream() -> bool:
+    """Streaming endpoints return headers and their opening frames before the
+    upstream answers, send keepalives while it is silent, and end an upstream
+    failure after the headers with their own error ending."""
+    print("\n=== streaming starts before upstream, keepalive while silent ===")
+    ok = True
+    def ev(d): return f"data: {json.dumps(d)}\n\n"
+    openai_sse = [(ev({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hel"}}]})
+                   + ev({"choices": [{"index": 0, "delta": {"content": "lo"}, "finish_reason": "stop"}]})
+                   + "data: [DONE]\n\n").encode()]
+    ollama_nd = [(json.dumps({"message": {"role": "assistant", "content": "Hel"}, "done": False}) + "\n"
+                  + json.dumps({"message": {"content": "lo"}, "done": True,
+                                "prompt_eval_count": 5, "eval_count": 2}) + "\n").encode()]
+    resp_body = {"model": "m", "input": "hi", "stream": True}
+    chat_body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": True}
+
+    def resp_events(frames):
+        out = []
+        for answered, f in frames:
+            for block in f.split("\n\n"):
+                if "data: " in block:
+                    out.append((answered, json.loads(block.split("data: ", 1)[1])["type"]))
+        return out
+
+    terminal = ("response.completed", "response.failed")
+    for mode, body_bytes in (("openai", openai_sse), ("ollama", ollama_nd)):
+        state, fake = _slow_upstream_harness(0.15, 0.1, body_bytes)
+        _r, frames = _drive_slow("responses", resp_body, mode, state, fake)
+        evs = resp_events(frames)
+        ok = _check(f"[{mode}] responses: returned before upstream answered",
+                    frames[0], (False, "<<returned>>")) and ok
+        ok = _check(f"[{mode}] responses: created first, before upstream answered",
+                    evs[0], (False, "response.created")) and ok
+        early_ka = sum(1 for a, t in evs[2:] if t == "response.in_progress" and not a)
+        late_ka = sum(1 for a, t in evs if t == "response.in_progress" and a)
+        ok = _check(f"[{mode}] responses: >=3 keepalives before headers", early_ka >= 3, True) and ok
+        ok = _check(f"[{mode}] responses: keepalives before first chunk", late_ka >= 2, True) and ok
+        done = [t for _a, t in evs if t in terminal]
+        ok = _check(f"[{mode}] responses: exactly one terminal event", done, ["response.completed"]) and ok
+        text = "".join(json.loads(b.split("data: ", 1)[1]).get("delta", "")
+                       for _a, f in frames for b in f.split("\n\n")
+                       if '"response.output_text.delta"' in b)
+        ok = _check(f"[{mode}] responses: final content", text, "Hello") and ok
+
+    # Upstream error status after the headers went out -> response.failed.
+    for label, kw in (("status 500", {"status": 500}),
+                      ("send raises", {"raise_on_send": lambda f: f.ReadTimeout("slow")}),
+                      ("mid-stream raise", {"raise_mid": lambda f: f.RequestError("dropped")})):
+        state, fake = _slow_upstream_harness(0.05, 0.0, [b""] if "mid" not in label else
+                                             [ollama_nd[0].split(b"\n")[0] + b"\n"], **kw)
+        _r, frames = _drive_slow("responses", resp_body, "ollama", state, fake)
+        evs = [t for _a, t in resp_events(frames)]
+        ok = _check(f"responses {label}: created first", evs[:1], ["response.created"]) and ok
+        ok = _check(f"responses {label}: one terminal response.failed",
+                    [t for t in evs if t in terminal], ["response.failed"]) and ok
+
+    # /chat/completions: same structure, comment-line keepalive.
+    for mode, body_bytes in (("openai", openai_sse), ("ollama", ollama_nd)):
+        state, fake = _slow_upstream_harness(0.15, 0.1, body_bytes)
+        _r, frames = _drive_slow("chat/completions", chat_body, mode, state, fake)
+        ok = _check(f"[{mode}] chat: returned before upstream answered",
+                    frames[0], (False, "<<returned>>")) and ok
+        ka_before = sum(1 for a, f in frames if f == ": keepalive\n\n" and not a)
+        ka_after = sum(1 for a, f in frames if f == ": keepalive\n\n" and a)
+        ok = _check(f"[{mode}] chat: keepalives before headers", ka_before >= 3, True) and ok
+        ok = _check(f"[{mode}] chat: keepalives before first chunk", ka_after >= 2, True) and ok
+        data = [f for _a, f in frames if f.startswith("data: ")]
+        ok = _check(f"[{mode}] chat: exactly one [DONE], last",
+                    (data.count("data: [DONE]\n\n"), data[-1]), (1, "data: [DONE]\n\n")) and ok
+        text = "".join(json.loads(f[6:])["choices"][0]["delta"].get("content", "")
+                       for f in data[:-1])
+        ok = _check(f"[{mode}] chat: final content", text, "Hello") and ok
+    state, fake = _slow_upstream_harness(0.05, 0.0, [b""], status=500)
+    _r, frames = _drive_slow("chat/completions", chat_body, "openai", state, fake)
+    data = [f for _a, f in frames if f.startswith("data: ")]
+    ok = _check("chat status 500: error chunk then [DONE]",
+                (json.loads(data[0][6:]).get("error", {}).get("message"), data[1:]),
+                ("boom", ["data: [DONE]\n\n"])) and ok
+
+    # Non-streaming: an upstream ReadTimeout is a clean 504 JSON error.
+    for label, path, body, method in (
+        ("responses non-stream", "responses", {"model": "m", "input": "hi"}, "POST"),
+        ("chat non-stream", "chat/completions",
+         {"model": "m", "messages": [{"role": "user", "content": "hi"}]}, "POST"),
+        ("passthrough", "v1/models", {}, "GET"),
+    ):
+        state, fake = _slow_upstream_harness(0, 0, [b""])
+        r, _frames = _drive_slow(path, body, "ollama", state, fake, method=method)
+        ok = _check(f"{label} ReadTimeout -> 504 JSON",
+                    (r.status_code, json.loads(r.content)["error"]["code"]),
+                    (504, "upstream_timeout")) and ok
+    return ok
+
+
+def test_openai_stream_fold_edges() -> bool:
+    """Tool-call fragments without `index` stay separate per `id`; an
+    upstream SSE error ends the stream as an error (never as an empty
+    completion) and releases no partially accumulated tool call."""
+    print("\n=== OpenAIStreamFold: missing index, upstream error ===")
+    ok = True
+
+    def ev(d): return f"data: {json.dumps(d)}\n\n"
+
+    def chunks(text):
+        b = text.encode()
+        return [b[i:i + 29] for i in range(0, len(b), 29)]
+
+    def events_of(r):
+        return [json.loads(b.split("data: ", 1)[1]) for b in r.text.split("\n\n") if "data: " in b]
+
+    def tc(**kw):
+        return ev({"choices": [{"index": 0, "delta": {"tool_calls": [kw]}}]})
+
+    body = {"model": "m", "input": "hi", "stream": True,
+            "tools": [{"type": "function", "name": "lookup", "parameters": {}}]}
+
+    # Two calls with ids but no index, plus an id-less, index-less fragment
+    # continuing the second.
+    sse = (tc(id="a", function={"name": "lookup", "arguments": "{\"x\": 1}"})
+           + tc(id="b", function={"name": "lookup", "arguments": "{\"y\":"})
+           + tc(function={"arguments": " 2}"})
+           + ev({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+           + "data: [DONE]\n\n")
+    r, _ = _drive_openai("responses", body, stream_bytes=chunks(sse))
+    done = [e for e in events_of(r) if e.get("type") == "response.completed"]
+    calls = [(o["name"], json.loads(o["arguments"]))
+             for o in (done[0]["response"]["output"] if done else []) if o["type"] == "function_call"]
+    ok = _check("no-index calls kept apart by id", calls,
+                [("lookup", {"x": 1}), ("lookup", {"y": 2})]) and ok
+
+    # Upstream errors: first event, and mid tool-call arguments.
+    logs = []
+    saved_log = sse_patch.proxy_log
+    sse_patch.proxy_log = lambda cat, msg, **kw: logs.append((cat, kw.get("level", "info"), msg))
+    try:
+        err_first = ev({"error": {"message": "upstream exploded", "code": 500}}) \
+            + ev({"choices": [{"index": 0, "delta": {"content": "late"}}]}) + "data: [DONE]\n\n"
+        err_mid = tc(index=0, id="a", function={"name": "lookup", "arguments": "{\"x\":"}) \
+            + ev({"error": {"message": "upstream exploded"}}) + "data: [DONE]\n\n"
+        for label, sse in (("error first", err_first), ("error mid-args", err_mid)):
+            logs.clear()
+            r, _ = _drive_openai("responses", body, stream_bytes=chunks(sse))
+            evs = events_of(r)
+            types_ = [e.get("type") for e in evs]
+            failed = [e for e in evs if e.get("type") == "response.failed"]
+            ok = _check(f"{label}: response.failed, no completed",
+                        (len(failed), "response.completed" in types_), (1, False)) and ok
+            ok = _check(f"{label}: error message surfaced",
+                        failed[0]["response"]["error"]["message"] if failed else None,
+                        "upstream exploded") and ok
+            ok = _check(f"{label}: no tool call released",
+                        [t for t in types_ if t and "function_call" in t], []) and ok
+            ok = _check(f"{label}: no late content", "late" in r.text, False) and ok
+            ok = _check(f"{label}: distinct error log line",
+                        [m for (_c, lvl, m) in logs if lvl == "error" and "UPSTREAM ERROR" in m] != [],
+                        True) and ok
+            ok = _check(f"{label}: no EMPTY OUTPUT warning",
+                        [m for (_c, _l, m) in logs if "EMPTY OUTPUT" in m], []) and ok
+
+        # chat/completions stream: forwarded as an OpenAI SSE error chunk.
+        r, _ = _drive_openai("chat/completions",
+                             {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                              "stream": True}, stream_bytes=chunks(err_mid))
+        evs = [e for e in (json.loads(b[6:]) for b in r.text.split("\n\n")
+                           if b.startswith("data: {")) ]
+        ok = _check("chat stream: error chunk forwarded",
+                    [e["error"]["message"] for e in evs if "error" in e], ["upstream exploded"]) and ok
+        ok = _check("chat stream: no tool call released",
+                    [e for e in evs if e.get("choices") and e["choices"][0]["delta"].get("tool_calls")],
+                    []) and ok
+    finally:
+        sse_patch.proxy_log = saved_log
+    return ok
+
+
+# ---------------------------------------------------------------------------
+# Prompt-prefix stability across an agentic follow-up turn
+# ---------------------------------------------------------------------------
+def _render_upstream(chat_body: dict, builder) -> dict:
+    """Mirror the chat-completions handler's request path: inlet filters,
+    hard tool cap, tool allowlist, then the upstream body builder."""
+    import asyncio
+    import copy
+    data = copy.deepcopy(chat_body)
+    data["messages"] = asyncio.run(sse_patch.apply_filters(
+        data["messages"], has_tools=bool(data.get("tools")), tools=data.get("tools")))
+    data["messages"], capped = sse_patch.apply_hard_tool_cap(
+        data["messages"], data.get("tools"))
+    if capped is not None:
+        data["tools"] = capped
+    if "tools" in data:
+        data["tools"] = sse_patch.filter_tools(data["tools"])
+    return builder(data)
+
+
+def test_followup_prefix_stability() -> bool:
+    """A follow-up turn is the previous turn plus [assistant tool_call, tool
+    result]. Whatever the proxy renders for turn N must be a byte-prefix of
+    what it renders for turn N+1, or a prefix-caching upstream re-reads the
+    prompt from the first differing byte. The wall clock is advanced between
+    the two renders, as it always is between real turns. Checked for both
+    upstream body builders, and with each latest-request-keyed injector
+    forced to fire, so a pass cannot be vacuous."""
+    from datetime import datetime as _real_datetime
+    print("\n=== follow-up turn keeps turn N as a byte-prefix ===")
+
+    class _Clock(_real_datetime):
+        current = _real_datetime(2031, 3, 4, 9, 5)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    async def _books():
+        return [p + "_2031-01" for p in sse_patch.LANG_ZIM_MAP_RAW["python"]]
+
+    def _tool(name):
+        return {"type": "function", "function": {
+            "name": name, "description": f"{name} tool",
+            "parameters": {"type": "object", "properties": {}}}}
+
+    tools = [_tool(n) for n in ("Bash", "Glob", "Unlisted", "Edit")]
+    tail = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_1", "type": "function",
+             "function": {"name": "Bash", "arguments": "{\"command\": \"ls -la build\"}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "total 8\nalpha\nbeta\n"},
+    ]
+    # (label, user request, marker that must be present in turn N's render)
+    cases = [
+        ("plain request", "list the largest directories under the build output",
+         lambda msgs: any(m["role"] == "system" and m["content"].startswith("Today's date is")
+                          for m in msgs)),
+        ("language-keyed block", "the parser in parse.py drops the last field",
+         lambda msgs: any("[Krull Offline Docs" in m["content"] for m in msgs)),
+        ("terseness-keyed nudge", "just the answer: which flag enables verbose mode?",
+         lambda msgs: any(m["role"] == "user"
+                          and m["content"].endswith(sse_patch.TRUTH_GUARD_TERSE_NUDGE)
+                          for m in msgs)),
+    ]
+    builders = [("openai", sse_patch.chat_to_openai_request),
+                ("ollama", sse_patch.chat_to_ollama_request)]
+
+    saved = (sse_patch.datetime, sse_patch._get_eng_book_names, sse_patch.ENABLE_DATE,
+             sse_patch.ENABLE_TRUTH_GUARD, sse_patch.ENABLE_LANG_DOCS)
+    sse_patch.datetime = _Clock
+    sse_patch._get_eng_book_names = _books
+    sse_patch.ENABLE_DATE = sse_patch.ENABLE_TRUTH_GUARD = sse_patch.ENABLE_LANG_DOCS = True
+    ok = True
+    try:
+        for label, request, marker in cases:
+            turn_n = {"model": "m", "stream": True, "max_tokens": 32000, "tools": tools,
+                      "messages": [{"role": "system", "content": "You are a coding agent."},
+                                   {"role": "user", "content": request}]}
+            turn_n1 = dict(turn_n, messages=turn_n["messages"] + tail)
+            for mode, builder in builders:
+                _Clock.current = _real_datetime(2031, 3, 4, 9, 5)
+                a = _render_upstream(turn_n, builder)
+                _Clock.current = _real_datetime(2031, 3, 4, 9, 47)
+                b = _render_upstream(turn_n1, builder)
+                am = [json.dumps(m, sort_keys=True) for m in a["messages"]]
+                bm = [json.dumps(m, sort_keys=True) for m in b["messages"]]
+                first_diff = next((i for i, (x, y) in enumerate(zip(am, bm)) if x != y), None)
+                ok = _check(f"{mode} {label}: injector fired in turn N",
+                            marker(a["messages"]), True) and ok
+                ok = _check(f"{mode} {label}: first differing message index",
+                            first_diff, None) and ok
+                ok = _check(f"{mode} {label}: turn N+1 = turn N + appended tail",
+                            bm == am + [json.dumps(m, sort_keys=True) for m in
+                                        _render_tail(tail, builder)], True) and ok
+                ok = _check(f"{mode} {label}: tools byte-identical",
+                            json.dumps(a.get("tools"), sort_keys=True)
+                            == json.dumps(b.get("tools"), sort_keys=True), True) and ok
+    finally:
+        (sse_patch.datetime, sse_patch._get_eng_book_names, sse_patch.ENABLE_DATE,
+         sse_patch.ENABLE_TRUTH_GUARD, sse_patch.ENABLE_LANG_DOCS) = saved
+    return ok
+
+
+def _render_tail(tail: list, builder) -> list:
+    """The appended messages as the builder alone renders them (no inlet
+    filters), i.e. the exact bytes turn N+1 may add after turn N."""
+    return builder({"model": "m", "messages": tail})["messages"]
+
+
 def main() -> int:
     results = [
         test_meta_question_detector(),
@@ -586,6 +1217,12 @@ def main() -> int:
         test_fetch_host_guard(),
         test_fetch_guard_wiring(),
         test_inlet_twins_untrusted_label(),
+        test_openai_request_mapping(),
+        test_openai_roundtrips(),
+        test_openai_upstream_auth(),
+        test_openai_stream_fold_edges(),
+        test_stream_starts_before_upstream(),
+        test_followup_prefix_stability(),
     ]
     passed = sum(results)
     total = len(results)

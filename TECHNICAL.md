@@ -8,7 +8,7 @@ This document holds the deep technical material that used to live in `README.md`
 
 - [Service inventory](#service-inventory)
 - [The `./krull` CLI](#the-krull-cli)
-- [Pulling models](#pulling-models)
+- [Installing the model](#installing-the-model)
 - [Building the offline library](#building-the-offline-library)
   - [Wikipedia](#wikipedia)
   - [Knowledge packages and bundles](#knowledge-packages-and-bundles)
@@ -23,6 +23,7 @@ This document holds the deep technical material that used to live in `README.md`
   - [Map features](#map-features)
 - [Using with Claude Code](#using-with-claude-code)
   - [The `krull-claude` command](#the-krull-claude-command)
+  - [Codex: `krull-codex`](#codex-krull-codex)
   - [Model mapping](#model-mapping)
   - [Environment configuration](#environment-configuration)
   - [Feature compatibility matrix](#feature-compatibility-matrix)
@@ -40,7 +41,9 @@ This document holds the deep technical material that used to live in `README.md`
 |---|---|---|---|
 | **Krull Home** | `krull-home` | 8000 | Project homepage, library installer, .env editor |
 | **Open WebUI** | `krull-webui` | 3000 | Browser chat with RAG, tools, and pipelines |
-| **Ollama** | `krull-ollama` | internal | GPU-accelerated LLM inference |
+| **llama.cpp engine** | `krull-llm` | 127.0.0.1:8091 | CPU inference: `llama-server` (image `ghcr.io/ggml-org/llama.cpp:server-b13043`) serving Qwen4-35B-A3B from `data/models/` (read-only). Compose profile `cpu`, so it starts only when the hardware check picks the CPU path. Reached inside the stack as `http://krull-llm:8090/v1`; the loopback-only host port is for `scripts/krull-codex` |
+| **Strata** | (host process, not a container) | 8080 (`KRULL_STRATA_PORT`) | GPU inference on supported hardware, launched by `./krull install-model`. The stack reaches it at `host.docker.internal` |
+| **Ollama** (legacy) | `krull-ollama` | internal | Deprecated. Compose profile `legacy-ollama`; no longer starts by default |
 | **LiteLLM** | `krull-litellm` | 4000 | API gateway for Claude Code |
 | **SSE Proxy** | `krull-sse-proxy` | 4001 | Anthropic-format streaming + filter pipeline for Claude Code traffic |
 | **SearXNG** | `krull-searxng` | internal | Web search aggregator (Google, DuckDuckGo, Brave) |
@@ -61,46 +64,106 @@ Every administrative action is wrapped by `./krull` at the project root.
 
 | Command | What it does |
 |---|---|
-| `./krull start` | Checks dependencies (with OS-specific install hints), pulls images, starts everything |
+| `./krull start` | Checks dependencies (with OS-specific install hints), picks the inference engine from the hardware (`scripts/detect-backend.sh --write`), pulls images, starts everything. It does not download the model: it warns if the model files are missing or Strata is not running, and names `./krull install-model` |
 | `./krull stop` | Stops all services. Your data stays. |
 | `./krull setup` | Installs filters into Open WebUI, installs `krull-claude`. Clones `../e2e-proof-mcp` (the `krull-web-broker` image's build input; `./krull start` and `./krull update` run the same check before compose builds) when that folder is absent, whether or not Claude already has an e2e-proof-mcp MCP server registered elsewhere; an existing folder is never touched. Run once after first install. |
 | `./krull update` | Pulls latest images and recreates containers. Your data stays. |
 | Update button (UI) | Same effect as `./krull update`, but also `git pull`s the repo first. Lives in the top-right of the Krull Home nav. Driven by the `krull-updater` sidecar container; see [Update mechanism](#update-mechanism) below. |
-| `./krull pull-model <model>` | Pulls Ollama models with tuned parameters (temperature 0.7, top_p 0.8) |
+| `./krull install-model [--dry-run]` | Runs the hardware check, then downloads the Qwen4 GGUF files into `data/models/` (llama.cpp; resumes a partial file, skips a complete one) or launches Strata with the detected pack. `--dry-run` prints what it would do. See [Installing the model](#installing-the-model) |
+| `./krull pull-model <model>` | **Deprecated.** Prints a notice and exits 1. With `KRULL_ALLOW_OLLAMA=1` and the `legacy-ollama` compose profile running, it still pulls Ollama models the old way |
 | `./krull download-wikipedia [mini\|nopic\|medicine\|full]` | Downloads Wikipedia ZIM files for Kiwix |
 | `./krull download-knowledge <package\|bundle> [...]` | Downloads dev docs, Stack Exchange, knowledge archives, and more |
 | `./krull download-maps <region>` | Downloads all map types for a region (base + terrain + nautical + aero) |
-| `./krull bakeoff [--dry-run] [model ...]` | Head-to-head of Ollama models on this machine: max context, VRAM, tokens/sec, and krull-claude tool-use tests through the SSE proxy. Switches models through the Settings-page API, restores `OLLAMA_MODEL` / `OLLAMA_NUM_CTX` / `CONTEXT_COMPACT_LIMIT` and `litellm/config.yaml` on exit, and writes `data/bakeoff/<timestamp>/results.md`. Pull first while online (`--pull-only`), then run offline with `--skip-pull`. |
+| `./krull bakeoff [--dry-run] [model ...]` | **Legacy, Ollama only:** it needs the `krull-ollama` container (`legacy-ollama` profile) and does not test the Qwen4 engines. Head-to-head of Ollama models on this machine: max context, VRAM, tokens/sec, and krull-claude tool-use tests through the SSE proxy. Switches models through the Settings-page API, restores `OLLAMA_MODEL` / `OLLAMA_NUM_CTX` / `CONTEXT_COMPACT_LIMIT` and `litellm/config.yaml` on exit, and writes `data/bakeoff/<timestamp>/results.md`. Pull first while online (`--pull-only`), then run offline with `--skip-pull`. |
 
 Individual scripts in `scripts/` still work directly if needed. The Library of Alexandria page on the homepage (`http://localhost:8000/library`) is a UI wrapper around `download-knowledge`, `download-wikipedia`, and `download-maps`.
 
 ---
 
-## Pulling models
+## Installing the model
 
-The fastest way to pull and activate a recommended model is the **"Pick a brain"** panel on the Settings page (`http://localhost:8000/settings`). It shows the two Krull-recommended brains as cards; clicking one pulls it (if needed) and atomically: writes `OLLAMA_MODEL` to `.env`, patches every `model: openai/...` line in `litellm/config.yaml`, and restarts `krull-litellm`. Every Claude alias (sonnet, opus, haiku) points at the selected brain after one click. Open WebUI's default model updates at the same time. No manual config edits required.
+Krull ships one model, **Qwen4-35B-A3B**: 35B parameters in total, about 3B active per token, Apache 2.0. Every Claude alias in `litellm/config.yaml` and Open WebUI's chat connection point at it. There is no model or engine picker.
 
-The CLI does the same work for any model:
+### How the engine is picked
 
-| Model | VRAM | Good for |
+`scripts/detect-backend.sh` chooses the engine from a hardware allowlist and writes the result to `.env`. `./krull start`, `./krull update` and `./krull install-model` all run it with `--write`; the update sidecar runs it only when `.env` has no `KRULL_BACKEND` yet. It does not use Strata's own `strata update --check`, which picks an engine even for GPUs it cannot run.
+
+| Hardware | Engine |
+|---|---|
+| NVIDIA RTX 20 series or newer (compute capability 7.5+) with a working driver and 6 GiB+ VRAM | Strata |
+| AMD Radeon RX 6000 / 7000 / 9000 and AI PRO R9700 (RDNA2+ device IDs) with the `amdgpu` driver loaded, 6 GiB+ VRAM | Strata |
+| AMD Ryzen AI Max / Strix Halo (Radeon 8060S, PCI `1002:1586`); memory counted as system RAM plus the BIOS VRAM carve-out | Strata |
+| Apple silicon (Darwin arm64); unified memory | Strata |
+| Everything else: Intel integrated graphics (UHD 620 and the rest), Intel Arc (Strata needs a container model prep for it), NVIDIA cards older than RTX 20 such as the MX250 and GT-class 2 GB cards, any GPU under 6 GiB, or no GPU | llama.cpp on the CPU |
+
+On Strata the pack and context window follow the memory found:
+
+| Memory | Pack | Download | Context (`KRULL_CONTEXT`) |
+|---|---|---|---|
+| 96 GiB+ unified (Apple silicon, Strix Halo) | `ultra` | 28.08 GB + 11.52 GB lookup table | 131072 |
+| 24 GiB+ | `balanced` | 22.64 GB + 11.52 GB lookup table | 65536 |
+| 12 GiB+ | `compact` | 11.49 GB + 11.52 GB lookup table | 65536 |
+| 6 to 11 GiB | `compact` | 11.49 GB + 11.52 GB lookup table | 32768 |
+
+On the CPU the model is Unsloth's `UD-IQ3_XXS` GGUF from `unsloth/Qwen4-35B-A3B-GGUF`, in two files under `data/models/qwen4-35b-a3b/`: 17.21 GB of weights that `llama-server` loads, and an 11.52 GB per-layer lookup table it reads lazily from the SSD. Context is 65536 tokens.
+
+The detector writes these keys to `.env` (each one delete-then-append; every other key is left alone):
+
+| Key | CPU value | Strata value |
 |---|---|---|
-| `qwen3.5:9b` | ~7 GB | **Recommended default.** Daily Claude Code work on an 8 to 12 GB GPU. Strong procedure-following and reliable tool calling. |
-| `gemma4:e4b` | ~10 GB | 12+ GB GPUs where cleaner structured output and more precise file-line citations matter more than footprint |
+| `KRULL_BACKEND` | `llamacpp` | `strata` |
+| `KRULL_MODEL` | `qwen4-35b-a3b` | `qwen4-35b-a3b` |
+| `KRULL_MODEL_VARIANT` | `UD-IQ3_XXS` | `compact`, `balanced` or `ultra` |
+| `KRULL_CONTEXT` / `KRULL_COMPACT_LIMIT` | `65536` / `49152` | from the pack table / 75% of it |
+| `UPSTREAM_API` / `UPSTREAM_URL` | `openai` / `http://krull-llm:8090/v1` | `openai` / `http://host.docker.internal:<KRULL_STRATA_PORT>/v1` |
+| `UPSTREAM_TIMEOUT_SECONDS` | `3600` | removed, so the proxy keeps its own defaults |
+| `COMPOSE_PROFILES` | adds `cpu` (starts `krull-llm`) | drops `cpu`; any other profile, such as `legacy-ollama`, is kept |
+
+Run `scripts/detect-backend.sh` without `--write` to see what it would pick; its reasons go to stderr.
+
+### `./krull install-model`
 
 ```bash
-./krull pull-model qwen3.5:9b
+./krull install-model            # detect, then download or launch
+./krull install-model --dry-run  # print the downloads or the launch command only
 ```
 
-This pulls the model and applies tuned parameters (temperature 0.7, top_p 0.8) that work well with system prompts and persona-driven use. The defaults ship at temperature 1.0, which is too hot.
+- **llama.cpp:** downloads both GGUF files from Hugging Face into `data/models/qwen4-35b-a3b/`. A file whose size already matches the Hugging Face listing is skipped, a partial file resumes, and a file larger than listed is left alone with an error. When it finishes, run `./krull start` so `krull-llm` comes up. The Settings page's **Install** button runs the same script.
+- **Strata:** runs `strata launch` for the detected pack and context, serving on `KRULL_STRATA_PORT` (default 8080) with its data in `data/strata/`. The API key is `KRULL_STRATA_KEY` in `.env`, generated on first run and passed by environment variable name, never on the command line. Strata must already be installed on the host. Download its installer, read it, then run it:
 
-> **Why these two?** Both produce Anthropic-style `tool_use` blocks that Claude Code requires, and both survived empirical verification against the SSE proxy's BM25 passage retrieval and grounded-answer pass on the translate-skill fixture. Qwen 3.5 9B is the lightest model tested that reliably applies grammar patterns from retrieved passages; Gemma 4 e4b trades roughly 3 GB of VRAM for cleaner structured output. The 4B-class variants of both families were tested and produced inconsistent procedure-following. The older `frob/qwen3.5-instruct` variants were deprecated after the base `qwen3.5` model passed the same verification at identical footprint with correct word-order application (the instruct tune produced inverted grammar patterns the base weights handle correctly).
+  ```bash
+  curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh
+  sh install.sh
+  ```
 
-You can pull multiple models at once, or override parameters:
+The `krull-llm` server flags live in `docker-compose.yml`. `KRULL_LLM_FLAGS` replaces the tuning flags as one string (default `-ngl 0 -t 4 --jinja -lm mmap -lzm on --reasoning-format deepseek -np 1`), and `KRULL_LLM_IMAGE` replaces the pinned image. The model path, context and listen address stay fixed.
 
-```bash
-./krull pull-model qwen3.5:9b gemma4:e4b
-TEMPERATURE=0.6 ./krull pull-model qwen3.5:9b
-```
+### CPU performance (measured)
+
+Measured on a ThinkPad T490 (i7-10510U, Intel UHD 620, 30 GB RAM) on the llama.cpp engine:
+
+| Measure | Result |
+|---|---|
+| Model load | about 30 s |
+| Prompt reading | 10 to 14 tokens/s |
+| Writing | 2.2 to 3.2 tokens/s |
+| A 15,550-token prompt | 22 min |
+| `llama-server` memory | 18.9 GB peak RSS, at least 15.6 GB of RAM left free |
+| `krull-claude`, one Read-tool task | 2 turns, 36 min in total, nearly all of it the first read of Claude Code's ~20.8K-token prompt |
+| `krull-codex`, one read-file task | 35 min |
+
+The CPU path works, but the first turn of a session is slow: 20 to 35 minutes. Later turns reuse llama.cpp's prompt cache (`f_keep` 0.996 in the test) and read only the new tokens, so they come back quickly. A supported GPU running Strata is the intended experience.
+
+Long first turns need long timeouts on every hop, and the CPU path sets them:
+
+- The detector writes `UPSTREAM_TIMEOUT_SECONDS=3600`, the SSE proxy's read timeout for the engine.
+- `krull-claude` passes `API_TIMEOUT_MS` to Claude Code from that same value.
+- Every LiteLLM route in `litellm/config.yaml` has `timeout: 3600` and `stream_timeout: 3600`.
+- The proxy sends the response headers at once, then a keepalive event every 15 s (`KRULL_STREAM_KEEPALIVE_SECONDS`) while the engine reads the prompt. LiteLLM opens Claude Code's stream as soon as the proxy answers and sends its own Anthropic `ping` every 15 s (`anthropic_sse_ping_interval_seconds`), so Claude Code sees a ping every 15 s instead of a silent connection.
+
+### Legacy: Ollama (deprecated)
+
+Ollama no longer starts. Its compose service sits behind the `legacy-ollama` profile, and its `./data/ollama` bind mount, with every model in it, is left untouched. `./krull pull-model` prints a deprecation notice and exits 1; to use it anyway, add `legacy-ollama` to `COMPOSE_PROFILES` and run it with `KRULL_ALLOW_OLLAMA=1`. The `OLLAMA_*` keys in `.env` and on the Settings page apply only to that path.
 
 ---
 
@@ -258,6 +321,8 @@ The `krull-claude` command is installed to `~/.local/bin/` when you run `./krull
 
 **Auto-accept in `--print` / `-p` mode.** When the wrapper detects `-p` or `--print` in its arguments, it injects `--permission-mode acceptEdits` so tool prompts don't deadlock the non-interactive run. This is necessary because the SSE proxy's `inject_lang_docs` filter teaches the model to query offline Kiwix devdocs via `curl http://localhost:8090/...`, and Claude Code's Bash permission gate would otherwise silently block every curl in print mode and the model would never reach the offline docs. **Interactive sessions are unaffected** — when you run `krull-claude` without `-p`, prompts still appear and you click through them as normal. To override per call, pass an explicit `--permission-mode` flag and it takes precedence.
 
+**Timeouts on the CPU engine.** `krull-claude` reads `UPSTREAM_TIMEOUT_SECONDS` (3600 on the CPU) from the repo `.env` and passes it to Claude Code as `API_TIMEOUT_MS`, so Claude Code waits out a 20 to 35 minute first turn instead of giving up at its 10-minute default. It also sets Claude Code's auto-compact window from `KRULL_CONTEXT`. See [CPU performance](#cpu-performance-measured).
+
 <details>
 <summary>Manual alternative (without krull-claude)</summary>
 
@@ -271,7 +336,19 @@ claude --permission-mode acceptEdits   # only needed for -p / --print
 
 </details>
 
-> **Note:** `ANTHROPIC_AUTH_TOKEN` (not `ANTHROPIC_API_KEY`) skips Claude Code's login screen. The telemetry flags prevent Claude Code from hitting Ollama's unsupported `/v1/messages/count_tokens` endpoint, which causes cascading failures.
+> **Note:** `ANTHROPIC_AUTH_TOKEN` (not `ANTHROPIC_API_KEY`) skips Claude Code's login screen. The telemetry flags stop Claude Code from calling the `/v1/messages/count_tokens` endpoint, which the local stack does not support and which causes cascading failures.
+
+### Codex: `krull-codex`
+
+```bash
+scripts/krull-codex
+```
+
+Runs OpenAI Codex against the local engine with inline `-c` overrides; nothing is written to `~/.codex`. It is not installed to `~/.local/bin`; run it from the repo or link it yourself.
+
+- **It bypasses the SSE proxy.** Codex talks straight to the engine (`127.0.0.1:8091` for `krull-llm`, or Strata on `KRULL_STRATA_PORT` with `KRULL_STRATA_KEY`), so none of the proxy's filters, tool-call fixes or compaction apply. Use `krull-claude` for the filtered path.
+- **Reasoning effort defaults to `high`.** Qwen4's chat template accepts only `low`, `high` or `xhigh` and rejects Codex's default `medium` with HTTP 400. Set `KRULL_CODEX_REASONING_EFFORT=low` for faster replies on the CPU.
+- **The stream idle limit follows `UPSTREAM_TIMEOUT_SECONDS`** (3600 s on the CPU, 600 s when unset), because llama.cpp sends nothing while it reads the prompt.
 
 ### Model mapping
 
@@ -283,18 +360,21 @@ general_settings:
 
 litellm_settings:
   drop_params: true
+  request_timeout: 3600
 
 model_list:
   - model_name: claude-sonnet-4-6
     litellm_params:
-      model: openai/qwen3.5:9b
+      model: openai/qwen4-35b-a3b
       api_base: http://krull-sse-proxy:8081
-      api_key: "sk-e4c0de164d854d4dbd003556033363c2"
+      api_key: os.environ/KRULL_WEBUI_API_KEY
+      timeout: 3600
+      stream_timeout: 3600
 ```
 
-All Claude model names (`claude-sonnet-4-6`, `claude-opus-4-6`, `claude-haiku-4-5-20251001`, etc.) should map to the same local model through the SSE proxy. The proxy applies inlet filters (date, Kiwix knowledge, web search, map search, context compaction) before forwarding to Ollama.
+All Claude model names (`claude-sonnet-4-6`, `claude-opus-4-6`, `claude-haiku-4-5-20251001`, etc., plus a `"*"` catch-all) map to the same local model through the SSE proxy. `./krull start` rewrites every `model: openai/...` line to the active `KRULL_MODEL`. The proxy applies inlet filters (date, Kiwix knowledge, web search, map search, context compaction) before forwarding to the engine at `UPSTREAM_URL`. The per-route `timeout` / `stream_timeout` of 3600 s are what LiteLLM honours; it ignored `request_timeout` and cut requests at its 600 s default.
 
-> **Note:** The `openai/` provider routes through the SSE proxy which handles Anthropic-to-Ollama translation and tool call formatting. `drop_params: true` silently drops Anthropic-specific parameters (like `cache_control`) that Ollama doesn't support. `allow_requests_on_db_unavailable` prevents "No connected db" errors since we run without a database.
+> **Note:** The `openai/` provider routes through the SSE proxy, which handles the Anthropic-to-engine translation and tool call formatting. `drop_params: true` silently drops Anthropic-specific parameters (like `cache_control`) that the local engine doesn't support. `allow_requests_on_db_unavailable` prevents "No connected db" errors since we run without a database.
 
 ### Environment configuration
 
@@ -302,12 +382,16 @@ Copy `.env.sample` to `.env` to customize settings, or just use the **Settings**
 
 | Variable | Default | What it does |
 |---|---|---|
-| `OLLAMA_NUM_CTX` | `131072` | Context window size (tokens) |
-| `OLLAMA_TEMPERATURE` | `0.8` | Sampling temperature |
-| `OLLAMA_TOP_P` | `0.8` | Nucleus sampling threshold |
-| `OLLAMA_TOP_K` | `20` | Top-K sampling |
-| `OLLAMA_PRESENCE_PENALTY` | `1.5` | Discourages topic repetition |
-| `CONTEXT_COMPACT_LIMIT` | `98304` | Auto-compact threshold (~75% of context) |
+| `KRULL_BACKEND`, `KRULL_MODEL`, `KRULL_MODEL_VARIANT` | (detected) | Engine, model and pack, written by the hardware check ([details](#how-the-engine-is-picked)) |
+| `KRULL_CONTEXT` | `65536` on CPU | Context window size (tokens), detected |
+| `KRULL_COMPACT_LIMIT` | `49152` on CPU | Proxy auto-compact threshold (75% of context), detected |
+| `UPSTREAM_API`, `UPSTREAM_URL` | `openai`, `http://krull-llm:8090/v1` | Where the SSE proxy and Open WebUI reach the engine, detected |
+| `UPSTREAM_TIMEOUT_SECONDS` | `3600` on CPU, unset on Strata | Proxy read timeout for the engine, detected |
+| `COMPOSE_PROFILES` | `cpu` on CPU | `cpu` starts `krull-llm`; `legacy-ollama` starts the old Ollama container |
+| `KRULL_LLM_IMAGE`, `KRULL_LLM_FLAGS` | pinned image, tuned flags | llama.cpp server image and tuning flags |
+| `KRULL_LLM_HOST_PORT` | `8091` | Loopback host port for `krull-llm` (used by `krull-codex`) |
+| `KRULL_STRATA_PORT`, `KRULL_STRATA_KEY` | `8080`, generated | Strata's host port and API key |
+| `OLLAMA_*`, `CONTEXT_COMPACT_LIMIT` | — | Legacy Ollama path only |
 | `WEBUI_SECRET_KEY` | `changeme...` | Open WebUI session key |
 | `LITELLM_MASTER_KEY` | `sk-local-dev-key` | API key for Claude Code |
 | `PHOTON_COUNTRY_CODE` | (empty) | Restrict geocoding to a country (e.g., `US`) |
@@ -345,6 +429,7 @@ The Update button in the Krull Home nav is backed by a small idle sidecar contai
 4. The updater (which polls every 3s) sees the sentinel, deletes it, and runs:
    - `git fetch https://github.com/odysseyalive/krull-ai.git main` (HTTPS, no SSH key needed)
    - `git merge --ff-only FETCH_HEAD` — refuses if the local branch has diverged or has uncommitted changes
+   - Creates `data/models/` and `data/strata/` if missing (owned like `data/`), and runs `scripts/detect-backend.sh --write` only when `.env` has no `KRULL_BACKEND` yet: the container has no `nvidia-smi`, so it would read every NVIDIA card as unsupported. `./scripts/update.sh` and `./krull start` re-detect on the host every time
    - `bash scripts/merge-env.sh` — adds new `.env.sample` keys to `.env` without overwriting your values (same step as `./scripts/update.sh`). With nothing to add it leaves `.env` untouched; when it does append, the rewritten file keeps the original owner, group and mode, so the root-run updater never hands `.env` to root
    - Reads the host's path to the repo and the compose project name from the labels compose put on the `krull-updater` container, and links that host path to `/workspace` inside the container. Compose then runs from the host path, so every `./data` bind resolves to the host's real `data/` folder under the host's own project, instead of to `/workspace/data` under a new project called `workspace`. If either label is missing, the update stops before touching the repo
    - `docker compose up -d --build <every-service-except-itself>` — rebuilds everything in place, except `web-broker`: its build input `../e2e-proof-mcp` is not visible inside the updater container, so the updater skips it with a logged reason and `./scripts/update.sh` on the host rebuilds it. After the rebuild the updater recreates the skipped `web-broker` from its existing image (no build, no pull) so it moves onto its current networks and proxy settings; if no image exists yet that step only logs The updater runs the `watch.sh` baked into its own image, so a change to that script takes effect only after a host-side `./krull update`
@@ -390,7 +475,7 @@ git reset --hard FETCH_HEAD       # destructive — wipes local changes
                            +-------------------+----------------------+
                                                |
                                                v
-                                            Ollama --> GPU
+                          Engine: Strata on the host (GPU)  or  krull-llm (llama.cpp, CPU)
                                                ^
                                                |
                            +-------------------+----------------------+
@@ -401,7 +486,7 @@ git reset --hard FETCH_HEAD       # destructive — wipes local changes
                             +-----------------------------------------+
 ```
 
-Two paths to the same brain. The browser talks to Open WebUI directly. Claude Code goes through LiteLLM, which translates the Anthropic API format and routes to the SSE proxy. Both paths run most of the same filters — truth guard, date/time injection, SearXNG web search, Kiwix offline knowledge, Photon map search, and context compaction. Auto Web Fetch is the exception: it runs on the browser path only, with no SSE-proxy twin (on the Claude Code path the proxy rewrites the model's `WebFetch` call into a `curl` of its `/fetch` endpoint). The SSE proxy additionally handles tool call filtering and streams responses back as Anthropic-compatible SSE events. Skills, plan mode, and hooks are handled natively by Claude Code on the client side.
+Two paths to the same brain. The browser talks to Open WebUI directly, and Open WebUI reaches the engine over its OpenAI connection at `UPSTREAM_URL`. Open WebUI keeps connections in its database after first boot, so `scripts/setup.sh` (run by `./krull update`, on first boot and by `./krull setup`) re-points the saved connection at `UPSTREAM_URL` and turns the Ollama connection off unless the `legacy-ollama` profile is on; OpenAI connections you added yourself are kept. Claude Code goes through LiteLLM, which translates the Anthropic API format and routes to the SSE proxy. Both paths run most of the same filters — truth guard, date/time injection, SearXNG web search, Kiwix offline knowledge, Photon map search, and context compaction. Auto Web Fetch is the exception: it runs on the browser path only, with no SSE-proxy twin (on the Claude Code path the proxy rewrites the model's `WebFetch` call into a `curl` of its `/fetch` endpoint). The SSE proxy additionally handles tool call filtering and streams responses back as Anthropic-compatible SSE events. Skills, plan mode, and hooks are handled natively by Claude Code on the client side.
 
 Krull Home (`http://localhost:8000`) is a separate front door that doesn't sit in the request path of the AI traffic — it's a pure portal + admin UI. It talks to the Docker socket to report container health and to restart `krull-kiwix` and `krull-tileserver` after library installs/deletes.
 
@@ -446,7 +531,9 @@ Everything lives in local directories. Not Docker volumes. Not ephemeral storage
 
 | Directory | What's there |
 |---|---|
-| `data/ollama/` | Downloaded LLM models |
+| `data/models/` | Qwen4 GGUF files for the llama.cpp engine (`./krull install-model`), mounted read-only into `krull-llm` |
+| `data/strata/` | Strata's data directory (`strata launch --data-dir`) |
+| `data/ollama/` | Legacy: models from the old Ollama setup. No longer used, never touched |
 | `data/webui/` | Chat history, documents, settings, RAG embeddings |
 | `data/tiles/` | Map tiles — OSM (PMTiles), NOAA nautical (MBTiles), FAA aero (MBTiles), terrain (PMTiles) |
 | `data/photon/` | Photon geocoding index |
@@ -463,9 +550,16 @@ Everything lives in local directories. Not Docker volumes. Not ephemeral storage
 
 ## GPU
 
-Ollama uses your NVIDIA GPU for inference. You need `nvidia-container-toolkit` on the host. The start script checks for this and tells you how to install it.
+The GPU is used by Strata, which runs on the host and talks to the host's own driver; it does not need GPU passthrough into Docker. Which GPUs qualify, and which pack each gets, is in [How the engine is picked](#how-the-engine-is-picked). `nvidia-container-toolkit` and `docker-compose.gpu.yml` only matter for the legacy Ollama container.
 
-Without a GPU, Ollama falls back to CPU. It works. It's just slow.
+Without a supported GPU, llama.cpp runs the model on the CPU. It works, but the first turn of each session takes 20 to 35 minutes ([CPU performance](#cpu-performance-measured)).
+
+### Strix Halo / ASUS ROG Flow Z13 (unverified)
+
+These notes are not yet tested on hardware. Strata's Strix Halo support is experimental. The GPU's share of memory is set with kernel arguments; pick one of these two methods, not both:
+
+- **Strata maintainers' settings:** `ttm.pages_limit=29360128 ttm.page_pool_size=29360128 amd_iommu=off`
+- **The SMF Works Omarchy Z13 guide:** its 96 GiB setting.
 
 ---
 
@@ -473,7 +567,9 @@ Without a GPU, Ollama falls back to CPU. It works. It's just slow.
 
 **Services won't start:** Run `./krull start`. It checks everything and tells you what's missing.
 
-**Model not responding:** Pull at least one model first: `docker exec krull-ollama ollama pull qwen3.5:9b`
+**Model not responding:** Install the model first: `./krull install-model`, then `./krull start`. On the CPU, check `docker logs krull-llm`; `/health` answers 503 for about 30 s while the model loads. On Strata, check that `strata launch --status` shows it running.
+
+**First reply takes 20+ minutes:** Expected on the CPU engine. The first turn reads Claude Code's whole opening prompt (~20.8K tokens) at 10 to 14 tokens/s; later turns reuse the prompt cache. If it gives up early, check that `.env` has `UPSTREAM_TIMEOUT_SECONDS=3600` (re-run `scripts/detect-backend.sh --write`).
 
 **Claude Code can't connect:** Check that LiteLLM is running (`docker logs krull-litellm`) and that your model name in `litellm/config.yaml` matches what Claude Code expects. Use `ANTHROPIC_AUTH_TOKEN` (not `ANTHROPIC_API_KEY`) to skip the login screen.
 
@@ -481,7 +577,7 @@ Without a GPU, Ollama falls back to CPU. It works. It's just slow.
 
 **Filters not working:** Run `./krull setup` again. Check **Admin Panel > Functions** in Open WebUI to verify they're listed and enabled.
 
-**Out of GPU memory:** Try `qwen3.5:9b` instead of `gemma4:e4b` (about 3 GB less VRAM), or pull a quantized variant like `qwen3.5:9b-q4_K_M`.
+**Out of memory:** The detector sizes the Strata pack to your memory; a GPU under 6 GiB runs on the CPU instead. On the CPU, `llama-server` peaked at 18.9 GB of RAM on a 30 GB machine; close other large programs, or run with less on a smaller machine at your own risk.
 
 **FAA chart edition expired:** The FAA updates VFR charts every 56 days. If downloads fail, update the edition date: `FAA_EDITION=MM-DD-YYYY ./krull download-maps --aeronautical pacific-nw`
 

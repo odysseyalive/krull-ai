@@ -19,9 +19,11 @@ const RESTARTABLE = new Set<string>([
   "krull-tileserver",
   "krull-map-viewer",
   // litellm reads its config.yaml (a bind-mounted file) at startup, so a
-  // plain restart re-reads it. selectActiveModel patches that file and needs
-  // this restart to actually take effect.
+  // plain restart re-reads it.
   "krull-litellm",
+  // llama.cpp llama-server: started after the model installer finishes
+  // writing its GGUF shards, the way kiwix restarts after a ZIM lands.
+  "krull-llm",
 ]);
 
 export function isRestartable(container: string): boolean {

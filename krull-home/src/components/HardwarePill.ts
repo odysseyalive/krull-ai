@@ -14,9 +14,11 @@ import { fetchHardware, type Hardware } from "../lib/api";
  * used, colored amber when healthy, shifting toward red as free
  * memory drops below 30% / 15% of total.
  *
- * The pill polls /api/system/hardware on mount and then every 15 s
- * so the gauge stays roughly current as ollama loads and unloads
- * models. The server-side detector caches for 10 s so this is
+ * GPU or CPU comes from the engine the hardware check picked (.env
+ * KRULL_BACKEND): Strata means GPU, llama.cpp means CPU. The gauge is
+ * always system RAM. The pill polls /api/system/hardware on mount and
+ * then every 15 s so the gauge stays roughly current as the engine
+ * loads the model. The server-side detector caches for 10 s so this is
  * cheap.
  */
 
@@ -105,30 +107,24 @@ export function HardwarePill(): HTMLElement {
 
   function paint(hw: Hardware) {
     el.classList.remove("hardware-pill--gpu", "hardware-pill--cpu", "hardware-pill--err");
-    if (
-      hw.gpu.vendor === "nvidia" &&
-      typeof hw.gpu.totalBytes === "number" &&
-      typeof hw.gpu.freeBytes === "number"
-    ) {
-      const total = hw.gpu.totalBytes;
-      const free = hw.gpu.freeBytes;
-      const used = total - free;
-      el.classList.add("hardware-pill--gpu");
-      el.title = `${hw.gpu.name ?? "GPU"} — ${formatGb(free)} GB free of ${formatGb(total)} GB VRAM`;
-      label.textContent = "GPU";
-      detail.textContent = `${formatGb(free)} GB free`;
-      gaugeSlot.replaceChildren(renderGauge({ used, total }));
-      return;
-    }
-    // CPU path
-    el.classList.add("hardware-pill--cpu");
     const total = hw.ram.totalBytes;
     const avail = hw.ram.availableBytes;
-    const used = total - avail;
-    el.title = `CPU inference — ${formatGb(avail)} GB available of ${formatGb(total)} GB RAM`;
-    label.textContent = "CPU";
+    const ramLine = `${formatGb(avail)} GB available of ${formatGb(total)} GB RAM`;
+    gaugeSlot.replaceChildren(renderGauge({ used: total - avail, total }));
     detail.textContent = `${formatGb(avail)} GB free`;
-    gaugeSlot.replaceChildren(renderGauge({ used, total }));
+    if (hw.engine.gpu === "strata") {
+      // The hardware check found a GPU Strata runs on. It records no GPU
+      // name or VRAM, so the gauge stays on system RAM.
+      el.classList.add("hardware-pill--gpu");
+      el.title = `GPU inference with Strata${hw.engine.variant ? ` (${hw.engine.variant} pack)` : ""} — ${ramLine}`;
+      label.textContent = "GPU";
+      return;
+    }
+    el.classList.add("hardware-pill--cpu");
+    el.title = hw.engine.backend
+      ? `CPU inference with llama.cpp — ${ramLine}`
+      : `Engine not detected yet (run ./krull start) — ${ramLine}`;
+    label.textContent = "CPU";
   }
 
   async function refresh(): Promise<void> {
@@ -143,7 +139,7 @@ export function HardwarePill(): HTMLElement {
   }
 
   void refresh();
-  // Background poll so the gauge tracks ollama load/unload.
+  // Background poll so the gauge tracks the engine loading the model.
   const timer = window.setInterval(() => void refresh(), POLL_MS);
   // When the host element is removed (page transitions, etc.), drop
   // the timer to avoid a leaked poll.
