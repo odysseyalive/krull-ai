@@ -6,7 +6,7 @@
  * blank lines are never touched.
  */
 import fs from "node:fs/promises";
-import path from "node:path";
+import { ownerWrite } from "./repoOwner.js";
 
 export type EnvToken =
   | { kind: "blank" }
@@ -118,9 +118,9 @@ export async function readEnvFile(filePath: string): Promise<ParsedEnv> {
 
 export async function writeEnvFile(filePath: string, parsed: ParsedEnv): Promise<void> {
   const text = serializeEnv(parsed);
-  // Atomic write: tmp file in same dir + rename.
-  const dir = path.dirname(filePath);
-  const tmp = path.join(dir, `.env.tmp.${process.pid}.${Date.now()}`);
-  await fs.writeFile(tmp, text, { encoding: "utf8", mode: 0o644 });
-  await fs.rename(tmp, filePath);
+  // Atomic write as the repo owner, never root: a random O_EXCL|O_NOFOLLOW
+  // temp renamed over .env, keeping .env's permission bits (0600 if new).
+  // Root writing a guessable temp name in the owner's folder could be
+  // redirected by a planted symlink, and left .env root-owned.
+  await ownerWrite(filePath, text, "replace", 0o600);
 }

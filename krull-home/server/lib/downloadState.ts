@@ -18,6 +18,11 @@
  *     mutex so the installer, the installQueue, and the bash scripts
  *     (which write the file directly via python3) don't trample each
  *     other.
+ *   - krull-home runs as root, and data/downloads belongs to the repo
+ *     owner (ISSUE-008), who could swap any file or folder in it for a
+ *     symlink. So root never writes there: every write runs in a child as
+ *     the owner (repoOwner.ownerWrite). Root only reads, opening the file
+ *     O_NOFOLLOW and requiring a regular file.
  *   - Errors are append-only JSONL — never truncated. This file is a
  *     diagnostic tool: users grep it to find bad catalog URLs that
  *     need replacement or removal.
@@ -25,8 +30,7 @@
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
-import { handOver } from "./repoOwner.js";
+import { ownerWrite } from "./repoOwner.js";
 
 const REPO = process.env.KRULL_REPO ?? "/workspace";
 const STATE_DIR = path.join(REPO, "data", "downloads");
@@ -105,25 +109,38 @@ function withLock<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
-/*
- * krull-home runs as root, but the download scripts it starts run as the
- * repo owner (ISSUE-008) and write these files too, so whatever root
- * creates here is handed to the owner.
- */
-async function ensureDir(): Promise<void> {
-  await fs.mkdir(STATE_DIR, { recursive: true });
-  await handOver([STATE_DIR]).catch(() => undefined);
+/** Temp file + rename, as the repo owner (it creates data/downloads too). */
+async function atomicWriteJSON(filePath: string, doc: unknown): Promise<void> {
+  await ownerWrite(filePath, JSON.stringify(doc), "replace");
 }
 
-async function atomicWriteJSON(filePath: string, doc: unknown): Promise<void> {
-  await ensureDir();
-  const tmp = path.join(
-    path.dirname(filePath),
-    `.${path.basename(filePath)}.${randomUUID()}.tmp`,
-  );
-  await fs.writeFile(tmp, JSON.stringify(doc));
-  await fs.rename(tmp, filePath);
-  await handOver([filePath]).catch(() => undefined);
+/*
+ * Root reads these files, but the owner can swap them for a symlink to a
+ * file only root may read, or for a FIFO. O_NOFOLLOW refuses a symlinked
+ * file and O_NONBLOCK a FIFO; the descriptor must be a regular file. A
+ * swapped folder above it (data/downloads itself) is not caught, but then
+ * only a file with this exact name is read, and nothing is written.
+ */
+const READ_FLAGS = fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW | fsSync.constants.O_NONBLOCK;
+
+async function readPlainFile(filePath: string): Promise<string> {
+  const fh = await fs.open(filePath, READ_FLAGS);
+  try {
+    if (!(await fh.stat()).isFile()) throw new Error(`${path.basename(filePath)} is not a plain file`);
+    return await fh.readFile("utf8");
+  } finally {
+    await fh.close();
+  }
+}
+
+function readPlainFileSync(filePath: string): string {
+  const fd = fsSync.openSync(filePath, READ_FLAGS);
+  try {
+    if (!fsSync.fstatSync(fd).isFile()) throw new Error(`${path.basename(filePath)} is not a plain file`);
+    return fsSync.readFileSync(fd, "utf8");
+  } finally {
+    fsSync.closeSync(fd);
+  }
 }
 
 // ---- reads ---------------------------------------------------------------
@@ -131,7 +148,7 @@ async function atomicWriteJSON(filePath: string, doc: unknown): Promise<void> {
 /** Read the raw state document — no progress computation. */
 export async function readState(): Promise<DownloadState> {
   try {
-    const text = await fs.readFile(STATE_FILE, "utf8");
+    const text = await readPlainFile(STATE_FILE);
     const doc = JSON.parse(text) as Partial<DownloadState>;
     return {
       active: doc.active ?? null,
@@ -240,9 +257,15 @@ export async function writeQueue(queue: QueuedDownload[]): Promise<void> {
   });
 }
 
+const PATCH_REFRESH_MS = 10_000;
+
 /**
  * Update a few fields on the active entry (phase, message, updatedAt).
- * If there is no active entry, does nothing.
+ * If there is no active entry, does nothing. Each write is a child process
+ * now, and the installer patches every 600 ms, so a patch that changes
+ * neither phase nor message only refreshes updatedAt once it is
+ * PATCH_REFRESH_MS old (no krull-home code or page reads updatedAt, and
+ * the download scripts refresh it themselves).
  */
 export async function patchActive(
   patch: Partial<Pick<ActiveDownload, "phase" | "message" | "updatedAt">>,
@@ -250,6 +273,14 @@ export async function patchActive(
   await withLock(async () => {
     const current = await readState();
     if (!current.active) return;
+    if (
+      patch.updatedAt === undefined &&
+      (patch.phase === undefined || patch.phase === current.active.phase) &&
+      (!("message" in patch) || patch.message === current.active.message) &&
+      Date.now() - current.active.updatedAt < PATCH_REFRESH_MS
+    ) {
+      return;
+    }
     const updated: ActiveDownload = {
       ...current.active,
       ...patch,
@@ -264,7 +295,6 @@ export async function patchActive(
 export async function appendError(
   entry: Omit<DownloadErrorEntry, "timestamp"> & { timestamp?: string },
 ): Promise<void> {
-  await ensureDir();
   const line =
     JSON.stringify({
       timestamp: entry.timestamp ?? new Date().toISOString(),
@@ -277,16 +307,15 @@ export async function appendError(
       reason: entry.reason,
       source: entry.source,
     }) + "\n";
-  // appendFile is atomic for writes < PIPE_BUF (4kB on Linux), which
-  // our single-line entries always are. No need for the mutex here.
-  await fs.appendFile(ERRORS_FILE, line);
-  await handOver([ERRORS_FILE]).catch(() => undefined);
+  // An O_APPEND write of one short line lands whole, beside the bash
+  // scripts' own appends. No need for the mutex here.
+  await ownerWrite(ERRORS_FILE, line, "append");
 }
 
 /** Read the last `limit` error entries, newest first. */
 export async function readErrors(limit = 200): Promise<DownloadErrorEntry[]> {
   try {
-    const text = await fs.readFile(ERRORS_FILE, "utf8");
+    const text = await readPlainFile(ERRORS_FILE);
     const lines = text.split("\n").filter((l) => l.trim().length > 0);
     const tail = lines.slice(-limit).reverse();
     const out: DownloadErrorEntry[] = [];
@@ -307,7 +336,7 @@ export async function readErrors(limit = 200): Promise<DownloadErrorEntry[]> {
 /** Synchronous version used only at krull-home startup for recovery. */
 export function readStateSync(): DownloadState {
   try {
-    const text = fsSync.readFileSync(STATE_FILE, "utf8");
+    const text = readPlainFileSync(STATE_FILE);
     const doc = JSON.parse(text) as Partial<DownloadState>;
     return {
       active: doc.active ?? null,

@@ -6,10 +6,9 @@
  */
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
 import { clearActive, patchActive } from "./downloadState.js";
-import { handOver } from "./repoOwner.js";
+import { ownerWrite } from "./repoOwner.js";
 
 export type JobPhase =
   | "queued"
@@ -116,11 +115,10 @@ async function appendInstallLog(job: Job, event: JobEvent): Promise<void> {
         ? event.error ?? event.message ?? ""
         : event.message ?? "";
     const line = `${ts} ${status} ${job.kind}/${job.key} — ${detail}\n`;
-    // Use sync mkdir + appendFile to keep error handling simple — this
-    // is a write-and-forget side effect, not a critical path.
-    fs.mkdirSync(path.dirname(INSTALL_LOG), { recursive: true });
-    fs.appendFileSync(INSTALL_LOG, line);
-    void handOver([INSTALL_LOG]).catch(() => undefined); // root created it: the owner's file
+    // data/ is the repo owner's, who could swap .install-log for a
+    // symlink, so root never appends to it: the owner does (O_APPEND,
+    // O_NOFOLLOW). Write-and-forget, not a critical path.
+    await ownerWrite(INSTALL_LOG, line, "append");
   } catch {
     /* never fail the install because we couldn't write a log line */
   }

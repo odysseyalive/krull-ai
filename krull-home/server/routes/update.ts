@@ -16,6 +16,7 @@ import { Router } from "express";
 import path from "node:path";
 import fs from "node:fs/promises";
 import { readGitInfo } from "../lib/git.js";
+import { ownerWrite } from "../lib/repoOwner.js";
 
 const router = Router();
 const REPO = process.env.KRULL_REPO ?? "/workspace";
@@ -45,8 +46,9 @@ router.post("/update", async (_req, res) => {
     /* no status file yet — fine */
   }
 
-  await fs.mkdir(path.dirname(SENTINEL), { recursive: true });
-  await fs.writeFile(SENTINEL, new Date().toISOString(), "utf8");
+  // Written as the repo owner (data/ is theirs), never root through a path
+  // the owner could swap for a symlink.
+  await ownerWrite(SENTINEL, new Date().toISOString(), "replace");
   res.json({ ok: true, requestedAt: new Date().toISOString() });
 });
 

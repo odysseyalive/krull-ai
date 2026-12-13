@@ -26,18 +26,71 @@
  * stdout (stderr is curl's progress meter), so failures are read from there.
  */
 import { spawn } from "node:child_process";
-import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { getContainerState, restartContainer } from "./docker.js";
 import { type Job, pushEvent } from "./jobs.js";
 import { readEnvFile, getValue } from "./envFile.js";
 import { type EngineConfig, ggufShards, shardBytesOnDisk } from "./models.js";
-import { type Owner, OwnerError, dropTo, handOver, repoOwner } from "./repoOwner.js";
+import { type Owner, OwnerError, dropTo, handOver, repoOwner, runNodeAsOwner } from "./repoOwner.js";
 
 const REPO = process.env.KRULL_REPO ?? "/workspace";
 const WEBUI_URL = process.env.WEBUI_INTERNAL_URL ?? "http://krull-webui:8080";
 const LLM_CONTAINER = "krull-llm";
+
+/**
+ * The throwaway .env, made and removed by the repo owner, never by root:
+ * the folder is the owner's, so a root write, chown or rm -r inside it could
+ * be sent through a symlink the owner swaps in. Reads {op, base, env?, dir?}
+ * on stdin. "make" creates base/krull-install-XXXXXX (0700) holding a copy
+ * of env (O_CREAT | O_EXCL | O_NOFOLLOW, 0600) and prints the folder;
+ * "remove" deletes such a folder. The owner reads .env with its own rights.
+ */
+const TEMP_ENV = `
+const fs = require("fs"), path = require("path");
+const C = fs.constants;
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (d) => { buf += d; });
+process.stdin.on("end", () => {
+  let dir = null;
+  try {
+    const op = JSON.parse(buf);
+    if (op.op === "remove") {
+      if (path.dirname(op.dir) !== op.base || !/^krull-install-[A-Za-z0-9]{6}$/.test(path.basename(op.dir))) throw new Error("not an install temp folder");
+      fs.rmSync(op.dir, { recursive: true, force: true });
+      return;
+    }
+    dir = fs.mkdtempSync(path.join(op.base, "krull-install-"));
+    const text = fs.readFileSync(op.env);
+    const fd = fs.openSync(path.join(dir, ".env"), C.O_WRONLY | C.O_CREAT | C.O_EXCL | C.O_NOFOLLOW, 0o600);
+    try { fs.writeSync(fd, text); } finally { fs.closeSync(fd); }
+    process.stdout.write(dir);
+  } catch (e) {
+    if (dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {} }
+    process.stderr.write(String((e && e.message) || e));
+    process.exit(1);
+  }
+});
+`;
+
+const TEMP_BASE = os.tmpdir();
+const TEMP_DIR_RE = /^krull-install-[A-Za-z0-9]{6}$/;
+
+/** Make the owner's throwaway .env; resolves to its folder. */
+async function makeTempEnv(owner: Owner): Promise<string> {
+  const r = await runNodeAsOwner(owner, TEMP_ENV, JSON.stringify({ op: "make", base: TEMP_BASE, env: path.join(REPO, ".env") }));
+  const dir = r.stdout.trim();
+  if (r.code !== 0 || path.dirname(dir) !== TEMP_BASE || !TEMP_DIR_RE.test(path.basename(dir))) {
+    throw new Error(r.stderr.trim() || `exit ${r.code}`);
+  }
+  return dir;
+}
+
+/** Remove it again, as the owner. Never throws. */
+async function removeTempEnv(owner: Owner, dir: string): Promise<void> {
+  await runNodeAsOwner(owner, TEMP_ENV, JSON.stringify({ op: "remove", base: TEMP_BASE, dir })).catch(() => undefined);
+}
 
 /** Resolves true when `cmd --version` runs. */
 function hasCommand(cmd: string): Promise<boolean> {
@@ -104,22 +157,16 @@ async function runModelInstall(job: Job, engine: EngineConfig): Promise<void> {
   }
   await handOver(shards.map((s) => s.path));
 
-  // The throwaway .env the script's detection writes to: owned by the repo
-  // owner, who runs the script.
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "krull-install-"));
-  const tmpEnv = path.join(tmpDir, ".env");
+  // The throwaway .env the script's detection writes to: made by the repo
+  // owner, who runs the script (TEMP_ENV).
+  let tmpDir: string;
   try {
-    await fs.copyFile(path.join(REPO, ".env"), tmpEnv);
-    const { uid, gid } = dropTo(owner);
-    if (uid !== undefined && gid !== undefined) {
-      await fs.chown(tmpDir, uid, gid);
-      await fs.chown(tmpEnv, uid, gid);
-    }
+    tmpDir = await makeTempEnv(owner);
   } catch (err) {
-    await fs.rm(tmpDir, { recursive: true, force: true });
     fail(`could not read .env: ${(err as Error).message}`);
     return;
   }
+  const tmpEnv = path.join(tmpDir, ".env");
 
   const child = spawn("bash", ["scripts/install-model.sh"], {
     cwd: REPO,
@@ -170,7 +217,7 @@ async function runModelInstall(job: Job, engine: EngineConfig): Promise<void> {
     if (finished) return;
     finished = true;
     clearInterval(poll);
-    void fs.rm(tmpDir, { recursive: true, force: true });
+    void removeTempEnv(owner, tmpDir);
     fail(`spawn failed: ${err.message}`);
   });
 
@@ -178,7 +225,7 @@ async function runModelInstall(job: Job, engine: EngineConfig): Promise<void> {
     if (finished) return;
     finished = true;
     clearInterval(poll);
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    await removeTempEnv(owner, tmpDir);
     if (stoppedBecause) {
       fail(stoppedBecause);
       return;
