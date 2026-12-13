@@ -35,6 +35,12 @@ router.put("/env", async (req, res) => {
   for (const [key, val] of Object.entries(body.values)) {
     if (typeof val !== "string") continue;
     if (!/^[A-Z_][A-Z0-9_]*$/i.test(key)) continue; // safety: only valid env keys
+    // One value, one line: a newline would start a second KEY= line in .env
+    // and could set a read-only key behind isReadOnlyKey's back.
+    if (/[\r\n\0]/.test(val)) {
+      res.status(400).json({ error: `${key}: value may not contain line breaks or NUL` });
+      return;
+    }
     // The hardware check owns these (engine, URL, Strata key): a page save
     // must never redirect the engine or where its key is sent.
     if (isReadOnlyKey(key)) continue;

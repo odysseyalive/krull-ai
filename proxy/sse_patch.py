@@ -5443,6 +5443,34 @@ def _passthrough_url(path: str) -> str:
     return f"{_UPSTREAM_ROOT}/{path}"
 
 
+# Generic-passthrough routes that may carry UPSTREAM_API_KEY: the read-only
+# probes the stack makes through the proxy (root health check, engine
+# health, model listing). The key authorizes model calls; attached to any
+# method and path, it would let whoever reaches the proxy spend it on
+# arbitrary upstream requests. Matched exactly against the path as received,
+# with no prefix match and no normalization, so near-misses fail closed.
+# An allowlist so a credential never reaches arbitrary endpoints is how
+# Claude Code guards its OAuth token (claude-scripts/constants/oauth.ts:176-207);
+# GET-only preapproval mirrors tools/WebFetchTool/preapproved.ts:5.
+_KEYED_PASSTHROUGH_METHODS = frozenset({"GET", "HEAD"})
+_KEYED_PASSTHROUGH_PATHS = frozenset({"", "health", "models", "v1/models"})
+
+
+def _passthrough_headers(method: str, path: str, headers: dict) -> dict:
+    """Headers for a generic passthrough request. With no upstream key the
+    client's headers forward unchanged. With one, the client's Authorization
+    is always dropped and the upstream key is added only for an allowlisted
+    read-only route; any other request forwards with no Authorization, as
+    the passthrough did before the key existed."""
+    auth = _upstream_headers()
+    if not auth:
+        return headers
+    out = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+    if method.upper() in _KEYED_PASSTHROUGH_METHODS and path in _KEYED_PASSTHROUGH_PATHS:
+        out.update(auth)
+    return out
+
+
 async def _iter_upstream_chunks(resp):
     """Yield the upstream stream as Ollama /api/chat chunk dicts. Ollama's
     NDJSON lines pass through as parsed; an OpenAI SSE stream is folded by
@@ -6792,11 +6820,9 @@ async def proxy(request: Request, path: str):
     proxy_log("PROXY", f"Passthrough {request.method} /{path} -> {upstream}")
 
     # With an upstream key, the client's own Authorization (e.g. LiteLLM's)
-    # is replaced by the upstream's; with none, headers forward as before.
-    auth = _upstream_headers()
-    if auth:
-        headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
-        headers.update(auth)
+    # never forwards, and the key rides only on allowlisted read-only routes;
+    # with none, headers forward as before.
+    headers = _passthrough_headers(request.method, path, headers)
 
     if request.method == "HEAD":
         async with httpx.AsyncClient(timeout=30.0) as client:

@@ -679,6 +679,8 @@ def _openai_harness(post_json=None, stream_bytes=None):
             sent.append((url, json)); _auth(headers); return None
         async def request(self, method=None, url=None, headers=None, content=None):
             sent.append((url, None)); _auth(headers); return _Resp()
+        async def head(self, url, headers=None):
+            sent.append((url, None)); _auth(headers); return _Resp()
         async def send(self, req, stream=False): return _Resp()
         async def aclose(self): pass
 
@@ -797,8 +799,9 @@ def test_openai_roundtrips() -> bool:
 
 
 def test_openai_upstream_auth() -> bool:
-    """UPSTREAM_API_KEY: Bearer header on every upstream call in openai mode
-    when set; no header when empty; never sent in Ollama mode."""
+    """UPSTREAM_API_KEY: Bearer header on every model call in openai mode
+    when set (passthrough routes: see test_passthrough_key_allowlist); no
+    header when empty; never sent in Ollama mode."""
     print("\n=== UPSTREAM_API_KEY bearer header ===")
     ok = True
     chat = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
@@ -831,6 +834,65 @@ def test_openai_upstream_auth() -> bool:
                     {"Authorization": "Bearer k-test"}) and ok
         sse_patch.UPSTREAM_API = "ollama"
         ok = _check("helper ollama mode ignores key", sse_patch._upstream_headers(), {}) and ok
+    finally:
+        sse_patch.UPSTREAM_API, sse_patch.UPSTREAM_API_KEY = saved
+    return ok
+
+
+def test_passthrough_key_allowlist() -> bool:
+    """Generic passthrough with an upstream key: the key rides only on the
+    allowlisted read-only routes, the client's Authorization never forwards,
+    and every other method or path forwards with no Authorization at all."""
+    print("\n=== passthrough upstream-key allowlist ===")
+    ok = True
+    client = {"Authorization": "Bearer client"}
+    cases = [
+        # (method, path, key, expected Authorization sent upstream)
+        ("GET", "v1/models", "k-test", "Bearer k-test"),
+        ("GET", "models", "k-test", "Bearer k-test"),
+        ("GET", "health", "k-test", "Bearer k-test"),
+        ("GET", "", "k-test", "Bearer k-test"),
+        ("HEAD", "", "k-test", "Bearer k-test"),
+        ("HEAD", "v1/models", "k-test", "Bearer k-test"),
+        # Write methods, even on an allowlisted path, never carry the key.
+        ("POST", "v1/models", "k-test", None),
+        ("POST", "v1/alpha/bravo", "k-test", None),
+        ("PUT", "v1/alpha", "k-test", None),
+        ("DELETE", "alpha/bravo", "k-test", None),
+        ("OPTIONS", "v1/models", "k-test", None),
+        # Near-miss paths fail closed: exact match, no normalization.
+        ("GET", "v1/models/", "k-test", None),
+        ("GET", "v1/models/../alpha", "k-test", None),
+        ("GET", "V1/models", "k-test", None),
+        ("GET", "v1/models/alpha", "k-test", None),
+        ("GET", "alpha", "k-test", None),
+        # No key: the client's headers forward unchanged, as before.
+        ("GET", "v1/models", "", "Bearer client"),
+        ("POST", "alpha/bravo", "", "Bearer client"),
+    ]
+    for method, path, key, want in cases:
+        _r, sent = _drive_openai(path, {}, key=key, method=method,
+                                 req_headers=client, post_json={})
+        got = sent.headers[-1] if sent.headers else "no request"
+        ok = _check(f"{method} /{path} key={'set' if key else 'empty'}", got, want) and ok
+    # Pure helper: the client's Authorization is dropped under any casing,
+    # other headers survive, and Ollama mode leaves headers untouched.
+    saved = (sse_patch.UPSTREAM_API, sse_patch.UPSTREAM_API_KEY)
+    try:
+        sse_patch.UPSTREAM_API, sse_patch.UPSTREAM_API_KEY = "openai", "k-test"
+        ok = _check("helper drops lowercase client auth on refused route",
+                    sse_patch._passthrough_headers(
+                        "POST", "alpha", {"authorization": "Bearer c", "x-a": "1"}),
+                    {"x-a": "1"}) and ok
+        ok = _check("helper replaces client auth on allowlisted route",
+                    sse_patch._passthrough_headers(
+                        "get", "v1/models", {"AUTHORIZATION": "Bearer c", "x-a": "1"}),
+                    {"x-a": "1", "Authorization": "Bearer k-test"}) and ok
+        sse_patch.UPSTREAM_API = "ollama"
+        ok = _check("helper ollama mode forwards headers unchanged",
+                    sse_patch._passthrough_headers(
+                        "POST", "alpha", {"Authorization": "Bearer c"}),
+                    {"Authorization": "Bearer c"}) and ok
     finally:
         sse_patch.UPSTREAM_API, sse_patch.UPSTREAM_API_KEY = saved
     return ok
@@ -1220,6 +1282,7 @@ def main() -> int:
         test_openai_request_mapping(),
         test_openai_roundtrips(),
         test_openai_upstream_auth(),
+        test_passthrough_key_allowlist(),
         test_openai_stream_fold_edges(),
         test_stream_starts_before_upstream(),
         test_followup_prefix_stability(),
