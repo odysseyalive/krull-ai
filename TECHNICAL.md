@@ -39,7 +39,7 @@ This document holds the deep technical material that used to live in `README.md`
 
 | Service | Container | Port | Purpose |
 |---|---|---|---|
-| **Krull Home** | `krull-home` | 8000 | Project homepage, library installer, .env editor |
+| **Krull Home** | `krull-home` | 127.0.0.1:8000 | Project homepage, library installer, .env editor |
 | **Open WebUI** | `krull-webui` | 3000 | Browser chat with RAG, tools, and pipelines |
 | **llama.cpp engine** | `krull-llm` | 127.0.0.1:8091 | CPU inference: `llama-server` (image `ghcr.io/ggml-org/llama.cpp:server-b13043`) serving Qwen4-35B-A3B from `data/models/` (read-only). Compose profile `cpu`, so it starts only when the hardware check picks the CPU path. Reached inside the stack as `http://krull-llm:8090/v1`; the loopback-only host port is for `scripts/krull-codex` |
 | **Strata** | (host process, not a container) | 8080 (`KRULL_STRATA_PORT`) | GPU inference on supported hardware, launched by `./krull install-model`. The stack reaches it at `host.docker.internal` |

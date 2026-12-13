@@ -1,0 +1,308 @@
+import { Router, type Response } from "express";
+import {
+  AUTHORS,
+  GrowConflictError,
+  GrowInputError,
+  GrowUnsafeRepoError,
+  ID_RE,
+  STATUSES,
+  initGrowRepo,
+  isDocPath,
+  readGrow,
+  readHistory,
+  saveProject,
+  saveProof,
+  saveStages,
+  type GrowAuthor,
+  type GrowStatus,
+  type ProjectInput,
+  type ProofInput,
+  type StagesInput,
+} from "../lib/grow.js";
+
+const router = Router();
+
+/* Length caps for every string a client can store. */
+const MAX = {
+  url: 2048,
+  path: 300,
+  title: 200,
+  anchor: 200,
+  prose: 4000,
+  issue: 100,
+  evidence: 500,
+  theories: 200,
+  stages: 100,
+  items: 200,
+  evidenceCount: 50,
+  claim: 1000,
+  subject: 100,
+  requires: 30,
+  source: 500,
+  sources: 50,
+};
+
+/** A library package name, as `requires` lists it (e.g. wikipedia_en_all_maxi). */
+const PACKAGE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+class BadInput extends Error {}
+
+function text(v: unknown, field: string, max: number, required = false): string {
+  if (v === undefined || v === null) {
+    if (required) throw new BadInput(`${field} is required`);
+    return "";
+  }
+  if (typeof v !== "string") throw new BadInput(`${field} must be a string`);
+  const s = v.trim();
+  if (required && !s) throw new BadInput(`${field} is required`);
+  if (s.length > max) throw new BadInput(`${field} is longer than ${max} characters`);
+  return s;
+}
+
+/** text(), for a value that lands on one line (a title, a front-matter value). */
+function line(v: unknown, field: string, max: number, required = false): string {
+  const s = text(v, field, max, required);
+  if (/[\r\n]/.test(s)) throw new BadInput(`${field} must be a single line`);
+  return s;
+}
+
+function arr(v: unknown, field: string, max: number): unknown[] {
+  if (v === undefined) return [];
+  if (!Array.isArray(v)) throw new BadInput(`${field} must be a list`);
+  if (v.length > max) throw new BadInput(`${field} has more than ${max} entries`);
+  return v;
+}
+
+function obj(v: unknown, field: string): Record<string, unknown> {
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw new BadInput(`${field} must be an object`);
+  return v as Record<string, unknown>;
+}
+
+function statusOf(v: unknown, field: string): GrowStatus {
+  if (!(STATUSES as readonly unknown[]).includes(v)) {
+    throw new BadInput(`${field} must be one of ${STATUSES.join(", ")}`);
+  }
+  return v as GrowStatus;
+}
+
+function idOf(v: unknown, field: string): string | undefined {
+  if (v === undefined || v === null || v === "") return undefined;
+  if (typeof v !== "string" || !ID_RE.test(v)) {
+    throw new BadInput(`${field} must be lowercase letters, digits and dashes (at most 64)`);
+  }
+  return v;
+}
+
+function authorOf(v: unknown): GrowAuthor {
+  if (!(AUTHORS as readonly unknown[]).includes(v)) {
+    throw new BadInput(`author must be one of ${AUTHORS.join(", ")}`);
+  }
+  return v as GrowAuthor;
+}
+
+/**
+ * The content hashes the client read, sent back so a stale save is refused.
+ * Keys must be grow.json or a doc path GET /api/grow reports; anything else
+ * (a "../" path, an arbitrary file) is a 400 and is never read.
+ */
+function baseOf(v: unknown): Record<string, string | null> {
+  const b = obj(v, "base");
+  const out: Record<string, string | null> = {};
+  for (const [k, h] of Object.entries(b)) {
+    if (k.length > MAX.path || !isDocPath(k)) {
+      throw new BadInput(
+        "base may only name grow.json, docs/theories/<id>.md, docs/proofs/<id>.md, docs/stages/<id>.md or docs/stages/<id>/<id>.md",
+      );
+    }
+    if (h !== null && (typeof h !== "string" || !/^[0-9a-f]{64}$/.test(h))) {
+      throw new BadInput(`base["${k}"] must be a sha256 hex string or null`);
+    }
+    out[k] = h as string | null;
+  }
+  return out;
+}
+
+export function paperUrlOf(v: unknown): string {
+  const s = text(v, "paperUrl", MAX.url);
+  if (!s) return "";
+  let u: URL;
+  try {
+    u = new URL(s);
+  } catch {
+    throw new BadInput("paperUrl must be an http(s) URL");
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new BadInput("paperUrl must be an http(s) URL");
+  }
+  return u.href;
+}
+
+/** A path inside data/grow, for the paper's offline copy. */
+function copyPathOf(v: unknown): string {
+  const s = text(v, "paperCopyPath", MAX.path);
+  if (!s) return "";
+  if (s.startsWith("/") || s.split(/[\\/]/).some((part) => part === ".." || part === "")) {
+    throw new BadInput("paperCopyPath must be a relative path inside data/grow");
+  }
+  return s;
+}
+
+function projectInput(body: Record<string, unknown>): ProjectInput {
+  const theories = arr(body.theories, "theories", MAX.theories).map((t0, n) => {
+    const t = obj(t0, `theories[${n}]`);
+    const at = `theories[${n}]`;
+    return {
+      id: idOf(t.id, `${at}.id`),
+      title: text(t.title, `${at}.title`, MAX.title, true),
+      status: statusOf(t.status, `${at}.status`),
+      paperAnchor: text(t.paperAnchor, `${at}.paperAnchor`, MAX.anchor) || undefined,
+      what: text(t.what, `${at}.what`, MAX.prose),
+      why: text(t.why, `${at}.why`, MAX.prose),
+    };
+  });
+  const ids = theories.map((t) => t.id).filter(Boolean);
+  if (new Set(ids).size !== ids.length) throw new BadInput("theory ids must be unique");
+  return {
+    paperUrl: paperUrlOf(body.paperUrl),
+    paperCopyPath: copyPathOf(body.paperCopyPath) || undefined,
+    theories,
+  };
+}
+
+/**
+ * One proof. The caps let a proof pass the size budget on purpose: an
+ * oversized proof is saved and flagged "split this proof", never refused.
+ */
+function proofInput(body: Record<string, unknown>): ProofInput {
+  const theory = idOf(body.theory, "theory");
+  if (!theory) throw new BadInput("theory is required");
+  const p = obj(body.proof, "proof");
+  return {
+    id: idOf(p.id, "proof.id"),
+    theory,
+    title: line(p.title, "proof.title", MAX.title, true),
+    status: statusOf(p.status ?? "proposed", "proof.status"),
+    claim: text(p.claim, "proof.claim", MAX.claim, true),
+    what: text(p.what, "proof.what", MAX.prose),
+    why: text(p.why, "proof.why", MAX.prose),
+    check: text(p.check, "proof.check", MAX.prose),
+    requires: arr(p.requires, "proof.requires", MAX.requires).map((r, k) => {
+      const s = line(r, `proof.requires[${k}]`, 100, true);
+      if (!PACKAGE_RE.test(s)) throw new BadInput(`proof.requires[${k}] must be a library package name`);
+      return s;
+    }),
+    sources: arr(p.sources, "proof.sources", MAX.sources).map((s, k) => line(s, `proof.sources[${k}]`, MAX.source, true)),
+    paperAnchor: line(p.paperAnchor, "proof.paperAnchor", MAX.anchor) || undefined,
+    subject: line(p.subject, "proof.subject", MAX.subject) || undefined,
+  };
+}
+
+function stagesInput(body: Record<string, unknown>): StagesInput {
+  const stages = arr(body.stages, "stages", MAX.stages).map((s0, n) => {
+    const s = obj(s0, `stages[${n}]`);
+    const at = `stages[${n}]`;
+    const items = arr(s.items, `${at}.items`, MAX.items).map((i0, m) => {
+      const i = obj(i0, `${at}.items[${m}]`);
+      const it = `${at}.items[${m}]`;
+      return {
+        id: idOf(i.id, `${it}.id`),
+        title: text(i.title, `${it}.title`, MAX.title, true),
+        status: statusOf(i.status, `${it}.status`),
+        issue: text(i.issue, `${it}.issue`, MAX.issue) || undefined,
+        evidence: arr(i.evidence, `${it}.evidence`, MAX.evidenceCount).map((e, k) =>
+          text(e, `${it}.evidence[${k}]`, MAX.evidence, true),
+        ),
+        what: text(i.what, `${it}.what`, MAX.prose),
+        why: text(i.why, `${it}.why`, MAX.prose),
+      };
+    });
+    const itemIds = items.map((i) => i.id).filter(Boolean);
+    if (new Set(itemIds).size !== itemIds.length) throw new BadInput(`${at} item ids must be unique`);
+    return {
+      id: idOf(s.id, `${at}.id`),
+      title: text(s.title, `${at}.title`, MAX.title, true),
+      what: text(s.what, `${at}.what`, MAX.prose),
+      why: text(s.why, `${at}.why`, MAX.prose),
+      items,
+    };
+  });
+  const ids = stages.map((s) => s.id).filter(Boolean);
+  if (new Set(ids).size !== ids.length) throw new BadInput("stage ids must be unique");
+  return { stages };
+}
+
+function fail(res: Response, err: unknown): void {
+  if (err instanceof BadInput || err instanceof GrowInputError) {
+    res.status(400).json({ error: err.message });
+  } else if (err instanceof GrowConflictError) {
+    res.status(409).json({ error: err.message, paths: err.paths });
+  } else if (err instanceof GrowUnsafeRepoError) {
+    console.error("[grow]", err.message);
+    res.status(423).json({ error: err.message });
+  } else {
+    console.error("[grow]", err);
+    res.status(500).json({ error: (err as Error).message });
+  }
+}
+
+router.get("/grow", async (_req, res) => {
+  try {
+    const state = await readGrow();
+    res.json({
+      ...state,
+      // Section B fills this in from the run store.
+      activity: { state: "idle", message: "Idle" },
+    });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+/** Make data/grow's repo if it is missing; a write, so it passes the Host and Origin checks. */
+router.post("/grow/init", async (_req, res) => {
+  try {
+    res.json({ ok: true, created: await initGrowRepo() });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+router.get("/grow/history", async (_req, res) => {
+  try {
+    res.json({ commits: await readHistory(30) });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+router.put("/grow/project", async (req, res) => {
+  try {
+    const body = obj(req.body, "body");
+    const result = await saveProject(authorOf(body.author), baseOf(body.base), projectInput(body));
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+router.put("/grow/proof", async (req, res) => {
+  try {
+    const body = obj(req.body, "body");
+    const result = await saveProof(authorOf(body.author), baseOf(body.base), proofInput(body));
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+router.put("/grow/stages", async (req, res) => {
+  try {
+    const body = obj(req.body, "body");
+    const result = await saveStages(authorOf(body.author), baseOf(body.base), stagesInput(body));
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+export default router;

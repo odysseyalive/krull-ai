@@ -366,3 +366,142 @@ export async function restartContainer(
   }
   return (await res.json()) as { ok: true; container: string };
 }
+
+/* ---------- Grow page (server/routes/grow.ts) ---------- */
+
+export type GrowStatus = "proposed" | "testing" | "supported" | "refuted";
+export const GROW_STATUSES: GrowStatus[] = ["proposed", "testing", "supported", "refuted"];
+export type GrowAuthor = "user" | "krull";
+
+export interface GrowProofSize {
+  tokens: number;
+  /** "tokenizer": counted by the running engine; "estimate": it did not answer. */
+  method: "tokenizer" | "estimate";
+  limit: number;
+  over: boolean;
+}
+/** The fields a proof is saved with. */
+export interface GrowProofFields {
+  title: string;
+  status: GrowStatus;
+  claim: string;
+  what: string;
+  why: string;
+  check: string;
+  requires: string[];
+  sources: string[];
+  paperAnchor?: string;
+  subject?: string;
+}
+export interface GrowProof extends GrowProofFields {
+  id: string;
+  theory: string;
+  missing?: boolean;
+  size?: GrowProofSize;
+}
+export interface GrowTheory {
+  id: string;
+  title: string;
+  status: GrowStatus;
+  paperAnchor?: string;
+  what: string;
+  why: string;
+  proofs: GrowProof[];
+}
+/** A theory as a project save sends it: no proofs (the server keeps those), and no id when new. */
+export type GrowTheoryDraft = Omit<GrowTheory, "id" | "proofs"> & { id?: string };
+export interface GrowItem {
+  id: string;
+  title: string;
+  status: GrowStatus;
+  issue?: string;
+  evidence: string[];
+  what: string;
+  why: string;
+}
+export interface GrowStage {
+  id: string;
+  title: string;
+  what: string;
+  why: string;
+  items: GrowItem[];
+}
+export interface GrowPayload {
+  project: { paperUrl: string; paperCopyPath?: string; theories: GrowTheory[] };
+  stages: GrowStage[];
+  /** sha256 of each file the state was read from; sent back on save. */
+  versions: Record<string, string | null>;
+  activity: { state: "idle" | "running"; message: string };
+  /** False until data/grow is a git repo; the page then calls initGrow(). */
+  repo: boolean;
+}
+export interface GrowSaveResult {
+  ok: true;
+  committed: boolean;
+  commit?: string;
+  subject?: string;
+  paths: string[];
+}
+export interface GrowCommit {
+  hash: string;
+  author: string;
+  date: string;
+  subject: string;
+  files: string[];
+}
+
+/** Thrown when the files changed on disk since the page read them (HTTP 409). */
+export class GrowConflict extends Error {}
+
+export async function fetchGrow(): Promise<GrowPayload> {
+  const res = await fetch("/api/grow");
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as GrowPayload;
+}
+
+/** Make data/grow's repo (a write; GET /api/grow never creates it). */
+export async function initGrow(): Promise<{ ok: true; created: boolean }> {
+  const res = await fetch("/api/grow/init", { method: "POST" });
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as { ok: true; created: boolean };
+}
+
+export async function saveGrowProject(body: {
+  author: GrowAuthor;
+  base: Record<string, string | null>;
+  paperUrl: string;
+  paperCopyPath?: string;
+  theories: GrowTheoryDraft[];
+}): Promise<GrowSaveResult> {
+  const res = await fetch("/api/grow/project", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (res.status === 409) throw new GrowConflict(await errorText(res));
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as GrowSaveResult;
+}
+
+/** Add a proof (no id) or edit one, under `theory`. One commit. */
+export async function saveGrowProof(body: {
+  author: GrowAuthor;
+  base: Record<string, string | null>;
+  theory: string;
+  proof: GrowProofFields & { id?: string };
+}): Promise<GrowSaveResult & { id: string }> {
+  const res = await fetch("/api/grow/proof", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (res.status === 409) throw new GrowConflict(await errorText(res));
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as GrowSaveResult & { id: string };
+}
+
+export async function fetchGrowHistory(): Promise<GrowCommit[]> {
+  const res = await fetch("/api/grow/history");
+  if (!res.ok) throw new Error(await errorText(res));
+  return ((await res.json()) as { commits: GrowCommit[] }).commits;
+}

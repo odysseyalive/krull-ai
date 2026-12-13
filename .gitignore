@@ -9,6 +9,8 @@ data/photon/*
 !data/mbtiles/.gitkeep
 !data/tiles/.gitkeep
 !data/photon/.gitkeep
+# Grow page documents: their own git repo, written by krull-home, Krull and Claude at runtime
+data/grow/
 # Engine model files: llama.cpp GGUF shards and Strata packs
 data/models/*
 data/strata/*

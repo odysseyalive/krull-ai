@@ -384,7 +384,7 @@ services:
     container_name: krull-home
     restart: "no"
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       # Mount the repo so we can read scripts/, .env, zim/, data/tiles/, etc.
       - .:/workspace
