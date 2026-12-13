@@ -167,6 +167,15 @@ run_tool() {
     local opts=()
     while [ $# -gt 0 ] && [ "$1" != -- ]; do opts+=("$1"); shift; done
     shift
+    # Bind sources are resolved by Docker on the host, following symlinks.
+    # An earlier tool run could have swapped one of these folders for a link
+    # (to ~/.ssh, say), and the next service would mount that host folder,
+    # some of them with network. Check every source as a path right before
+    # each run; `path`, not `tree`, since the HF cache inside holds links.
+    local src
+    for src in "$HERETIC_DIR" "$HERETIC_DIR/calibration" "$HERETIC_DIR/halogen-models" "$HERETIC_DIR/work"; do
+        no_links "$HERETIC_DIR" "$src" path
+    done
     compose run --rm --user "$OWNER_UID:$OWNER_GID" "${opts[@]}" "$svc" "$@"
 }
 
