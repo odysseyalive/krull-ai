@@ -240,11 +240,24 @@ else
     fi
 fi
 
-# Check for ZIM files — auto-download mini if none exist
+# Check for ZIM files — offer Wikipedia Mini if none exist. Kiwix no
+# longer publishes a few-MB Wikipedia; the smallest general edition is
+# ~283 MB, so ask instead of pulling it silently, and skip when nobody
+# is at the terminal to answer.
 ZIM_COUNT=$(find "$PROJECT_DIR/zim" -name "*.zim" 2>/dev/null | wc -l)
 if [ "$ZIM_COUNT" -eq 0 ]; then
-    echo "[!] No ZIM files found. Downloading Wikipedia Mini (~5 MB)..."
-    "$SCRIPT_DIR/download-wikipedia.sh" mini
+    echo "[!] No ZIM files found."
+    REPLY=""
+    if [ -t 0 ]; then
+        printf "    Download Wikipedia Mini (most-read articles, ~283 MB) now? (y/n) "
+        read -r REPLY
+    fi
+    if [ "$REPLY" = "y" ]; then
+        "$SCRIPT_DIR/download-wikipedia.sh" mini
+    else
+        echo "    Skipped. Install knowledge from the Library page, or run:"
+        echo "      ./scripts/download-wikipedia.sh mini   (~283 MB)"
+    fi
     echo ""
     echo "    Upgrade later with: ./scripts/download-wikipedia.sh medicine|nopic|full"
 else
@@ -342,6 +355,16 @@ if [ "$KRULL_BACKEND" = strata ]; then
         echo "    which runs: KRULL_STRATA_KEY=<from .env> strata ${KRULL_STRATA_ARGS[*]}"
         [ -n "$STRATA_BIN" ] || echo "    Strata is not installed; install it first (see Strata's INSTALL.md)."
     fi
+elif [ -n "${KRULL_MODEL_FILE:-}" ]; then
+    # An imported model (KRULL_ACTIVE_MODEL), on llama.cpp or Halogen.
+    if [ -f "$PROJECT_DIR/data/models/$KRULL_MODEL_FILE" ]; then
+        echo "[+] Imported model ${KRULL_ACTIVE_MODEL:-}: data/models/$KRULL_MODEL_FILE found"
+    else
+        echo "[!] Imported model file data/models/$KRULL_MODEL_FILE is missing; re-import it on the Settings page."
+    fi
+    if [ "$KRULL_BACKEND" = halogen ]; then
+        echo "    krull-halogen loads the model for several minutes; its health stays 'starting' until it answers."
+    fi
 else
     MISSING_SHARDS=0
     while read -r shard; do
@@ -360,6 +383,7 @@ echo ""
 # Check each service
 SERVICES="krull-webui krull-searxng krull-web-broker krull-egress-proxy krull-litellm krull-tileserver krull-photon krull-kiwix"
 [ "$KRULL_BACKEND" = llamacpp ] && SERVICES="krull-llm $SERVICES"
+[ "$KRULL_BACKEND" = halogen ] && SERVICES="krull-halogen $SERVICES"
 for svc in $SERVICES; do
     STATUS=$(docker inspect --format='{{.State.Status}}' "$svc" 2>/dev/null || echo "not found")
     if [ "$STATUS" = "running" ]; then

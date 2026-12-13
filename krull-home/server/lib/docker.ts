@@ -100,24 +100,68 @@ export async function recreateContainerWithEnv(
   if (!isRecreatable(name)) {
     throw new Error(`refusing to recreate non-whitelisted container: ${name}`);
   }
+  await recreate(name, (info) => {
+    // Apply overrides to the existing Env array: replace matching keys in
+    // place, append any that weren't already present.
+    const seen = new Set<string>();
+    const newEnv = (info.Config.Env ?? []).map((entry) => {
+      const eq = entry.indexOf("=");
+      const key = eq >= 0 ? entry.slice(0, eq) : entry;
+      if (Object.prototype.hasOwnProperty.call(overrides, key)) {
+        seen.add(key);
+        return `${key}=${overrides[key]}`;
+      }
+      return entry;
+    });
+    for (const [k, v] of Object.entries(overrides)) {
+      if (!seen.has(k)) newEnv.push(`${k}=${v}`);
+    }
+    return { Env: newEnv };
+  });
+}
+
+/**
+ * The inference engines. Switching to an imported model changes what they
+ * load, which lives in the command (krull-llm's -m) or in the model mount
+ * and HALOGEN_CHECKPOINT (krull-halogen), so the caller patches those.
+ */
+export type EngineContainer = "krull-llm" | "krull-halogen";
+const ENGINES = new Set<string>(["krull-llm", "krull-halogen"]);
+
+export interface RecreatePatch {
+  Env?: string[];
+  Cmd?: string[];
+  Binds?: string[];
+  Mounts?: Docker.MountSettings[];
+}
+
+export async function recreateEngine(
+  name: EngineContainer,
+  patch: (info: Docker.ContainerInspectInfo) => RecreatePatch,
+): Promise<void> {
+  if (!ENGINES.has(name)) throw new Error(`refusing to recreate non-engine container: ${name}`);
+  await recreate(name, patch);
+}
+
+/** Stop an engine left running from the other engine's compose profile. */
+export async function stopEngine(name: EngineContainer): Promise<void> {
+  if (!ENGINES.has(name)) throw new Error(`refusing to stop non-engine container: ${name}`);
+  try {
+    await docker.getContainer(name).stop({ t: 30 });
+  } catch (err) {
+    const code = (err as { statusCode?: number }).statusCode;
+    if (code !== 304 && code !== 404) throw err; // already stopped, or never created
+  }
+}
+
+async function recreate(
+  name: string,
+  makePatch: (info: Docker.ContainerInspectInfo) => RecreatePatch,
+): Promise<void> {
   const old = docker.getContainer(name);
   const info = await old.inspect();
-
-  // Apply overrides to the existing Env array: replace matching keys in
-  // place, append any that weren't already present.
-  const seen = new Set<string>();
-  const newEnv = (info.Config.Env ?? []).map((entry) => {
-    const eq = entry.indexOf("=");
-    const key = eq >= 0 ? entry.slice(0, eq) : entry;
-    if (Object.prototype.hasOwnProperty.call(overrides, key)) {
-      seen.add(key);
-      return `${key}=${overrides[key]}`;
-    }
-    return entry;
-  });
-  for (const [k, v] of Object.entries(overrides)) {
-    if (!seen.has(k)) newEnv.push(`${k}=${v}`);
-  }
+  const patch = makePatch(info);
+  const newEnv = patch.Env ?? info.Config.Env ?? [];
 
   const networks = info.NetworkSettings?.Networks ?? {};
   const netNames = Object.keys(networks);
@@ -132,7 +176,12 @@ export async function recreateContainerWithEnv(
     ...info.Config,
     name,
     Env: newEnv,
-    HostConfig: info.HostConfig,
+    ...(patch.Cmd ? { Cmd: patch.Cmd } : {}),
+    HostConfig: {
+      ...info.HostConfig,
+      ...(patch.Binds ? { Binds: patch.Binds } : {}),
+      ...(patch.Mounts ? { Mounts: patch.Mounts } : {}),
+    },
   };
   // Let Docker assign a fresh hostname rather than reusing the old
   // container's short-ID hostname baked into info.Config.

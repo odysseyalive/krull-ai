@@ -28,8 +28,8 @@ export interface HardwareEngine {
   /** null until ./krull start has run the hardware check. */
   backend: Backend | null;
   variant: string;
-  /** "strata": the check found a GPU Strata supports. "none": CPU. */
-  gpu: "strata" | "none";
+  /** "strata": a GPU Strata supports. "halogen": AMD Strix Halo with Halogen. "none": CPU. */
+  gpu: "strata" | "halogen" | "none";
 }
 
 export interface Hardware {
@@ -57,7 +57,7 @@ async function readEngine(): Promise<HardwareEngine> {
     return {
       backend: cfg.backend,
       variant: cfg.variant,
-      gpu: cfg.backend === "strata" ? "strata" : "none",
+      gpu: cfg.backend === "strata" || cfg.backend === "halogen" ? cfg.backend : "none",
     };
   } catch {
     return { backend: null, variant: "", gpu: "none" };

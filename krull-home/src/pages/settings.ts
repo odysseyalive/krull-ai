@@ -2,6 +2,7 @@ import { Header } from "../components/Header";
 import { Nav } from "../components/Nav";
 import { toast } from "../components/Toast";
 import { ModelPicker } from "../components/ModelPicker";
+import { ModelImport } from "../components/ModelImport";
 import { fetchEnv, saveEnv, type EnvField, type EnvPayload } from "../lib/api";
 
 export async function SettingsPage(): Promise<HTMLElement> {
@@ -25,6 +26,12 @@ export async function SettingsPage(): Promise<HTMLElement> {
   modelSection.className = "section section--models";
   modelSection.append(ModelPicker());
   root.append(modelSection);
+
+  // Import a model the user already has, right under the model card.
+  const importSection = document.createElement("section");
+  importSection.className = "section section--import";
+  importSection.append(ModelImport());
+  root.append(importSection);
 
   const section = document.createElement("section");
   section.className = "section section--form";

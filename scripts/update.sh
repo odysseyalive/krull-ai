@@ -121,7 +121,7 @@ fi
 echo "Detecting inference engine..."
 "$SCRIPT_DIR/detect-backend.sh" --write
 # The detector may have removed these; a stale export would still win.
-unset COMPOSE_PROFILES UPSTREAM_TIMEOUT_SECONDS
+unset COMPOSE_PROFILES UPSTREAM_TIMEOUT_SECONDS KRULL_MODEL_FILE KRULL_MMPROJ_FILE
 set -a
 # shellcheck disable=SC1091
 source .env || echo "Warning: .env could not be fully sourced; continuing."
@@ -201,7 +201,8 @@ check_litellm() { curl -sf -o /dev/null http://localhost:4000/; }
 # but its catch-all returns 200 at the root.
 check_proxy()   { curl -sf -o /dev/null http://localhost:4001/; }
 # The inference engine: krull-llm's /health on its loopback port (llamacpp;
-# 503 while the model loads), or `strata launch --status` (strata).
+# 503 while the model loads), `strata launch --status` (strata), or
+# krull-halogen's container health (halogen).
 check_engine() {
   if [ "${KRULL_BACKEND:-llamacpp}" = strata ]; then
     local bin out; bin="$(krull_strata_bin)"
@@ -209,6 +210,12 @@ check_engine() {
     # --status exits 0 even when nothing runs, so read what it says.
     out="$("$bin" launch --status 2>&1)" || return 1
     ! printf '%s' "$out" | grep -q 'Nothing from'
+  elif [ "${KRULL_BACKEND:-llamacpp}" = halogen ]; then
+    # krull-halogen loads for minutes (healthcheck start_period 20m), so a
+    # running container that is still starting counts; unhealthy does not.
+    local st
+    st="$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' krull-halogen 2>/dev/null)" || return 1
+    case "$st" in "running starting"|"running healthy") return 0 ;; *) return 1 ;; esac
   else
     curl -sf -o /dev/null "http://127.0.0.1:${KRULL_LLM_HOST_PORT:-8091}/health"
   fi

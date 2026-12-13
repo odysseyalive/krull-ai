@@ -160,7 +160,7 @@ export async function deletePackage(
   return (await res.json()) as { jobId: string; position: number };
 }
 
-export type Backend = "strata" | "llamacpp";
+export type Backend = "strata" | "llamacpp" | "halogen";
 export type ModelState =
   | "ready"
   | "loading"
@@ -179,6 +179,8 @@ export interface ModelStatus {
   engineModelId?: string;
   downloadParts: Array<{ label: string; gb: number }>;
   files?: { bytes: number; total: number };
+  /** True when the engine serves an imported model. */
+  imported?: boolean;
 }
 export interface ModelsPayload {
   model: ModelStatus;
@@ -203,7 +205,7 @@ export interface HardwareRam {
 export interface HardwareEngine {
   backend: Backend | null;
   variant: string;
-  gpu: "strata" | "none";
+  gpu: "strata" | "halogen" | "none";
 }
 export interface Hardware {
   ram: HardwareRam;
@@ -226,6 +228,152 @@ export async function setChatDefault(): Promise<{ modelId: string }> {
   const res = await fetch("/api/models/chat-default", { method: "POST" });
   if (!res.ok) throw new Error(await errorText(res));
   return (await res.json()) as { modelId: string };
+}
+
+/* ---------- Import a model (server/lib/modelImport.ts) ---------- */
+
+export interface ImportFormat {
+  format: string;
+  recognisedBy: string;
+  engine: string;
+  runsOn: string;
+}
+export interface ImportFile {
+  path: string;
+  bytes: number;
+}
+export interface ImportVerdict {
+  runnable: "yes" | "no" | "unknown";
+  why: string;
+}
+export interface ImportPreview {
+  name: string;
+  format: "gguf" | "hgn";
+  engine: "llamacpp" | "halogen";
+  main: string;
+  files: ImportFile[];
+  skipped: Array<{ path: string; reason: string }>;
+  totalBytes: number;
+  freeBytes: number;
+  needBytes: number;
+  verdict: ImportVerdict;
+  id?: string;
+  onDisk?: Record<string, number>;
+}
+export interface ImportStatus {
+  id: string;
+  name: string;
+  state: "uploading" | "verifying" | "done" | "failed";
+  hashed: number;
+  hashTotal: number;
+  error: string | null;
+  onDisk: Record<string, number>;
+}
+export interface ImportedModel {
+  name: string;
+  format: "gguf" | "hgn";
+  engine: "llamacpp" | "halogen";
+  main: string;
+  bytes: number;
+  importedAt: string | null;
+  active: boolean;
+  verdict: ImportVerdict;
+}
+
+/** A refusal from the import API: the server's message plus its fields (code, pending, bytes…). */
+export class ImportApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly body: Record<string, unknown>,
+  ) {
+    super(message);
+  }
+}
+
+async function importJson<T>(res: Response): Promise<T> {
+  const text = await res.text();
+  let body: Record<string, unknown> = {};
+  try {
+    body = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    /* not JSON */
+  }
+  if (!res.ok) throw new ImportApiError(res.status, String(body.error ?? (text || `HTTP ${res.status}`)), body);
+  return body as T;
+}
+
+export async function fetchImportFormats(): Promise<{ accepted: ImportFormat[]; refused: string }> {
+  return importJson(await fetch("/api/models/import/formats"));
+}
+
+/** preview: classify and check only; otherwise open (or resume) the import. */
+export async function postImport(
+  body: { name?: string; folder: string; files: ImportFile[] },
+  preview: boolean,
+): Promise<ImportPreview> {
+  return importJson(
+    await fetch(`/api/models/import${preview ? "?preview=1" : ""}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  );
+}
+
+export async function fetchImportStatus(id: string): Promise<ImportStatus> {
+  return importJson(await fetch(`/api/models/import/${encodeURIComponent(id)}`));
+}
+
+/**
+ * One slice of one file. XHR, not fetch: fetch reports no upload progress.
+ * Sent as application/octet-stream so nothing on the way parses it.
+ */
+export function uploadSlice(
+  id: string,
+  filePath: string,
+  offset: number,
+  blob: Blob,
+  onProgress: (sent: number) => void,
+  signal: AbortSignal,
+): Promise<{ bytes: number }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const q = `path=${encodeURIComponent(filePath)}&offset=${offset}`;
+    xhr.open("PUT", `/api/models/import/${encodeURIComponent(id)}/file?${q}`);
+    xhr.setRequestHeader("content-type", "application/octet-stream");
+    xhr.upload.onprogress = (e) => onProgress(e.loaded);
+    xhr.onload = () => {
+      let body: Record<string, unknown> = {};
+      try {
+        body = JSON.parse(xhr.responseText) as Record<string, unknown>;
+      } catch {
+        /* not JSON */
+      }
+      if (xhr.status >= 200 && xhr.status < 300) resolve(body as { bytes: number });
+      else reject(new ImportApiError(xhr.status, String(body.error ?? `HTTP ${xhr.status}`), body));
+    };
+    xhr.onerror = () => reject(new Error("The upload was interrupted."));
+    xhr.onabort = () => reject(new DOMException("cancelled", "AbortError"));
+    signal.addEventListener("abort", () => xhr.abort(), { once: true });
+    xhr.send(blob);
+  });
+}
+
+export async function finishImport(id: string): Promise<void> {
+  await importJson(await fetch(`/api/models/import/${encodeURIComponent(id)}/finish`, { method: "POST" }));
+}
+
+export async function cancelImport(id: string): Promise<void> {
+  await importJson(await fetch(`/api/models/import/${encodeURIComponent(id)}`, { method: "DELETE" }));
+}
+
+export async function fetchImported(): Promise<{ models: ImportedModel[] }> {
+  return importJson(await fetch("/api/models/imported"));
+}
+
+export async function useImportedModel(name: string): Promise<{ applied: boolean; message: string }> {
+  return importJson(await fetch(`/api/models/imported/${encodeURIComponent(name)}/use`, { method: "POST" }));
 }
 
 async function errorText(res: Response): Promise<string> {

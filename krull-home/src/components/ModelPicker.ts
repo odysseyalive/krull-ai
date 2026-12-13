@@ -39,11 +39,14 @@ function engineFacts(m: ModelStatus): string {
   const parts: string[] = [];
   if (m.backend === "llamacpp") {
     parts.push("llama.cpp (CPU)");
-    if (m.variant) parts.push(m.variant.startsWith("UD-IQ3") ? `Unsloth 3-bit ${m.variant}` : m.variant);
+    if (m.variant && !m.imported) parts.push(m.variant.startsWith("UD-IQ3") ? `Unsloth 3-bit ${m.variant}` : m.variant);
   } else if (m.backend === "strata") {
     parts.push("Strata (GPU)");
     if (m.variant) parts.push(PACK_LABEL[m.variant] ?? m.variant);
+  } else if (m.backend === "halogen") {
+    parts.push("Halogen (AMD Strix Halo GPU)");
   }
+  if (m.imported) parts.push("imported");
   if (m.context) parts.push(`${Math.round(m.context / 1024)}K context`);
   return `Runs on: ${parts.join(" · ")}`;
 }
@@ -95,7 +98,7 @@ export function ModelPicker(): HTMLElement {
   const sub = document.createElement("p");
   sub.className = "model-picker__sub";
   sub.textContent =
-    "Krull runs Qwen4-35B-A3B. It picked the engine from your hardware when ./krull start ran, so there is nothing to choose.";
+    "Krull ships with Qwen4-35B-A3B, on the engine it picked from your hardware when ./krull start ran. To run a model you already have, import it below.";
   head.append(eyebrow, title, sub);
   wrap.append(head);
 
@@ -154,7 +157,7 @@ export function ModelPicker(): HTMLElement {
     facts.className = "model-card__desc";
     facts.textContent = m.backend
       ? engineFacts(m)
-      : "No engine detected yet. Run ./krull start on the host; it checks the hardware and picks Strata or llama.cpp.";
+      : "No engine detected yet. Run ./krull start on the host; it checks the hardware and picks the engine.";
     top.append(labelRow, facts);
     const size = sizeLine(m);
     if (size) {

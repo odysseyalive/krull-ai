@@ -42,10 +42,11 @@ This document holds the deep technical material that used to live in `README.md`
 | **Krull Home** | `krull-home` | 127.0.0.1:8000 | Project homepage, library installer, .env editor |
 | **Open WebUI** | `krull-webui` | 3000 | Browser chat with RAG, tools, and pipelines |
 | **llama.cpp engine** | `krull-llm` | 127.0.0.1:8091 | CPU inference: `llama-server` (image `ghcr.io/ggml-org/llama.cpp:server-b13043`) serving Qwen4-35B-A3B from `data/models/` (read-only). Compose profile `cpu`, so it starts only when the hardware check picks the CPU path. Reached inside the stack as `http://krull-llm:8090/v1`; the loopback-only host port is for `scripts/krull-codex` |
+| **Halogen engine** | `krull-halogen` | 127.0.0.1:8731 | GPU inference for an imported Halogen (`.hgn`) model on AMD Strix Halo (`gfx1151`), e.g. the ROG Z13: `ghcr.io/peonist-ai/halogen-flash-server:0.23.4` (`KRULL_HALOGEN_TAG`), engine and API in one container. Compose profile `halogen`; mounts only `data/models/<KRULL_ACTIVE_MODEL>/`, read-only. Reached as `http://krull-halogen:8731/v1`; engine port 8730 is never published. See [Running on a ROG Z13 (Halogen)](#running-on-a-rog-z13-halogen) |
 | **Strata** | (host process, not a container) | 8080 (`KRULL_STRATA_PORT`) | GPU inference on supported hardware, launched by `./krull install-model`. The stack reaches it at `host.docker.internal` |
 | **Ollama** (legacy) | `krull-ollama` | internal | Deprecated. Compose profile `legacy-ollama`; no longer starts by default |
 | **LiteLLM** | `krull-litellm` | 4000 | API gateway for Claude Code |
-| **SSE Proxy** | `krull-sse-proxy` | 4001 | Anthropic-format streaming + filter pipeline for Claude Code traffic |
+| **SSE Proxy** | `krull-sse-proxy` | 127.0.0.1:4001 | Anthropic-format streaming + filter pipeline for Claude Code traffic |
 | **SearXNG** | `krull-searxng` | internal | Web search aggregator (Google, DuckDuckGo, Brave) |
 | **Web broker** | `krull-web-broker` | internal (8130) | Web access for the Open WebUI chat path: SearXNG search plus full-page reads through e2e-proof-mcp, run inside the container. Only on the `web-internal` network (`internal: true`, bridge without a host-side IPv4 address), shared with the egress proxy, SearXNG and Open WebUI |
 | **Egress proxy** | `krull-egress-proxy` | internal (4750) | stripe/smokescreen, the web broker's only route to the internet. Checks the resolved address of every connection and refuses loopback, private (RFC1918, fc00::/7), link-local and cloud metadata (169.254/16), CGNAT (100.64/10), 0/8 and the Docker ranges, so a redirect or DNS rebind cannot reach the host or the stack. Config: `egress-proxy/smokescreen.yaml` (read-only, no state) |
@@ -120,6 +121,17 @@ The detector writes these keys to `.env` (each one delete-then-append; every oth
 | `COMPOSE_PROFILES` | adds `cpu` (starts `krull-llm`) | drops `cpu`; any other profile, such as `legacy-ollama`, is kept |
 
 Run `scripts/detect-backend.sh` without `--write` to see what it would pick; its reasons go to stderr.
+
+**Imported models.** A model imported on the Settings page lives in `data/models/<name>/` with a `krull-model.json` (`format` `gguf` or `hgn`, `engine`, `main` = the file the engine loads). `.env` `KRULL_ACTIVE_MODEL=<name>` makes it the active model; empty or absent means the shipped Qwen4 model, exactly as above. The detector reads the manifest and overrides the hardware pick:
+
+| Manifest | Hardware | Result |
+|---|---|---|
+| `gguf` | any | `llamacpp` on the CPU, `KRULL_MODEL_FILE=<name>/<main>`, context 65536. `krull-llm` loads `/models/$KRULL_MODEL_FILE` instead of the shipped GGUF. When `files` lists an `mmproj*.gguf` that exists, `KRULL_MMPROJ_FILE=<name>/<that path>` and `krull-llm` gets `--mmproj` |
+| `hgn` | AMD Strix Halo (PCI `1002:1586`, or a KFD topology node with `gfx_target_version 110501`) | `halogen`: `COMPOSE_PROFILES` gets `halogen` (never `cpu`), `UPSTREAM_URL=http://krull-halogen:8731/v1`, `KRULL_MODEL_FILE=<name>/<main>`, `KRULL_MODEL_VARIANT=hgn`, context 131072, proxy timeouts at their defaults |
+| `hgn` | anything else | a warning, then the normal pick; the model stays imported |
+| missing or invalid manifest | any | a warning, then the normal pick |
+
+The name and `main` must be plain names (letters, digits, `.`, `_`, `-`; `main` may hold `/` but no `.` or `..` part), because both end up in `.env`, which the scripts `source` as bash. The detector never writes `KRULL_ACTIVE_MODEL`, and it removes `KRULL_MODEL_FILE` and `KRULL_MMPROJ_FILE` whenever no imported model is in use. `./krull install-model` downloads nothing while an imported model is active (it says so and exits 0). `KRULL_MODEL` stays `qwen4-35b-a3b` for imported models: `./krull start` writes it into the tracked `litellm/config.yaml`, where any other value would dirty the tree and block `./krull update`, and `./krull install-model` and the Settings page read it as the shipped model's folder. llama.cpp ignores the model id a request names; whether Halogen accepts it is checked on the Z13.
 
 ### `./krull install-model`
 
@@ -531,7 +543,7 @@ Everything lives in local directories. Not Docker volumes. Not ephemeral storage
 
 | Directory | What's there |
 |---|---|
-| `data/models/` | Qwen4 GGUF files for the llama.cpp engine (`./krull install-model`), mounted read-only into `krull-llm` |
+| `data/models/` | Qwen4 GGUF files for the llama.cpp engine (`./krull install-model`), and imported models, one folder each with a `krull-model.json`. Mounted read-only into `krull-llm`; `krull-halogen` mounts only the active model's folder, read-only |
 | `data/strata/` | Strata's data directory (`strata launch --data-dir`) |
 | `data/ollama/` | Legacy: models from the old Ollama setup. No longer used, never touched |
 | `data/webui/` | Chat history, documents, settings, RAG embeddings |
@@ -554,12 +566,33 @@ The GPU is used by Strata, which runs on the host and talks to the host's own dr
 
 Without a supported GPU, llama.cpp runs the model on the CPU. It works, but the first turn of each session takes 20 to 35 minutes ([CPU performance](#cpu-performance-measured)).
 
-### Strix Halo / ASUS ROG Flow Z13 (unverified)
+### Running on a ROG Z13 (Halogen)
 
-These notes are not yet tested on hardware. Strata's Strix Halo support is experimental. The GPU's share of memory is set with kernel arguments; pick one of these two methods, not both:
+The ROG Flow Z13 with a Ryzen AI Max+ 395 is AMD Strix Halo (`gfx1151`), with up to 128 GB of memory shared by CPU and GPU. Without an imported model it runs the shipped model on Strata. With an imported Halogen (`.hgn`) model active, it runs `krull-halogen`. Nothing below has been run on the hardware yet; it was set up on a machine without the GPU.
 
-- **Strata maintainers' settings:** `ttm.pages_limit=29360128 ttm.page_pool_size=29360128 amd_iommu=off`
-- **The SMF Works Omarchy Z13 guide:** its 96 GiB setting.
+**Host setup, once:**
+
+1. **BIOS:** set the UMA frame buffer (the VRAM carve-out) to its minimum, not Auto (Halogen's `docs/host-setup.md`). The GPU then takes memory from the shared pool as needed. This replaces the 96 GiB carve-out in the SMF Works Omarchy Z13 guide. For Strata, the maintainers' kernel arguments `ttm.pages_limit=29360128 ttm.page_pool_size=29360128 amd_iommu=off` raise the GPU's share; check Halogen's host-setup page for its own kernel arguments before adding them.
+2. **GPU devices:** `/dev/kfd` and `/dev/dri/renderD*` must exist (the `amdgpu` driver with KFD). The container joins the `video` and `render` groups by name. If it cannot open the GPU, set `KRULL_VIDEO_GID` and `KRULL_RENDER_GID` in `.env` to the host's numbers from `getent group video render`.
+3. **Memory lock:** compose sets `memlock` unlimited for the container. Docker can only grant that if the daemon allows it; if the container fails with a memlock error, raise the daemon's limit (`LimitMEMLOCK=infinity` in a systemd drop-in for `docker.service`). `HALOGEN_WEIGHTS_LOCK=1` is opt-in and needs the same.
+
+**Import and switch:**
+
+1. Copy the model folder (for example `halogen-models-thinkingcap-qwen4-heretic`: four `.hgn` files, `tokenizer/`, `sha256.txt`) to the Z13 or a drive it can read.
+2. Krull Home > Settings > **Import a model**, choose the folder. It is copied to `data/models/<name>/`, checked against `sha256.txt`, and gets a `krull-model.json` saying `hgn` / `halogen`.
+3. Click **Use this model**. That writes `KRULL_ACTIVE_MODEL=<name>`, runs `scripts/detect-backend.sh --write` and recreates the engine container. From a shell: `scripts/detect-backend.sh` (no `--write`) must print `KRULL_BACKEND=halogen`, then `./krull start`. A `krull-llm` left running from the CPU profile is not stopped by compose; `docker stop krull-llm` frees its memory.
+
+**First start:** pulling the image and loading an 18 GB checkpoint plus its 20 GB n-gram table takes minutes. The healthcheck allows 20 minutes before a failure counts, and `./krull update` counts a container that is still `starting` as up.
+
+**What to check on the Z13** (none of this could be verified on the build machine):
+
+- `scripts/detect-backend.sh` prints `KRULL_BACKEND=halogen` and no `no KFD topology node reports gfx1151` warning.
+- `docker inspect --format '{{.State.Health.Status}}' krull-halogen` reaches `healthy`; `docker logs krull-halogen` shows the checkpoint, n-gram table, draft head and tokenizer found beside it.
+- `curl -s http://127.0.0.1:8731/v1/models`: the served model id. LiteLLM sends `qwen4-35b-a3b` (the `model: openai/...` lines in `litellm/config.yaml`) through the proxy to the engine. If Halogen refuses that id, the route is the fix (proxy-engineer), not `KRULL_MODEL`.
+- One chat in Open WebUI and one `krull-claude` turn both answer.
+- Context: Krull uses 131072 tokens on Halogen. Halogen's KV pool must hold `HALOGEN_KV_SLOTS` x 131072 positions; set `HALOGEN_KV_SLOTS` and `HALOGEN_KV_POOL_POSITIONS` in `.env` if needed. They are unset by default, which keeps Halogen's own defaults. Halogen's `docs/host-setup.md` ("If you must share it", read 2026-12-12) gives a default pool of 524,288 positions with 4 slots at about 27 GiB device-side, and 262,144 with 2 slots at about 20 GiB, which keeps one full-length conversation resident. Those figures are for the Flash-Next checkpoint (62 GiB of weights); Qwen4's are about 18 GB, so measure on the Z13.
+- Memory left: with the model loaded and Open WebUI, Kiwix and the maps running, `free -g` should still show headroom; the Settings page's memory line should agree. If it is tight, lower the KV settings.
+- `HALOGEN_VISION_TOWER=1` (with the `-vision.hgn` beside the checkpoint) turns on images; check one image prompt if you want it.
 
 ---
 

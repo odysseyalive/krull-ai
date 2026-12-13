@@ -10,6 +10,8 @@
 #   strata    starts `strata launch` for the detected pack, with its API key
 #             in .env (KRULL_STRATA_KEY, generated if missing)
 # --dry-run prints the downloads or the launch command without running them.
+# With an imported model active (KRULL_ACTIVE_MODEL set, or the halogen
+# backend) there is nothing to download: it says so and exits 0.
 #
 # Test overrides (env): KRULL_MODELS_DIR (default data/models),
 # KRULL_HF_TREE_FILE (a saved copy of the Hugging Face tree listing).
@@ -25,7 +27,7 @@ DRY_RUN=0
 case "${1:-}" in
     --dry-run) DRY_RUN=1 ;;
     "") ;;
-    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
 esac
 
@@ -34,7 +36,16 @@ BACKEND="$(krull_env_get "$ENV_FILE" KRULL_BACKEND)"
 MODEL="$(krull_env_get "$ENV_FILE" KRULL_MODEL)"
 VARIANT="$(krull_env_get "$ENV_FILE" KRULL_MODEL_VARIANT)"
 CONTEXT="$(krull_env_get "$ENV_FILE" KRULL_CONTEXT)"
+ACTIVE_MODEL="$(krull_env_get "$ENV_FILE" KRULL_ACTIVE_MODEL)"
 echo ""
+
+# An imported model was copied in by the Settings page import; never fetch
+# the shipped Qwen4 shards for it, or into its folder.
+if [ "$BACKEND" = halogen ] || [ -n "$ACTIVE_MODEL" ]; then
+    echo "[=] The imported model ${ACTIVE_MODEL:-(KRULL_ACTIVE_MODEL)} is already installed in data/models/; nothing to download."
+    echo "    To install the shipped Qwen4 model instead, clear KRULL_ACTIVE_MODEL in .env and re-run ./krull install-model."
+    exit 0
+fi
 
 if [ "$BACKEND" = strata ]; then
     STRATA_BIN="$(krull_strata_bin)"

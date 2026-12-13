@@ -61,7 +61,15 @@ app.use("/api", (req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: "256kb" }));
+// Model import uploads (PUT /api/models/import/:id/file) are streamed to
+// disk by their route: never buffered or parsed here, whatever their
+// Content-Type (a tokenizer.json slice arrives as application/json).
+const jsonBody = express.json({ limit: "256kb" });
+const UPLOAD_PATH = /^\/api\/models\/import\/[^/]+\/file$/;
+app.use((req, res, next) => {
+  if (req.method === "PUT" && UPLOAD_PATH.test(req.path)) return next();
+  jsonBody(req, res, next);
+});
 
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true, repo: REPO, repoExists: fs.existsSync(REPO) });
@@ -99,7 +107,10 @@ if (distDir) {
   });
 }
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`[krull-home] listening on :${PORT}`);
   console.log(`[krull-home] repo=${REPO} dist=${distDir ?? "(none)"}`);
 });
+// Node stops any request that takes over 300 s to arrive; a model upload
+// slice on a slow link can. Loopback only (ALLOWED_HOSTS), so no limit.
+server.requestTimeout = 0;

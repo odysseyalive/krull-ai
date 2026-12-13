@@ -17,6 +17,10 @@
  *     runs on the host), so only llamacpp is accepted. The picker shows the
  *     host command for Strata instead.
  *
+ * The script runs as the repo owner with root dropped (ISSUE-008): it
+ * lives in the bind-mounted repo the host user can write. Root keeps only
+ * the krull-llm restart through the Docker API.
+ *
  * Progress: the script writes no state file, so the job polls the two shard
  * files against their expected sizes. The script's ERROR: lines go to
  * stdout (stderr is curl's progress meter), so failures are read from there.
@@ -29,6 +33,7 @@ import { getContainerState, restartContainer } from "./docker.js";
 import { type Job, pushEvent } from "./jobs.js";
 import { readEnvFile, getValue } from "./envFile.js";
 import { type EngineConfig, ggufShards, shardBytesOnDisk } from "./models.js";
+import { type Owner, OwnerError, dropTo, handOver, repoOwner } from "./repoOwner.js";
 
 const REPO = process.env.KRULL_REPO ?? "/workspace";
 const WEBUI_URL = process.env.WEBUI_INTERNAL_URL ?? "http://krull-webui:8080";
@@ -89,10 +94,27 @@ async function runModelInstall(job: Job, engine: EngineConfig): Promise<void> {
   };
   await progress("Checking the model files…");
 
+  let owner: Owner;
+  try {
+    owner = await repoOwner();
+  } catch (err) {
+    const why = err instanceof OwnerError ? err.message : (err as Error).message;
+    fail(`Installs from this page are refused because nothing can run as the repo owner (${why}). Run ./krull install-model on the host.`);
+    return;
+  }
+  await handOver(shards.map((s) => s.path));
+
+  // The throwaway .env the script's detection writes to: owned by the repo
+  // owner, who runs the script.
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "krull-install-"));
   const tmpEnv = path.join(tmpDir, ".env");
   try {
     await fs.copyFile(path.join(REPO, ".env"), tmpEnv);
+    const { uid, gid } = dropTo(owner);
+    if (uid !== undefined && gid !== undefined) {
+      await fs.chown(tmpDir, uid, gid);
+      await fs.chown(tmpEnv, uid, gid);
+    }
   } catch (err) {
     await fs.rm(tmpDir, { recursive: true, force: true });
     fail(`could not read .env: ${(err as Error).message}`);
@@ -101,8 +123,9 @@ async function runModelInstall(job: Job, engine: EngineConfig): Promise<void> {
 
   const child = spawn("bash", ["scripts/install-model.sh"], {
     cwd: REPO,
-    env: { ...process.env, KRULL_REPO: REPO, KRULL_ENV_FILE: tmpEnv },
+    env: { ...process.env, HOME: "/tmp", KRULL_REPO: REPO, KRULL_ENV_FILE: tmpEnv },
     stdio: ["ignore", "pipe", "pipe"],
+    ...dropTo(owner),
   });
 
   let stdoutBuf = "";

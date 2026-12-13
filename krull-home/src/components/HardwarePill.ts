@@ -120,6 +120,13 @@ export function HardwarePill(): HTMLElement {
       label.textContent = "GPU";
       return;
     }
+    if (hw.engine.gpu === "halogen") {
+      // An imported Halogen model on the AMD Strix Halo GPU (unified memory).
+      el.classList.add("hardware-pill--gpu");
+      el.title = `GPU inference with Halogen on AMD Strix Halo — ${ramLine}`;
+      label.textContent = "GPU";
+      return;
+    }
     el.classList.add("hardware-pill--cpu");
     el.title = hw.engine.backend
       ? `CPU inference with llama.cpp — ${ramLine}`

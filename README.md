@@ -143,6 +143,8 @@ There is no engine to choose. `scripts/detect-backend.sh` reads your hardware wh
 | NVIDIA RTX 20 series or newer with 6 GB+ VRAM; AMD Radeon RX 6000 / 7000 / 9000 or AI PRO R9700; AMD Ryzen AI Max (Strix Halo); Apple silicon | **Strata** on the host, on the GPU | One pack, sized to your memory (below), plus an 11.52 GB lookup table | 32K to 128K |
 | Everything else, including Intel integrated graphics and 2 GB cards like the MX250 or GT-class | **llama.cpp** `llama-server` on the CPU, in the `krull-llm` container | Unsloth UD-IQ3_XXS: 17.21 GB, plus an 11.52 GB lookup table read from the SSD as needed | 64K |
 
+On AMD Strix Halo (for example the ROG Z13) you can also import a Halogen `.hgn` model on the Settings page; it then runs in the `krull-halogen` container. See [Running on a ROG Z13 (Halogen)](TECHNICAL.md#running-on-a-rog-z13-halogen).
+
 Strata packs, picked by GPU memory (unified memory on Apple silicon and Strix Halo):
 
 | Memory | Pack | Size | Context |

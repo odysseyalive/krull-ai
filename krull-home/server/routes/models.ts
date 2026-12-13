@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, type Response } from "express";
 import path from "node:path";
 import { readEngineConfig, modelStatus, probeEngine, pickEngineModelId } from "../lib/models.js";
 import { createJob, getJob, type Job } from "../lib/jobs.js";
@@ -8,6 +8,18 @@ import {
   startModelInstall,
 } from "../lib/modelInstaller.js";
 import { readEnvFile, getValue } from "../lib/envFile.js";
+import {
+  ACCEPTED_FORMATS,
+  REFUSED_FORMATS,
+  ImportError,
+  cancelImport,
+  finishImport,
+  importStatus,
+  listImported,
+  startImport,
+  useImported,
+  writeSlice,
+} from "../lib/modelImport.js";
 
 const router = Router();
 const REPO = process.env.KRULL_REPO ?? "/workspace";
@@ -49,9 +61,12 @@ router.post("/models/install", async (_req, res) => {
   const engine = await readEngineConfig();
   if (engine.backend !== "llamacpp") {
     res.status(409).json({
-      error: engine.backend
-        ? "This machine runs Strata, which installs on the host: run ./krull install-model."
-        : "No engine detected yet: run ./krull start on the host first.",
+      error:
+        engine.backend === "strata"
+          ? "This machine runs Strata, which installs on the host: run ./krull install-model."
+          : engine.backend === "halogen"
+            ? "This machine runs Halogen, which serves an imported .hgn model: import one under Import a model."
+            : "No engine detected yet: run ./krull start on the host first.",
     });
     return;
   }
@@ -85,6 +100,89 @@ router.post("/models/chat-default", async (_req, res) => {
     return;
   }
   res.json({ ok: true, modelId });
+});
+
+/* ---------- Import a model from a folder (modelImport.ts) ---------- */
+
+/** Errors carry their status; anything else is a 500 with its message. */
+function sendError(res: Response, err: unknown): void {
+  if (err instanceof ImportError) {
+    res.status(err.status).json({ error: err.message, ...err.body });
+    return;
+  }
+  res.status(500).json({ error: (err as Error).message });
+}
+
+router.get("/models/import/formats", (_req, res) => {
+  res.json({ accepted: ACCEPTED_FORMATS, refused: REFUSED_FORMATS });
+});
+
+/** ?preview=1: classify, name and disk only, nothing written. Otherwise open (or resume) the import. */
+router.post("/models/import", async (req, res) => {
+  try {
+    res.json(await startImport(req.body ?? {}, req.query.preview !== "1"));
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+router.get("/models/import/:id", async (req, res) => {
+  try {
+    res.json(await importStatus(req.params.id));
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+/**
+ * One slice of one file, streamed to disk as the repo owner. The body is
+ * never parsed: index.ts skips the JSON parser for this route.
+ */
+router.put("/models/import/:id/file", async (req, res) => {
+  const len = req.get("content-length");
+  try {
+    res.json(
+      await writeSlice(req.params.id, req.query.path, req.query.offset, len === undefined ? null : Number(len), req),
+    );
+  } catch (err) {
+    // Stop reading a body we refused; the client sees the status.
+    if (!req.complete) res.setHeader("Connection", "close");
+    sendError(res, err);
+  }
+});
+
+router.post("/models/import/:id/finish", async (req, res) => {
+  try {
+    await finishImport(req.params.id);
+    res.status(202).json({ ok: true });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+router.delete("/models/import/:id", async (req, res) => {
+  try {
+    await cancelImport(req.params.id);
+    res.json({ ok: true });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+router.get("/models/imported", async (_req, res) => {
+  try {
+    res.json(await listImported());
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+router.post("/models/imported/:name/use", async (req, res) => {
+  try {
+    res.json(await useImported(req.params.name));
+  } catch (err) {
+    sendError(res, err);
+  }
 });
 
 export default router;

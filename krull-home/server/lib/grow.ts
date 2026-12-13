@@ -31,6 +31,7 @@ import { execFile } from "node:child_process";
 import { readEngineConfig } from "./models.js";
 import { readEnvFile, getValue } from "./envFile.js";
 import { measureTexts, type ProofSize } from "./growSize.js";
+import { type Owner, OwnerError, dropTo, repoOwner as sharedRepoOwner } from "./repoOwner.js";
 
 const REPO = process.env.KRULL_REPO ?? "/workspace";
 export const GROW_DIR = path.join(REPO, "data", "grow");
@@ -201,29 +202,6 @@ export class GrowUnsafeRepoError extends Error {
 
 /* ---------- Running as the repo owner, never as root ---------- */
 
-interface Owner {
-  uid: number;
-  gid: number;
-}
-
-const IS_ROOT = process.getuid?.() === 0;
-const DOCKER_SOCK = "/var/run/docker.sock";
-
-/**
- * Run inside the dropped child: report who it runs as, and whether it can
- * connect to the Docker socket. open() on a socket always fails (ENXIO), so
- * the probe connects, which is the access a program would actually use.
- */
-const DROP_PROBE = `
-const report = (sock) => {
-  process.stdout.write(JSON.stringify({ uid: process.getuid(), gid: process.getgid(), groups: process.getgroups(), sock }));
-  process.exit(0);
-};
-const s = require("net").connect(${JSON.stringify(DOCKER_SOCK)});
-s.on("connect", () => { s.destroy(); report("connected"); });
-s.on("error", (e) => report(e.code || String(e)));
-`;
-
 interface RunOptions {
   /** Named in errors, e.g. "reading data/grow" or "git commit". */
   what: string;
@@ -257,10 +235,8 @@ function runAs(
         timeout: opts.timeoutMs,
         // SIGTERM, not SIGKILL: git removes its own lock files on SIGTERM.
         killSignal: "SIGTERM",
-        // libuv calls setgroups(0, NULL) before setgid/setuid, so no
-        // supplementary group (root's, or docker's) carries over. Not root:
-        // there is nothing to drop, and setuid to another user would fail.
-        ...(IS_ROOT ? { uid: owner.uid, gid: owner.gid } : {}),
+        // uid and gid only, never the socket's group (see repoOwner.ts).
+        ...dropTo(owner),
       },
       (err, stdout, stderr) => {
         if (!err) return resolve({ stdout, stderr, code: 0 });
@@ -279,61 +255,17 @@ function runAs(
 }
 
 /**
- * Prove the drop before trusting it: the child runs as exactly the owner,
- * with no supplementary group but the owner's gid, and gets EACCES (or
- * ENOENT, no socket) on the Docker socket. Only checked when we are root:
- * a non-root dev server has nothing to drop.
+ * The owner of the repo mount (repoOwner.ts finds it once and proves the
+ * drop). A refusal there is a Grow refusal here: git never runs as root.
  */
-async function assertDropWorks(owner: Owner): Promise<void> {
-  const r = await runAs(owner, process.execPath, ["-e", DROP_PROBE], { PATH: process.env.PATH ?? "" }, undefined, {
-    what: "the unprivileged probe",
-    timeoutMs: READ_TIMEOUT_MS,
-  });
-  let p: { uid: number; gid: number; groups: number[]; sock: string };
+async function repoOwner(): Promise<Owner> {
   try {
-    p = JSON.parse(r.stdout);
-  } catch {
-    throw new GrowUnsafeRepoError(`the unprivileged probe did not report (${r.stderr.trim() || `exit ${r.code}`})`);
+    return await sharedRepoOwner();
+  } catch (err) {
+    if (err instanceof OwnerError) throw new GrowUnsafeRepoError(err.message);
+    throw err;
   }
-  const extra = p.groups.filter((g) => g !== owner.gid);
-  if (p.uid !== owner.uid || p.gid !== owner.gid || extra.length) {
-    throw new GrowUnsafeRepoError(
-      `the unprivileged child ran as uid ${p.uid} gid ${p.gid} groups [${p.groups.join(",")}], not uid ${owner.uid} gid ${owner.gid}`,
-    );
-  }
-  if (p.sock !== "EACCES" && p.sock !== "ENOENT") {
-    throw new GrowUnsafeRepoError(`uid ${owner.uid} can reach ${DOCKER_SOCK} (${p.sock}), so dropping root protects nothing`);
-  }
-  console.log(`[grow] git and writes run as uid ${p.uid} gid ${p.gid} groups [${p.groups.join(",")}]; ${DOCKER_SOCK}: ${p.sock}`);
 }
-
-let ownerLookup: Promise<Owner> | null = null;
-
-/**
- * The owner of the repo mount (the host user), looked up once at startup and
- * again only if that failed. Root never runs git: a mount owned by uid or
- * gid 0 has no unprivileged user to run as, so Grow refuses instead.
- */
-function repoOwner(): Promise<Owner> {
-  if (!ownerLookup) {
-    ownerLookup = (async () => {
-      const st = await fs.stat(REPO);
-      if (st.uid === 0 || st.gid === 0) {
-        throw new GrowUnsafeRepoError(`${REPO} is owned by uid ${st.uid} gid ${st.gid}, and git never runs as root`);
-      }
-      const owner = { uid: st.uid, gid: st.gid };
-      if (IS_ROOT) await assertDropWorks(owner);
-      return owner;
-    })();
-    ownerLookup.catch(() => {
-      ownerLookup = null;
-    });
-  }
-  return ownerLookup;
-}
-
-// At startup, so a refusal is in the log before anyone opens the page.
-repoOwner().catch((err) => console.error("[grow]", (err as Error).message));
 
 /* ---------- .git checks ---------- */
 

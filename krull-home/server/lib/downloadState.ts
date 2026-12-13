@@ -26,6 +26,7 @@ import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { handOver } from "./repoOwner.js";
 
 const REPO = process.env.KRULL_REPO ?? "/workspace";
 const STATE_DIR = path.join(REPO, "data", "downloads");
@@ -104,8 +105,14 @@ function withLock<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
+/*
+ * krull-home runs as root, but the download scripts it starts run as the
+ * repo owner (ISSUE-008) and write these files too, so whatever root
+ * creates here is handed to the owner.
+ */
 async function ensureDir(): Promise<void> {
   await fs.mkdir(STATE_DIR, { recursive: true });
+  await handOver([STATE_DIR]).catch(() => undefined);
 }
 
 async function atomicWriteJSON(filePath: string, doc: unknown): Promise<void> {
@@ -116,6 +123,7 @@ async function atomicWriteJSON(filePath: string, doc: unknown): Promise<void> {
   );
   await fs.writeFile(tmp, JSON.stringify(doc));
   await fs.rename(tmp, filePath);
+  await handOver([filePath]).catch(() => undefined);
 }
 
 // ---- reads ---------------------------------------------------------------
@@ -272,6 +280,7 @@ export async function appendError(
   // appendFile is atomic for writes < PIPE_BUF (4kB on Linux), which
   // our single-line entries always are. No need for the mutex here.
   await fs.appendFile(ERRORS_FILE, line);
+  await handOver([ERRORS_FILE]).catch(() => undefined);
 }
 
 /** Read the last `limit` error entries, newest first. */

@@ -18,10 +18,21 @@
 #   - Apple silicon (Darwin arm64), unified RAM
 # Intel Arc needs a container model prep in Strata, so it is not auto-picked.
 #
-# Test overrides (env): KRULL_SYSFS_ROOT (default /sys), KRULL_MEMINFO
+# An imported model overrides the pick: .env KRULL_ACTIVE_MODEL=<name> names
+# data/models/<name>/, whose krull-model.json says format gguf or hgn.
+#   gguf -> llama.cpp (krull-llm), KRULL_MODEL_FILE=<name>/<main>
+#   hgn  -> Halogen (krull-halogen, profile halogen) on AMD Strix Halo
+#           (gfx1151) only; elsewhere a warning and the pick above.
+# A missing or invalid manifest is a warning and the pick above. This script
+# never writes KRULL_ACTIVE_MODEL; it removes KRULL_MODEL_FILE (and
+# KRULL_MMPROJ_FILE) when no imported model is in use.
+#
+# Test overrides (env): KRULL_SYSFS_ROOT (default /sys; the PCI scan and the
+# KFD topology under class/kfd both read below it), KRULL_MEMINFO
 # (default /proc/meminfo), KRULL_STRATA_PORT (default .env, then 8080),
 # KRULL_NVIDIA_SMI (default nvidia-smi), KRULL_ENV_FILE
-# (default .env next to the repo root).
+# (default .env next to the repo root), KRULL_MODELS_DIR
+# (default data/models next to the repo root).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,7 +45,7 @@ WRITE=0
 case "${1:-}" in
     --write) WRITE=1 ;;
     "") ;;
-    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
 esac
 
@@ -42,6 +53,7 @@ STRATA_PORT="$(krull_strata_port "$ENV_FILE")"
 SYSFS_ROOT="${KRULL_SYSFS_ROOT:-/sys}"
 MEMINFO="${KRULL_MEMINFO:-/proc/meminfo}"
 NVIDIA_SMI="${KRULL_NVIDIA_SMI:-nvidia-smi}"
+MODELS_DIR="${KRULL_MODELS_DIR:-$PROJECT_DIR/data/models}"
 
 note() { echo "# $*" >&2; }
 
@@ -84,6 +96,7 @@ fi
 
 # --- PCI scan (Linux): display-class devices only (class 0x03xxxx) ---
 HAS_NVIDIA=false
+HAS_STRIX_HALO=false
 for dev in "$SYSFS_ROOT"/bus/pci/devices/*; do
     [ -r "$dev/vendor" ] && [ -r "$dev/device" ] && [ -r "$dev/class" ] || continue
     vendor=$(cat "$dev/vendor" 2>/dev/null) || continue
@@ -95,6 +108,7 @@ for dev in "$SYSFS_ROOT"/bus/pci/devices/*; do
             HAS_NVIDIA=true
             ;;
         0x1002:0x1586)
+            HAS_STRIX_HALO=true
             # Unified memory = system RAM + the BIOS VRAM carve-out, which
             # MemTotal leaves out (a 128 GB box set to 96 GB VRAM shows ~31 GiB).
             carve=0
@@ -159,7 +173,109 @@ if [ -n "$BEST_KIND" ]; then
     fi
 fi
 
-if [ "$BACKEND" = strata ]; then
+# --- Imported model: KRULL_ACTIVE_MODEL and its krull-model.json ---
+# The name and the manifest's `main` end up in .env (sourced as bash by
+# start.sh and update.sh) and in compose paths, so both must be plain
+# names; anything else is refused with a warning and never written.
+
+# AMD Strix Halo (gfx1151), the only GPU Halogen's engine runs on: the PCI ID
+# the scan above found, or a KFD topology node reporting gfx_target_version
+# 110501 (gfx 11.5.1). The KFD node also means /dev/kfd is up, which the
+# container needs, so a PCI match without one is reported.
+kfd_gfx1151() {
+    local p
+    for p in "$SYSFS_ROOT"/class/kfd/kfd/topology/nodes/*/properties; do
+        [ -r "$p" ] && grep -qx 'gfx_target_version 110501' "$p" && return 0
+    done
+    return 1
+}
+has_gfx1151() {
+    kfd_gfx1151 && return 0
+    if $HAS_STRIX_HALO; then
+        note "Strix Halo (PCI 1002:1586) found, but no KFD topology node reports gfx1151; Halogen needs /dev/kfd (amdgpu with KFD)"
+        return 0
+    fi
+    return 1
+}
+
+# read_manifest <name>: prints "<format> <main> [<mmproj>]" for a valid
+# $MODELS_DIR/<name>/krull-model.json, or the reason it is not and fails.
+# <mmproj> is the first files[] entry named mmproj*.gguf (GGUF only), kept
+# only if it is a plain relative path that exists.
+read_manifest() {
+    local dir="$MODELS_DIR/$1" out
+    case "$1" in
+        .*|*[!A-Za-z0-9._-]*) echo "the name is not a plain folder name"; return 1 ;;
+    esac
+    [ -f "$dir/krull-model.json" ] || { echo "$dir/krull-model.json is missing"; return 1; }
+    command -v python3 >/dev/null 2>&1 || { echo "python3 is needed to read krull-model.json"; return 1; }
+    out="$(python3 -I -c '
+import json, re, sys
+try:
+    m = json.load(open(sys.argv[1]))
+    fmt, engine, main = m["format"], m["engine"], m["main"]
+    ok = (fmt, engine) in (("gguf", "llamacpp"), ("hgn", "halogen"))
+except (OSError, ValueError, KeyError, TypeError):
+    print("krull-model.json needs format, engine and main"); sys.exit(1)
+if not ok:
+    print("format/engine must be gguf/llamacpp or hgn/halogen"); sys.exit(1)
+def plain(p):
+    return isinstance(p, str) and re.fullmatch(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*", p) \
+        and not any(s in (".", "..") for s in p.split("/"))
+if not plain(main):
+    print("main must be a plain relative path inside the model folder"); sys.exit(1)
+mmproj = ""
+if fmt == "gguf" and isinstance(m.get("files"), list):
+    for f in m["files"]:
+        p = f.get("path") if isinstance(f, dict) else None
+        name = p.rsplit("/", 1)[-1].lower() if isinstance(p, str) else ""
+        if plain(p) and p != main and name.startswith("mmproj") and name.endswith(".gguf"):
+            mmproj = p
+            break
+print(fmt, main, mmproj)
+' "$dir/krull-model.json")" || { echo "$out"; return 1; }
+    local fmt main mmproj
+    read -r fmt main mmproj <<< "$out"
+    [ -f "$dir/$main" ] || { echo "its main file $main is missing"; return 1; }
+    if [ -n "$mmproj" ] && [ ! -f "$dir/$mmproj" ]; then
+        note "imported model $1: listed vision projector $mmproj is missing; starting without it"
+        mmproj=""
+    fi
+    echo "$fmt $main${mmproj:+ $mmproj}"
+}
+
+MODEL_FILE=""
+MMPROJ_FILE=""
+ACTIVE_MODEL="$(krull_env_get "$ENV_FILE" KRULL_ACTIVE_MODEL)"
+if [ -n "$ACTIVE_MODEL" ]; then
+    if MANIFEST="$(read_manifest "$ACTIVE_MODEL")"; then
+        read -r FORMAT MAIN MMPROJ <<< "$MANIFEST"
+        if [ "$FORMAT" = gguf ]; then
+            # llama.cpp loads it on the CPU, as the shipped GGUF; Strata serves
+            # only its own packs. KRULL_MODEL_VARIANT keeps naming the shipped
+            # GGUF, which ./krull install-model and the Settings page read.
+            BACKEND=llamacpp; VARIANT="$KRULL_GGUF_VARIANT"; CONTEXT=65536
+            MODEL_FILE="$ACTIVE_MODEL/$MAIN"
+            [ -n "$MMPROJ" ] && MMPROJ_FILE="$ACTIVE_MODEL/$MMPROJ"
+            note "imported GGUF model $ACTIVE_MODEL ($MAIN${MMPROJ:+, vision $MMPROJ}) on llama.cpp"
+        elif has_gfx1151; then
+            # 128K, as Strata's ultra pack on the same box. Halogen's KV pool
+            # (HALOGEN_KV_SLOTS x context) must hold it: checked on the Z13.
+            BACKEND=halogen; VARIANT=hgn; CONTEXT=131072
+            MODEL_FILE="$ACTIVE_MODEL/$MAIN"
+            note "imported Halogen model $ACTIVE_MODEL ($MAIN) on Halogen (gfx1151)"
+        else
+            note "imported Halogen model $ACTIVE_MODEL needs an AMD Strix Halo GPU (gfx1151), which this machine lacks; using the engine picked above"
+        fi
+    else
+        note "KRULL_ACTIVE_MODEL=$ACTIVE_MODEL ignored: $MANIFEST; using the engine picked above"
+    fi
+fi
+
+if [ "$BACKEND" = halogen ]; then
+    UPSTREAM_URL="http://krull-halogen:8731/v1"
+    TIMEOUT=""      # GPU engine: the proxy keeps its own 180/300 s defaults
+elif [ "$BACKEND" = strata ]; then
     note "Strata on $BEST_WHAT (${BEST_GIB} GiB ${BEST_KIND} memory)"
     UPSTREAM_URL="http://host.docker.internal:${STRATA_PORT}/v1"
     TIMEOUT=""      # unset: the proxy keeps its own 180/300 s defaults
@@ -177,15 +293,22 @@ for i in "${!KEYS[@]}"; do
     echo "${KEYS[$i]}=${VALUES[$i]}"
 done
 echo "UPSTREAM_TIMEOUT_SECONDS=$TIMEOUT"
+# KRULL_MODEL_FILE: the file the engine loads, relative to data/models; only
+# for an imported model (compose falls back to the shipped GGUF without it).
+if [ -n "$MODEL_FILE" ]; then echo "KRULL_MODEL_FILE=$MODEL_FILE"; fi
+# KRULL_MMPROJ_FILE: an imported GGUF's vision projector (llama.cpp --mmproj).
+if [ -n "$MMPROJ_FILE" ]; then echo "KRULL_MMPROJ_FILE=$MMPROJ_FILE"; fi
 
-# COMPOSE_PROFILES: `cpu` starts the krull-llm container (llamacpp only).
+# COMPOSE_PROFILES: `cpu` starts the krull-llm container (llamacpp only),
+# `halogen` the krull-halogen container (halogen only).
 # Any other profile already in the list (e.g. legacy-ollama) is kept.
 PROFILES=""
 IFS=',' read -r -a existing <<< "$(krull_env_get "$ENV_FILE" COMPOSE_PROFILES)"
 for p in ${existing[@]+"${existing[@]}"}; do  # bash 3.2-safe empty array
-    [ -n "$p" ] && [ "$p" != cpu ] && PROFILES="${PROFILES:+$PROFILES,}$p"
+    [ -n "$p" ] && [ "$p" != cpu ] && [ "$p" != halogen ] && PROFILES="${PROFILES:+$PROFILES,}$p"
 done
 [ "$BACKEND" = llamacpp ] && PROFILES="${PROFILES:+$PROFILES,}cpu"
+[ "$BACKEND" = halogen ] && PROFILES="${PROFILES:+$PROFILES,}halogen"
 echo "COMPOSE_PROFILES=$PROFILES"
 
 if [ "$WRITE" -eq 1 ]; then
@@ -203,6 +326,17 @@ if [ "$WRITE" -eq 1 ]; then
         krull_env_set "$ENV_FILE" UPSTREAM_TIMEOUT_SECONDS "$TIMEOUT"
     else
         krull_env_unset "$ENV_FILE" UPSTREAM_TIMEOUT_SECONDS
+    fi
+    # KRULL_ACTIVE_MODEL is the user's choice and is never touched here.
+    if [ -n "$MODEL_FILE" ]; then
+        krull_env_set "$ENV_FILE" KRULL_MODEL_FILE "$MODEL_FILE"
+    else
+        krull_env_unset "$ENV_FILE" KRULL_MODEL_FILE
+    fi
+    if [ -n "$MMPROJ_FILE" ]; then
+        krull_env_set "$ENV_FILE" KRULL_MMPROJ_FILE "$MMPROJ_FILE"
+    else
+        krull_env_unset "$ENV_FILE" KRULL_MMPROJ_FILE
     fi
     if [ -n "$PROFILES" ]; then
         krull_env_set "$ENV_FILE" COMPOSE_PROFILES "$PROFILES"

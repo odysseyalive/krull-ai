@@ -773,6 +773,150 @@ button {
   border-color: rgba(212, 165, 116, 0.4);
 }
 
+/* ---------- Import a model (Settings) ---------- */
+.section--import { padding-top: clamp(2rem, 4vw, 3rem); padding-bottom: 0; }
+.import-card { max-width: 720px; min-width: 0; }
+.import-card:hover { transform: none; }
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+.import-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+  color: var(--ink-dim);
+}
+.import-table__caption {
+  text-align: left;
+  font-family: var(--font-ui);
+  font-weight: 600;
+  font-size: 0.95rem;
+  color: var(--ink);
+  padding-bottom: 0.6rem;
+}
+.import-table th,
+.import-table td {
+  text-align: left;
+  vertical-align: top;
+  padding: 0.6rem 0.75rem 0.6rem 0;
+  border-bottom: 1px solid var(--border);
+  line-height: 1.5;
+}
+.import-table thead th {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-faint);
+}
+.import-table tbody th { color: var(--ink); font-weight: 600; }
+/* Narrow screens: each format becomes a block of labelled lines. */
+@media (max-width: 759px) {
+  .import-table thead { display: none; }
+  .import-table tr { display: block; padding: 0.6rem 0; border-bottom: 1px solid var(--border); }
+  .import-table th,
+  .import-table td { display: block; border: 0; padding: 0.15rem 0; }
+  .import-table td::before {
+    content: attr(data-label) ": ";
+    color: var(--ink-faint);
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+}
+.import-formats { display: flex; flex-direction: column; gap: 0.6rem; min-width: 0; }
+.import-actions { display: flex; flex-wrap: wrap; gap: 0.65rem; align-items: center; }
+.import-stage:empty { display: none; }
+.import-preview,
+.import-progress { display: flex; flex-direction: column; gap: 0.85rem; min-width: 0; }
+.import-progress .krull-progress { display: flex; }
+.import-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0.35rem 1rem;
+  margin: 0;
+  font-size: 0.85rem;
+}
+.import-facts dt { color: var(--ink-faint); }
+.import-facts dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
+.import-message {
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.55;
+  color: var(--ink-dim);
+  padding: 0.7rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-deep);
+}
+.import-message p { margin: 0 0 0.6rem; }
+.import-message p:last-child { margin-bottom: 0; }
+.import-message--warn { border-color: rgba(214, 176, 74, 0.35); color: var(--ink); }
+.import-message--error { border-color: rgba(198, 106, 106, 0.45); color: var(--ink); }
+.import-message--ok { border-color: rgba(111, 191, 115, 0.35); color: var(--ink); }
+.import-files summary {
+  cursor: pointer;
+  font-size: 0.85rem;
+  color: var(--ink-dim);
+}
+.import-files summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.import-files__list {
+  list-style: none;
+  margin: 0.5rem 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  max-height: 16rem;
+  overflow-y: auto;
+}
+.import-files__list li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.25rem 0.75rem;
+  font-size: 0.8rem;
+  color: var(--ink-dim);
+  min-width: 0;
+}
+.import-files__list code { overflow-wrap: anywhere; min-width: 0; }
+.import-files__size { color: var(--ink-faint); font-family: var(--font-mono); font-size: 0.72rem; }
+.import-name { padding: 0; border: 0; }
+.import-name .env-field__input { width: 100%; max-width: 360px; }
+.import-list { display: flex; flex-direction: column; gap: 0.75rem; }
+.import-list__title {
+  font-family: var(--font-display);
+  font-size: 1.1rem;
+  font-weight: 600;
+  margin: 0;
+  color: var(--ink);
+}
+.import-models { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.75rem; }
+.import-model {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-deep);
+  min-width: 0;
+}
+.import-model .model-card__label { overflow-wrap: anywhere; min-width: 0; }
+.import-model .model-card__desc { overflow-wrap: anywhere; }
+.import-why--warn { color: var(--warn); font-style: normal; }
+.import-model .model-card__bottom { flex-wrap: wrap; }
+
 /* ---------- Forms ---------- */
 .section--form { padding-top: clamp(2rem, 4vw, 3.5rem); }
 

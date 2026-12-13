@@ -41,6 +41,10 @@ services:
   # Image pinned to server-b13043 (Qwen4 support landed at b12973, llama.cpp
   # v1.1.1). Override with KRULL_LLM_IMAGE=ghcr.io/ggml-org/llama.cpp:server-b<N>.
   #
+  # KRULL_MODEL_FILE (written by detect-backend.sh for an imported GGUF in
+  # data/models/<KRULL_ACTIVE_MODEL>/) replaces the shipped model path;
+  # KRULL_MMPROJ_FILE, when its manifest lists an mmproj*.gguf, adds --mmproj.
+  #
   # Every server flag lives here. KRULL_LLM_FLAGS replaces the tuning flags
   # as one string; the model path, context and listen address stay fixed.
   # Reached by sse-proxy and Open WebUI as http://krull-llm:8090/v1. Also
@@ -56,7 +60,8 @@ services:
     volumes:
       - ./data/models:/models:ro
     command: >-
-      -m /models/${KRULL_MODEL:-qwen4-35b-a3b}/Qwen4-35B-A3B-${KRULL_MODEL_VARIANT:-UD-IQ3_XXS}-00001-of-00002.gguf
+      -m /models/${KRULL_MODEL_FILE:-${KRULL_MODEL:-qwen4-35b-a3b}/Qwen4-35B-A3B-${KRULL_MODEL_VARIANT:-UD-IQ3_XXS}-00001-of-00002.gguf}
+      ${KRULL_MMPROJ_FILE:+--mmproj /models/$KRULL_MMPROJ_FILE}
       -c ${KRULL_CONTEXT:-65536}
       --host 0.0.0.0 --port 8090
       ${KRULL_LLM_FLAGS:--ngl 0 -t 4 --jinja -lm mmap -lzm on --reasoning-format deepseek -np 1}
@@ -70,11 +75,85 @@ services:
       retries: 3
       start_period: 120s
 
+  # GPU inference engine for an imported Halogen (.hgn) model on AMD Strix
+  # Halo (gfx1151), e.g. the ROG Z13: peonist-ai halogen-flash-server, one
+  # container running engine + API. Started only on the halogen backend:
+  # scripts/detect-backend.sh writes COMPOSE_PROFILES=halogen (and drops cpu)
+  # when .env KRULL_ACTIVE_MODEL names a model whose krull-model.json says
+  # hgn and the GPU is gfx1151. See TECHNICAL.md "Running on a ROG Z13".
+  #
+  # Only the active model's folder is mounted, read-only, at the same
+  # relative path, so HALOGEN_CHECKPOINT is /models/<KRULL_MODEL_FILE>; the
+  # n-gram table, draft head and tokenizer/ are found beside the checkpoint.
+  # create_host_path: false means a missing folder fails the start instead
+  # of Docker creating it as root under data/models. No HALOGEN_DOWNLOAD:
+  # the engine makes no outbound connections.
+  #
+  # OpenAI-compatible API on 8731, reached as http://krull-halogen:8731/v1 and
+  # published on host loopback only. The engine port 8730 has no auth and is
+  # never published.
+  halogen:
+    profiles: ["halogen"]
+    image: ghcr.io/peonist-ai/halogen-flash-server:${KRULL_HALOGEN_TAG:-0.23.4}
+    container_name: krull-halogen
+    restart: "no"
+    ports:
+      - "127.0.0.1:8731:8731"
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    # Group names resolve inside the image; if the GPU is refused, set
+    # KRULL_VIDEO_GID / KRULL_RENDER_GID to the host's numeric ids
+    # (getent group video render).
+    group_add:
+      - "${KRULL_VIDEO_GID:-video}"
+      - "${KRULL_RENDER_GID:-render}"
+    ipc: host
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - type: bind
+        source: ./data/models/${KRULL_ACTIVE_MODEL:-none}
+        target: /models/${KRULL_ACTIVE_MODEL:-none}
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      - HALOGEN_CHECKPOINT=/models/${KRULL_MODEL_FILE:-none}
+      # 1 turns on the vision sidecar (needs the *-vision.hgn beside the
+      # checkpoint); empty leaves it off.
+      - HALOGEN_VISION_TOWER=${HALOGEN_VISION_TOWER:-}
+      # Passed only when set in .env; unset keeps Halogen's own defaults.
+      # The pool must hold HALOGEN_KV_SLOTS x KRULL_CONTEXT (131072).
+      # Upstream docs/host-setup.md "If you must share it" (read 2026-12-12):
+      # default pool 524,288 positions with 4 slots, about 27 GiB device-side;
+      # pool 262,144 with 2 slots, about 20 GiB, keeps one full-length
+      # conversation resident. Those figures are for the Flash-Next
+      # checkpoint (62 GiB of weights); Qwen4's weights are about 18 GB, so
+      # measure on the Z13 before choosing.
+      - HALOGEN_KV_SLOTS
+      - HALOGEN_KV_POOL_POSITIONS
+      # Opt-in; needs host memlock unlimited.
+      - HALOGEN_WEIGHTS_LOCK
+    # Loads take minutes; failures count only after 20 minutes.
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/halogen-healthcheck", "api"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20m
+    stop_grace_period: 60s
+
   open-webui:
     image: ghcr.io/open-webui/open-webui:main
     container_name: krull-webui
     depends_on:
       llm:
+        condition: service_started
+        required: false
+      halogen:
         condition: service_started
         required: false
     restart: "no"
@@ -246,9 +325,14 @@ services:
       llm:
         condition: service_started
         required: false
+      halogen:
+        condition: service_started
+        required: false
     restart: "no"
     ports:
-      - "4001:8081"
+      # Loopback only: callers are the compose network (LiteLLM) and
+      # localhost (update.sh, model-bakeoff.sh, krull-claude).
+      - "127.0.0.1:4001:8081"
     # Strata runs on the host; host.docker.internal reaches it on Linux too.
     extra_hosts:
       - "host.docker.internal:host-gateway"

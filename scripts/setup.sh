@@ -418,7 +418,7 @@ def krull_managed(u, k):
         port = parts.port or (443 if parts.scheme == 'https' else 80)
     except ValueError:
         return False
-    return (host == 'krull-llm'
+    return (host in ('krull-llm', 'krull-halogen')
             or (host == 'host.docker.internal' and port == strata_port)
             or (host == 'api.openai.com' and not k))
 

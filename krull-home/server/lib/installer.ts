@@ -3,6 +3,11 @@
  * bash scripts (no reimplementation), polls the target file's size to
  * report download progress, and restarts the affected container on
  * completion.
+ *
+ * The scripts live in the bind-mounted repo, which the host user can write,
+ * so they run as that user (the repo owner) with root dropped, never as
+ * root with the Docker socket (ISSUE-008). Root keeps only the container
+ * restart through the Docker API.
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
@@ -11,6 +16,7 @@ import { restartContainer, isRestartable } from "./docker.js";
 import { loadCatalog as loadCatalogForCleanup, type CatalogPackage } from "./catalog.js";
 import { type Job, pushEvent } from "./jobs.js";
 import { readStateWithProgress, appendError } from "./downloadState.js";
+import { type Owner, OwnerError, dropTo, handOver, repoOwner } from "./repoOwner.js";
 
 /**
  * Files that are unrecoverable-corrupt — there's no way to fix them
@@ -54,6 +60,35 @@ async function preCleanCorrupt(keys: string[]): Promise<string[]> {
 }
 
 const REPO = process.env.KRULL_REPO ?? "/workspace";
+
+/**
+ * The repo owner a download script runs as, after handing it the files it
+ * writes that an earlier root run left owned by root (the download-state
+ * folder, and partial downloads it will resume). Null, with the job failed,
+ * when nothing can run as the owner: the script never runs as root.
+ */
+async function scriptOwner(job: Job, files: string[]): Promise<Owner | null> {
+  let owner: Owner;
+  try {
+    owner = await repoOwner();
+  } catch (err) {
+    const why = err instanceof OwnerError ? err.message : (err as Error).message;
+    pushEvent(job, {
+      phase: "failed",
+      error: `Installs from this page are refused because nothing can run as the repo owner (${why}). Run the download script on the host instead.`,
+      timestamp: Date.now(),
+    });
+    return null;
+  }
+  const state = path.join(REPO, "data", "downloads");
+  await handOver([state, path.join(state, "state.json"), path.join(state, "errors.jsonl"), ...files]);
+  return owner;
+}
+
+/** The script's environment: no root HOME (the owner cannot write it). */
+function scriptEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
+  return { ...process.env, HOME: "/tmp", KRULL_REPO: REPO, ...extra };
+}
 
 /** Approximate sizes look like "100 MB", "~5 GB", "8.2 GB". */
 export function parseSize(s: string): number | null {
@@ -117,15 +152,13 @@ export async function startInstall(job: Job, pkg: CatalogPackage): Promise<void>
     timestamp: Date.now(),
   });
 
+  const owner = await scriptOwner(job, [target, `${target}.meta`]);
+  if (!owner) return;
   const child = spawn("bash", [script, pkg.key], {
     cwd: REPO,
-    env: {
-      ...process.env,
-      KRULL_REPO: REPO,
-      KRULL_DOWNLOAD_JOB_ID: job.id,
-      KRULL_DOWNLOAD_KIND: pkg.kind,
-    },
+    env: scriptEnv({ KRULL_DOWNLOAD_JOB_ID: job.id, KRULL_DOWNLOAD_KIND: pkg.kind }),
     stdio: ["ignore", "pipe", "pipe"],
+    ...dropTo(owner),
   });
 
   let stderrTail = "";
@@ -322,15 +355,16 @@ export async function startBundleInstall(
     });
   }
 
+  const owner = await scriptOwner(
+    job,
+    members.flatMap((m) => [m.filePath, `${m.filePath}.meta`]),
+  );
+  if (!owner) return;
   const child = spawn("bash", ["scripts/download-knowledge.sh", bundleKey], {
     cwd: REPO,
-    env: {
-      ...process.env,
-      KRULL_REPO: REPO,
-      KRULL_DOWNLOAD_JOB_ID: job.id,
-      KRULL_DOWNLOAD_KIND: "knowledge",
-    },
+    env: scriptEnv({ KRULL_DOWNLOAD_JOB_ID: job.id, KRULL_DOWNLOAD_KIND: "knowledge" }),
     stdio: ["ignore", "pipe", "pipe"],
+    ...dropTo(owner),
   });
 
   let stderrTail = "";
