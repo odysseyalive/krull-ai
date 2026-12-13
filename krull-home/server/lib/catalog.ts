@@ -109,10 +109,13 @@ function parseKnowledge(text: string): {
 
   const bundles: CatalogBundle[] = [];
   const bundleSizes: Record<string, string> = {
-    "dev-essentials": "~50 MB",
-    "web-dev": "~58 MB",
-    "krull-stack": "~20 MB",
-    "data-science": "~75 MB",
+    "dev-essentials": "~13 MB",
+    "web-dev": "~31 MB",
+    "krull-stack": "~22 MB",
+    "data-science": "~70 MB",
+    "programming-languages": "~77 MB",
+    "ai-ml": "~2.5 GB",
+    "devops-infra": "~94 MB",
     sysadmin: "~5.5 GB",
     community: "~5 GB",
     "survival-essentials": "~1.9 GB",
@@ -147,9 +150,9 @@ function parseKnowledge(text: string): {
     "oxford-physics": "~14.5 GB",
     "oxford-statistics": "~1.7 GB",
     // Oxford University graduate-subject bundles (Medical Sciences)
-    "oxford-clinical-medicine": "~5.2 GB",
+    "oxford-clinical-medicine": "~3.7 GB",
     "oxford-clinical-neurosciences": "~8 GB",
-    "oxford-medicine": "~5.3 GB",
+    "oxford-medicine": "~3.8 GB",
     "oxford-neuroscience": "~5 GB",
     // Oxford University graduate-subject bundles (Social Sciences)
     "oxford-economics": "~14 GB",
@@ -167,6 +170,12 @@ function parseKnowledge(text: string): {
     "web-dev": "Web development stack",
     "krull-stack": "Everything this repo actually uses",
     "data-science": "Data science & ML",
+    "programming-languages":
+      "DevDocs references for C, C++, Java, Kotlin, Dart, Ruby, Haskell, Lua, Perl, R, Julia, Scala, Elixir, Erlang, Zig, Rust, Go and Python",
+    "ai-ml":
+      "PyTorch, TensorFlow, NumPy, pandas, scikit-learn, Matplotlib and Polars docs, the AI, Data Science, GenAI and Cross Validated Stack Exchanges, and the Wikipedia computing subset",
+    "devops-infra":
+      "Docker, Kubernetes, kubectl, Terraform, OpenTofu, Ansible, Nginx and HAProxy docs plus DevOps Stack Exchange",
     sysadmin: "System administration",
     community: "Developer Q&A",
     "survival-essentials": "Survival, navigation, medicine, self-sufficiency",
@@ -227,11 +236,11 @@ function parseKnowledge(text: string): {
       "Cross Validated (stats.stackexchange), LibreTexts Statistics, and Learning Statistics with R",
     // Oxford University graduate-subject bundles (Medical Sciences; Clinical Psychology has no Kiwix coverage)
     "oxford-clinical-medicine":
-      "LibreTexts Medicine, Medical Sciences SE, Surviving Residency guides, WikEM, plus field and military medicine",
+      "LibreTexts Medicine, Medical Sciences SE, Surviving Residency guides, plus field and military medicine",
     "oxford-clinical-neurosciences":
       "TED Brain collection, Psychology/Neuroscience SE, LibreTexts Medicine neurology, and Gutenberg medicine",
     "oxford-medicine":
-      "LibreTexts Medicine, Libre Pathology, Medical Sciences SE, Surviving Residency, WikEM, and historical/field medicine",
+      "LibreTexts Medicine, Libre Pathology, Medical Sciences SE, Surviving Residency, and historical/field medicine",
     "oxford-neuroscience":
       "TED Brain, Psychology/Neuroscience SE, and LibreTexts Medicine neuroanatomy/neurology chapters",
     // Oxford University graduate-subject bundles (Social Sciences)
@@ -603,6 +612,28 @@ export async function loadCatalog(repo: string): Promise<Catalog> {
   const maps = parseMaps(mapsText);
 
   const packages = [...knowledge.packages, ...wikipedia, ...maps];
+
+  // The download scripts fall back to the newest dated edition when a
+  // pinned ZIM has been rotated off download.kiwix.org (see
+  // scripts/lib/kiwix-resolve.sh), so the file on disk can carry a newer
+  // date than the catalog pin. Count a same-book file dated at or after
+  // the pin as this package; an older edition still shows as not
+  // installed so the user can update it.
+  const zimFiles: string[] = await fs
+    .readdir(path.join(repo, "zim"))
+    .catch(() => []);
+  for (const pkg of packages) {
+    if (pkg.kind === "maps" || zimFiles.includes(pkg.file)) continue;
+    const pin = /^(.+)_(\d{4}-\d{2})\.zim$/.exec(pkg.file);
+    if (!pin) continue;
+    const [, base, pinDate] = pin;
+    const newer = zimFiles
+      .map((f) => /^(.+)_(\d{4}-\d{2})\.zim$/.exec(f))
+      .filter((m): m is RegExpExecArray => !!m && m[1] === base && m[2] >= pinDate)
+      .map((m) => m[0])
+      .sort();
+    if (newer.length > 0) pkg.file = newer[newer.length - 1];
+  }
 
   await Promise.all(
     packages.map(async (pkg) => {

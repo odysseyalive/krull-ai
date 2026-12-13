@@ -8,6 +8,8 @@ ZIM_DIR="$PROJECT_DIR/zim"
 # Shared progress + error log helpers (see scripts/lib/download-log.sh).
 # shellcheck source=lib/download-log.sh
 source "$SCRIPT_DIR/lib/download-log.sh"
+# shellcheck source=lib/kiwix-resolve.sh
+source "$SCRIPT_DIR/lib/kiwix-resolve.sh"
 export KRULL_DOWNLOAD_KIND=wikipedia
 
 echo "Wikipedia ZIM Downloader for Krull AI"
@@ -18,35 +20,54 @@ EDITION="${1:-mini}"
 
 case "$EDITION" in
     mini)
-        FILE="wikipedia_en_100_mini_2026-01.zim"
-        DESC="Wikipedia Mini (top 100 articles, ~5 MB)"
-        SIZE_BYTES=5242880
+        # Kiwix no longer publishes the ~5 MB top-100 mini edition. The
+        # smallest general English Wikipedia left is "top" in the mini
+        # flavour: the most-read articles, intro sections only.
+        FILE="wikipedia_en_top_mini_2026-09.zim"
+        DESC="Wikipedia Mini (most-read articles, intros only, ~283 MB)"
+        SIZE_BYTES=296858160
         ;;
     nopic)
-        FILE="wikipedia_en_all_nopic_2026-02.zim"
-        DESC="Wikipedia Full - No Images (~25 GB)"
-        SIZE_BYTES=26843545600
+        FILE="wikipedia_en_all_nopic_2026-06.zim"
+        DESC="Wikipedia Full - No Images (~49 GB)"
+        SIZE_BYTES=52690706555
         ;;
     medicine)
-        FILE="wikipedia_en_medicine_maxi_2026-01.zim"
-        DESC="Wikipedia Medicine (~2 GB)"
-        SIZE_BYTES=2147483648
+        FILE="wikipedia_en_medicine_maxi_2026-10.zim"
+        DESC="Wikipedia Medicine (~1.7 GB)"
+        SIZE_BYTES=1864210320
         ;;
     full)
-        FILE="wikipedia_en_all_maxi_2026-02.zim"
-        DESC="Wikipedia Full with Images (~115 GB)"
-        SIZE_BYTES=123480309760
+        FILE="wikipedia_en_all_maxi_2026-08.zim"
+        DESC="Wikipedia Full with Images (~119 GB)"
+        SIZE_BYTES=127418087648
         ;;
     *)
         echo "Usage: $0 [mini|nopic|medicine|full]"
         echo ""
-        echo "  mini     - Top 100 articles (~5 MB) - quick test"
-        echo "  nopic    - All articles, no images (~25 GB)"
-        echo "  medicine - Medical articles with images (~2 GB)"
-        echo "  full     - Everything with images (~115 GB)"
+        echo "  mini     - Most-read articles, intros only (~283 MB)"
+        echo "  nopic    - All articles, no images (~49 GB)"
+        echo "  medicine - Medical articles with images (~1.7 GB)"
+        echo "  full     - Everything with images (~119 GB)"
         exit 1
         ;;
 esac
+
+# Upstream drift (see lib/kiwix-resolve.sh): keep a same-edition-or-newer
+# copy already on disk, else fall back to the newest dated edition when
+# the pinned file is gone from download.kiwix.org.
+if [ ! -f "$ZIM_DIR/$FILE" ]; then
+    LOCAL_ED=$(kiwix_local_edition "$ZIM_DIR" "$FILE")
+    if [ -n "$LOCAL_ED" ]; then
+        FILE="$LOCAL_ED"
+    elif [ "$(kiwix_url_status "https://download.kiwix.org/zim/wikipedia/$FILE")" = "404" ]; then
+        NEWEST=$(kiwix_newest_edition "wikipedia/$FILE")
+        if [ -n "$NEWEST" ]; then
+            echo "[~] $FILE is no longer on download.kiwix.org; using newest edition $(basename "$NEWEST")"
+            FILE=$(basename "$NEWEST")
+        fi
+    fi
+fi
 
 echo "Downloading: $DESC"
 echo "File: $FILE"
