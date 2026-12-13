@@ -276,7 +276,7 @@ echo "[+] start.sh will not pull updates — use ./scripts/update.sh for that"
 # Ensure bind-mount directories exist with correct ownership
 mkdir -p "$PROJECT_DIR/data/ollama" "$PROJECT_DIR/data/webui" "$PROJECT_DIR/data/tiles" "$PROJECT_DIR/data/photon"
 mkdir -p "$PROJECT_DIR/data/searxng"
-mkdir -p "$PROJECT_DIR/data/models" "$PROJECT_DIR/data/strata"
+mkdir -p "$PROJECT_DIR/data/models" "$PROJECT_DIR/data/strata" "$PROJECT_DIR/data/heretic"
 
 # Write default SearXNG config if it doesn't exist
 if [ ! -f "$PROJECT_DIR/data/searxng/settings.yml" ]; then

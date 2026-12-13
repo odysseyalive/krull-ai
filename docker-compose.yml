@@ -184,6 +184,131 @@ services:
       start_period: 20m
     stop_grace_period: 60s
 
+  # On-demand Heretic tool (./krull heretic, scripts/heretic.sh): makes a
+  # Heretic-modified BF16 Qwen4-35B-A3B and has `halogen quant` turn it into
+  # an imported Halogen (.hgn) model. Never part of the running stack: profile
+  # `heretic`, which nothing writes into COMPOSE_PROFILES, so start, update and
+  # the updater never pull, build or start these three. The script runs them
+  # with `docker compose run --rm --user <repo owner>`. See TECHNICAL.md
+  # "Making a Heretic model for Halogen".
+  #
+  # heretic: downloads (Hugging Face) and the fast path (yanauto's edit_basis,
+  # CPU only, no GPU devices, so it also runs on a machine without one).
+  # Network: default only, because it downloads; it must never join
+  # engine-internal, which keeps the engines off the internet. No ports.
+  # Everything it writes is under data/heretic/; create_host_path: false, as
+  # the script creates the folder as the repo owner first. data/models is not
+  # mounted: the script moves the finished .hgn into a new data/models/<name>/.
+  heretic:
+    profiles: ["heretic"]
+    build: ./heretic
+    image: krull-heretic:2.1.0
+    networks:
+      - default
+    volumes: &heretic-volumes
+      - type: bind
+        source: ./data/heretic
+        target: /heretic
+        bind:
+          create_host_path: false
+    # Caches and HOME inside the mount, so a non-root run can write them and
+    # they survive --rm. HF_TOKEN only if you export it (gated repos; a
+    # read-only token is enough), and only here, the one networked service;
+    # the host's own ~/.cache/huggingface (which holds a token) is never mounted.
+    environment:
+      - HOME=/heretic/home
+      - HF_HOME=/heretic/cache/huggingface
+      - XDG_CACHE_HOME=/heretic/cache
+      - HF_HUB_DISABLE_TELEMETRY=1
+      - HF_TOKEN
+    working_dir: /heretic
+
+  # heretic-gpu: the same image with the GPU, for the opt-in full Heretic run
+  # (ROCm PyTorch on gfx1151). network_mode none, like halogen-quant: third-
+  # party code next to the GPU gets no route anywhere. Everything the run
+  # reads (the model folder, the config's datasets, classifier models and
+  # lm-eval tasks) is fetched into the cache first by the networked heretic
+  # service (heretic/fetch_data.py), and the Hugging Face libraries are told
+  # to stay offline; a config whose data is not cached stops with a message
+  # naming it. No HF_TOKEN. The device, group, ipc and seccomp settings copy
+  # Halogen's own `halogen quant` invocation (docs/quantize.md), the same GPU
+  # and ROCm userspace; seccomp=unconfined sits on the two GPU tool services
+  # only, never on the always-on engine. scripts/heretic.sh passes the host
+  # devices' group ids, since the tools run as the repo owner. No build:
+  # scripts/heretic.sh builds krull-heretic through the heretic service first.
+  heretic-gpu:
+    profiles: ["heretic"]
+    image: krull-heretic:2.1.0
+    pull_policy: never
+    network_mode: none
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    group_add:
+      - "${KRULL_VIDEO_GID:-video}"
+      - "${KRULL_RENDER_GID:-render}"
+    ipc: host
+    security_opt:
+      - seccomp=unconfined
+    volumes: *heretic-volumes
+    environment:
+      - HOME=/heretic/home
+      - HF_HOME=/heretic/cache/huggingface
+      - XDG_CACHE_HOME=/heretic/cache
+      - HF_HUB_DISABLE_TELEMETRY=1
+      - HF_HUB_OFFLINE=1
+      - HF_DATASETS_OFFLINE=1
+      - TRANSFORMERS_OFFLINE=1
+    working_dir: /heretic
+
+  # halogen-quant: `halogen quant` from the Halogen image (0.22.1+), pinned
+  # by digest to the same 0.23.4 the engine defaults to, so the layers are
+  # shared with krull-halogen. Run as upstream docs/quantize.md gives it
+  # (devices, video/render groups, seccomp=unconfined, ipc host, memlock).
+  # /models holds the published qwen4-35b-a3b-ht4 pack and tokenizer/ that
+  # quant needs, and receives NAME.hgn + NAME-ngram.hgn; it is a folder under
+  # data/heretic/, never data/models. The BF16 input and calibration text are
+  # read-only. network_mode none: everything it reads is local, and the
+  # closed-source engine gets no route anywhere (it serves the new file once
+  # on its own loopback, which none keeps).
+  halogen-quant:
+    profiles: ["heretic"]
+    image: ghcr.io/peonist-ai/halogen-flash-server:0.23.4@sha256:2a239d9f167f7e00a8de62c1b05065e11d2b98f41277b990756482cde08136d1
+    network_mode: none
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    group_add:
+      - "${KRULL_VIDEO_GID:-video}"
+      - "${KRULL_RENDER_GID:-render}"
+    ipc: host
+    security_opt:
+      - seccomp=unconfined
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - type: bind
+        source: ./data/heretic/halogen-models
+        target: /models
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data/heretic/work
+        target: /finetunes
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data/heretic/calibration
+        target: /calibration
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      - HOME=/models/.home
+
   open-webui:
     image: ghcr.io/open-webui/open-webui:main
     container_name: krull-webui
