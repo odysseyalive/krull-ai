@@ -521,23 +521,38 @@ else
     fi
 fi
 
-# --- Install krull-claude to ~/.local/bin ---
+# --- Install krull-claude and krull-opencode to ~/.local/bin ---
 echo ""
-echo "Installing krull-claude CLI..."
+echo "Installing krull-claude and krull-opencode CLIs..."
 
 LOCAL_BIN="$HOME/.local/bin"
+KRULL_LAUNCHERS="krull-claude krull-opencode"
 if [ -d "$LOCAL_BIN" ]; then
-    cp "$SCRIPT_DIR/krull-claude" "$LOCAL_BIN/krull-claude"
-    chmod +x "$LOCAL_BIN/krull-claude"
-    echo "[+] Installed krull-claude to $LOCAL_BIN/krull-claude"
+    for launcher in $KRULL_LAUNCHERS; do
+        # The installed copy sits in ~/.local/bin, where its ../.env
+        # fallback finds nothing, so without this it ran on built-in
+        # defaults: 600 s where the CPU engine's .env sets 3600 (in
+        # krull-claude the request and stream-idle timeouts, in
+        # krull-opencode the header and between-chunk waits), which cuts
+        # off a CPU first turn, and a guessed 64K context window with its
+        # compaction point. Name this checkout as the default
+        # KRULL_REPO, right under the shebang; an exported KRULL_REPO or
+        # KRULL_ENV_FILE still wins.
+        sed "1a : \"\${KRULL_REPO:=$PROJECT_DIR}\"" \
+            "$SCRIPT_DIR/$launcher" > "$LOCAL_BIN/$launcher"
+        chmod +x "$LOCAL_BIN/$launcher"
+        echo "[+] Installed $launcher to $LOCAL_BIN/$launcher"
+    done
     if ! echo "$PATH" | tr ':' '\n' | grep -qx "$LOCAL_BIN"; then
         echo "    Note: $LOCAL_BIN is not in your PATH. Add it to your shell profile."
     fi
 else
     echo "[!] $LOCAL_BIN does not exist. To install manually:"
     echo "    mkdir -p $LOCAL_BIN"
-    echo "    cp scripts/krull-claude $LOCAL_BIN/krull-claude"
-    echo "    chmod +x $LOCAL_BIN/krull-claude"
+    for launcher in $KRULL_LAUNCHERS; do
+        echo "    cp scripts/$launcher $LOCAL_BIN/$launcher"
+        echo "    chmod +x $LOCAL_BIN/$launcher"
+    done
 fi
 
 # --- Ensure e2e-proof-mcp MCP server (user-scope, one-time; never touch an existing install) ---
@@ -626,7 +641,8 @@ echo "    - Compacts at 75% usage"
 echo "    - Preserves last 6 message pairs"
 echo "    - Adjust per model in the admin panel"
 echo ""
-echo "  Claude Code integration:"
-echo "    Run 'krull-claude' to launch Claude Code"
-echo "    connected to your local stack."
+echo "  Claude Code and OpenCode integration:"
+echo "    Run 'krull-claude' to launch Claude Code, or"
+echo "    'krull-opencode' to launch OpenCode, connected"
+echo "    to your local stack."
 echo "============================================"

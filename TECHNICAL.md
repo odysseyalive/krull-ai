@@ -68,7 +68,7 @@ Every administrative action is wrapped by `./krull` at the project root.
 |---|---|
 | `./krull start` | Checks dependencies (with OS-specific install hints), picks the inference engine from the hardware (`scripts/detect-backend.sh --write`), pulls images, starts everything. It does not download the model: it warns if the model files are missing or Strata is not running, and names `./krull install-model` |
 | `./krull stop` | Stops all services. Your data stays. |
-| `./krull setup` | Installs filters into Open WebUI, installs `krull-claude`. Clones `../e2e-proof-mcp` (the `krull-web-broker` image's build input; `./krull start` and `./krull update` run the same check before compose builds) when that folder is absent, whether or not Claude already has an e2e-proof-mcp MCP server registered elsewhere; an existing folder is never touched. Run once after first install. |
+| `./krull setup` | Installs filters into Open WebUI, installs `krull-claude` and `krull-opencode` to `~/.local/bin/`. Clones `../e2e-proof-mcp` (the `krull-web-broker` image's build input; `./krull start` and `./krull update` run the same check before compose builds) when that folder is absent, whether or not Claude already has an e2e-proof-mcp MCP server registered elsewhere; an existing folder is never touched. Run once after first install. |
 | `./krull update` | Pulls latest images and recreates containers. Your data stays. |
 | Update button (UI) | Same effect as `./krull update`, but also `git pull`s the repo first. Lives in the top-right of the Krull Home nav. Driven by the `krull-updater` sidecar container; see [Update mechanism](#update-mechanism) below. |
 | `./krull install-model [--dry-run]` | Runs the hardware check, then downloads the Qwen4 GGUF files into `data/models/` (llama.cpp; resumes a partial file, skips a complete one) or launches Strata with the detected pack. `--dry-run` prints what it would do. See [Installing the model](#installing-the-model) |
@@ -149,7 +149,12 @@ The name and `main` must be plain names (letters, digits, `.`, `_`, `-`; `main` 
   sh install.sh
   ```
 
-The `krull-llm` server flags live in `docker-compose.yml`. `KRULL_LLM_FLAGS` replaces the tuning flags as one string (default `-ngl 0 -t 4 --jinja -lm mmap -lzm on --reasoning-format deepseek -np 1`), and `KRULL_LLM_IMAGE` replaces the pinned image. The model path, context and listen address stay fixed.
+The `krull-llm` server flags live in `docker-compose.yml`. `KRULL_LLM_FLAGS` replaces the tuning flags as one string (default `-ngl 0 -t 4 --jinja -lm mmap -lzm on --reasoning-format deepseek -np 1 -ub 2048 --cache-ram 4096`), and `KRULL_LLM_IMAGE` replaces the pinned image. The model path, context and listen address stay fixed. Two of the defaults are there for the prompt cache (see the comment in `docker-compose.yml`):
+
+- `-ub 2048`: this hybrid model resumes only from checkpoints, which this build saves `n_ubatch` tokens before a prompt's end. A client turn changes the prompt about 1.25K tokens before the end, so the default 512 forced a full re-read of the prompt every turn. In the December 2026 runs, with this flag and a proxy fix that keeps the start of the prompt stable, later turns read 1.7K to 2.5K new tokens in 2 to 4 minutes instead of 26+.
+- `--cache-ram 4096`: caps the RAM prompt cache (default 8192 MiB) that restores the main conversation after a small side call, such as a session title, takes the engine's only slot.
+
+To see llama.cpp's cache and checkpoint decisions in `docker logs krull-llm`, add `-lv 4` (debug verbosity). `KRULL_LLM_FLAGS` replaces the whole string, so repeat the defaults: `KRULL_LLM_FLAGS=-ngl 0 -t 4 --jinja -lm mmap -lzm on --reasoning-format deepseek -np 1 -ub 2048 --cache-ram 4096 -lv 4`. The log gets noisy, so take it out again when you're done.
 
 ### CPU performance (measured)
 
@@ -164,15 +169,19 @@ Measured on a ThinkPad T490 (i7-10510U, Intel UHD 620, 30 GB RAM) on the llama.c
 | `llama-server` memory | 18.9 GB peak RSS, at least 15.6 GB of RAM left free |
 | `krull-claude`, one Read-tool task | 2 turns, 36 min in total, nearly all of it the first read of Claude Code's ~20.8K-token prompt |
 | `krull-codex`, one read-file task | 35 min |
+| `krull-claude`, a four-step task (December 2026, 4-core i7, `-ub 2048`) | 35 min in total |
+| `krull-opencode`, the same task | 64 min in total; later prompts 1.7K to 2.5K tokens in 2 to 4 min each |
+| First prompt of a session, either client (December 2026) | 12K to 13K tokens, about 20 to 25 min to read |
 
-The CPU path works, but the first turn of a session is slow: 20 to 35 minutes. Later turns reuse llama.cpp's prompt cache (`f_keep` 0.996 in the test) and read only the new tokens, so they come back quickly. A supported GPU running Strata is the intended experience.
+The CPU path works, but the first turn of a session is slow: in the December 2026 runs, reading the 12K to 13K-token opening prompt took about 20 to 25 minutes before the first token. Later turns reuse llama.cpp's prompt cache (`f_keep` 0.996 in the earlier test) and read only the new tokens, so they take minutes. A supported GPU running Strata is the intended experience.
 
 Long first turns need long timeouts on every hop, and the CPU path sets them:
 
 - The detector writes `UPSTREAM_TIMEOUT_SECONDS=3600`, the SSE proxy's read timeout for the engine.
-- `krull-claude` passes `API_TIMEOUT_MS` to Claude Code from that same value.
+- `krull-claude` passes that same value to Claude Code as `API_TIMEOUT_MS` and `CLAUDE_STREAM_IDLE_TIMEOUT_MS`, with `API_FORCE_IDLE_TIMEOUT=0` (see [The `krull-claude` command](#the-krull-claude-command)).
+- `krull-opencode` uses it for OpenCode's header and between-chunk waits, and turns OpenCode's whole-request limit off, because a CPU turn can run past an hour.
 - Every LiteLLM route in `litellm/config.yaml` has `timeout: 3600` and `stream_timeout: 3600`.
-- The proxy sends the response headers at once, then a keepalive event every 15 s (`KRULL_STREAM_KEEPALIVE_SECONDS`) while the engine reads the prompt. LiteLLM opens Claude Code's stream as soon as the proxy answers and sends its own Anthropic `ping` every 15 s (`anthropic_sse_ping_interval_seconds`), so Claude Code sees a ping every 15 s instead of a silent connection.
+- The proxy sends the response headers at once, then a keepalive event every 15 s (`KRULL_STREAM_KEEPALIVE_SECONDS`) while the engine reads the prompt. LiteLLM opens Claude Code's stream as soon as the proxy answers and sends its own Anthropic `ping` every 15 s (`anthropic_sse_ping_interval_seconds`), so Claude Code sees a ping every 15 s instead of a silent connection. The pings keep the connection open, but they don't reset Claude Code's own stream-idle watchdog, which counts content: before `krull-claude` raised that limit, the stream was still dropped after about 750 s.
 
 ### Legacy: Ollama (deprecated)
 
@@ -334,7 +343,15 @@ The `krull-claude` command is installed to `~/.local/bin/` when you run `./krull
 
 **Auto-accept in `--print` / `-p` mode.** When the wrapper detects `-p` or `--print` in its arguments, it injects `--permission-mode acceptEdits` so tool prompts don't deadlock the non-interactive run. This is necessary because the SSE proxy's `inject_lang_docs` filter teaches the model to query offline Kiwix devdocs via `curl http://localhost:8090/...`, and Claude Code's Bash permission gate would otherwise silently block every curl in print mode and the model would never reach the offline docs. **Interactive sessions are unaffected** — when you run `krull-claude` without `-p`, prompts still appear and you click through them as normal. To override per call, pass an explicit `--permission-mode` flag and it takes precedence.
 
-**Timeouts on the CPU engine.** `krull-claude` reads `UPSTREAM_TIMEOUT_SECONDS` (3600 on the CPU) from the repo `.env` and passes it to Claude Code as `API_TIMEOUT_MS`, so Claude Code waits out a 20 to 35 minute first turn instead of giving up at its 10-minute default. It also sets Claude Code's auto-compact window from `KRULL_CONTEXT`. See [CPU performance](#cpu-performance-measured).
+**Timeouts and compaction.** `krull-claude` reads `UPSTREAM_TIMEOUT_SECONDS` (3600 on the CPU engine), `KRULL_CONTEXT` and `KRULL_COMPACT_LIMIT` from the repo `.env` and sets these for Claude Code. Each can be overridden from the environment. See [CPU performance](#cpu-performance-measured).
+
+- `API_TIMEOUT_MS`: the whole-request timeout, from `UPSTREAM_TIMEOUT_SECONDS`, so Claude Code waits out a first turn of 20+ minutes instead of giving up at its 10-minute default.
+- `CLAUDE_STREAM_IDLE_TIMEOUT_MS`: the same value. Claude Code drops a stream that delivers no content for this long, and a CPU first turn sends none for 20+ minutes while the prompt is read.
+- `API_FORCE_IDLE_TIMEOUT=0`: Claude Code 2.1.340 caps the stream-idle setting at its 600000 ms default unless this is 0.
+- `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1`: if a stream still fails, Claude Code retries it as a stream instead of re-sending it non-streaming. The non-streaming retry is capped per attempt and re-reads the whole prompt each time; on the CPU, Claude Code re-sent it about every 6 minutes in testing.
+- `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`: Claude Code 2.1.340 floors the window at 100k, so a 64K window alone no longer moves its compaction point. `krull-claude` keeps the window at the floor (or the real window, if larger) and sets the percentage so Claude Code compacts at or just below `KRULL_COMPACT_LIMIT`: about 48.8K tokens on the 64K CPU window, against the proxy's 49,152.
+
+The three stream variables (`CLAUDE_STREAM_IDLE_TIMEOUT_MS`, `API_FORCE_IDLE_TIMEOUT`, `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK`) come from the Claude Code 2.1.340 binary's own messages, not from published documentation, so a later Claude Code release may rename or drop them.
 
 <details>
 <summary>Manual alternative (without krull-claude)</summary>
@@ -566,7 +583,7 @@ Everything lives in local directories. Not Docker volumes. Not ephemeral storage
 
 The GPU is used by Strata, which runs on the host and talks to the host's own driver; it does not need GPU passthrough into Docker. Which GPUs qualify, and which pack each gets, is in [How the engine is picked](#how-the-engine-is-picked). `nvidia-container-toolkit` and `docker-compose.gpu.yml` only matter for the legacy Ollama container.
 
-Without a supported GPU, llama.cpp runs the model on the CPU. It works, but the first turn of each session takes 20 to 35 minutes ([CPU performance](#cpu-performance-measured)).
+Without a supported GPU, llama.cpp runs the model on the CPU. It works, but the first turn of each session spends about 20 to 25 minutes reading the opening prompt ([CPU performance](#cpu-performance-measured)).
 
 ### Running on a ROG Z13 (Halogen)
 
@@ -632,7 +649,7 @@ Two ways to the BF16 result, both ending in `data/heretic/work/<name>-bf16/`:
 
 **Model not responding:** Install the model first: `./krull install-model`, then `./krull start`. On the CPU, check `docker logs krull-llm`; `/health` answers 503 for about 30 s while the model loads. On Strata, check that `strata launch --status` shows it running.
 
-**First reply takes 20+ minutes:** Expected on the CPU engine. The first turn reads Claude Code's whole opening prompt (~20.8K tokens) at 10 to 14 tokens/s; later turns reuse the prompt cache. If it gives up early, check that `.env` has `UPSTREAM_TIMEOUT_SECONDS=3600` (re-run `scripts/detect-backend.sh --write`).
+**First reply takes 20+ minutes:** Expected on the CPU engine. The first turn reads the client's whole opening prompt (12K to 13K tokens in the December 2026 runs) in about 20 to 25 minutes; later turns reuse the prompt cache. If it gives up early, check that `.env` has `UPSTREAM_TIMEOUT_SECONDS=3600` (re-run `scripts/detect-backend.sh --write`).
 
 **Claude Code can't connect:** Check that LiteLLM is running (`docker logs krull-litellm`) and that your model name in `litellm/config.yaml` matches what Claude Code expects. Use `ANTHROPIC_AUTH_TOKEN` (not `ANTHROPIC_API_KEY`) to skip the login screen.
 

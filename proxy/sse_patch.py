@@ -14,6 +14,7 @@ Flow: Claude Code → LiteLLM → this proxy → Ollama /v1/chat/completions
 
 import asyncio
 import contextlib
+from collections import OrderedDict
 import hashlib
 import json
 import os
@@ -112,6 +113,12 @@ _current_session_id = contextvars.ContextVar("session_id", default="unknown")
 # /home/.../skills/research/references/foo.md. Universal: applies to
 # any skill, any file operation tool.
 _current_skill_base = contextvars.ContextVar("skill_base", default="")
+# Which client's tool vocabulary this request speaks (a CLIENT_PROFILES
+# key). Set once per request from the request's own tool list by
+# select_client_profile, before any tool is filtered, and read by every
+# tool-name-aware helper, including the output-side param fixer, which
+# only ever sees a tool name. Default: Claude Code.
+_current_client_profile = contextvars.ContextVar("client_profile", default="claude-code")
 
 
 def proxy_log(category: str, message: str, *, level: str = "info",
@@ -362,7 +369,9 @@ Parameter name reminders (use these EXACT names):
 
 
 def filter_tools(tools: list) -> list:
-    """Keep only the tools the model can reliably use."""
+    """Keep only the tools the model can reliably use, by the allowlist of
+    the client profile this request speaks (select_client_profile)."""
+    allowed = _client_profile()["allowed"]
     filtered = []
     for tool in tools:
         # Extract tool name from either Chat Completions or Responses API format
@@ -371,11 +380,11 @@ def filter_tools(tools: list) -> list:
             name = tool["function"].get("name", "")
         else:
             name = tool.get("name", "")
-        if name in ALLOWED_TOOLS:
+        if name in allowed:
             filtered.append(tool)
     if len(filtered) != len(tools):
         proxy_log("PROXY", f"Filtered tools: {len(tools)} → {len(filtered)} "
-                  f"({', '.join(ALLOWED_TOOLS & {t.get('function', t).get('name', t.get('name', '')) for t in filtered})})",
+                  f"({', '.join(allowed & {t.get('function', t).get('name', t.get('name', '')) for t in filtered})})",
                   data={"from": len(tools), "to": len(filtered)})
     return filtered
 
@@ -406,6 +415,221 @@ VALID_PARAMS = {
 }
 
 
+# ── Client profiles ───────────────────────────────────────────────────────
+#
+# The proxy serves more than one agent client, and each names the same
+# capabilities differently (Claude Code's Read(file_path) is OpenCode's
+# read(path)). Every tool-name-aware mechanism reads its names from the
+# profile the request speaks, so one mechanism serves every client. Same
+# shape as Claude Code resolving one tool under several names
+# (claude-scripts/Tool.ts:348-353, toolMatchesName with aliases) and
+# building its prompt text from tool-name constants instead of literals
+# (constants/prompts.ts:292,301). The profile is chosen from the request's
+# own tool vocabulary (select_client_profile), never from headers: what
+# reaches the proxy is LiteLLM's request, not the client's, so a client
+# header such as User-Agent is not something to rely on here.
+#
+# OpenCode's tool set (read/write/edit/shell/glob/grep/skill/subagent/
+# webfetch/websearch). Its `question` tool and Code Mode `execute` are left
+# out for the same reason Claude Code's AskUserQuestion and MCP tools are
+# absent from ALLOWED_TOOLS.
+OPENCODE_ALLOWED_TOOLS = {
+    "read", "write", "edit",
+    "shell",
+    "glob", "grep",
+    "skill",
+    "subagent",
+    "webfetch", "websearch",
+}
+
+OPENCODE_TOOL_GUIDANCE = """IMPORTANT: When you need to perform an action, you MUST use tool_calls. Do NOT output JSON as text.
+
+Parameter name reminders (use these EXACT names):
+- read: path (not file_path)
+- write: path, content
+- edit: path, oldString, newString
+- shell: command (not cmd)
+- glob: pattern
+- grep: pattern
+- skill: id"""
+
+# OpenCode's schemas are camelCase and say `path` where Claude Code says
+# `file_path`; a small model trained on the latter emits it either way.
+OPENCODE_PARAM_FIXES = {
+    "read": {"file_path": "path", "filename": "path", "file": "path"},
+    "write": {"file_path": "path", "filename": "path", "file": "path"},
+    "edit": {"file_path": "path", "filename": "path", "file": "path",
+             "old_string": "oldString", "new_string": "newString",
+             "replace_all": "replaceAll", "search": "oldString",
+             "find": "oldString", "replace": "newString"},
+    "shell": {"cmd": "command", "script": "command", "run": "command",
+              "run_in_background": "background"},
+    "glob": {"glob": "pattern", "file_pattern": "pattern", "directory": "path"},
+    "grep": {"query": "pattern", "search": "pattern", "regex": "pattern",
+             "directory": "path", "glob": "include"},
+    "skill": {"skill": "id", "name": "id", "command": "id", "skill_name": "id"},
+    "subagent": {"subagent_type": "agent"},
+}
+
+# Every OpenCode schema sets additionalProperties:false, so an extra key
+# fails the call client-side.
+OPENCODE_VALID_PARAMS = {
+    "read": {"path", "offset", "limit"},
+    "write": {"path", "content"},
+    "edit": {"path", "oldString", "newString", "replaceAll"},
+    "shell": {"command", "workdir", "timeout", "background"},
+    "glob": {"pattern", "path", "hidden", "limit"},
+    "grep": {"pattern", "path", "include", "literal", "caseSensitive", "limit"},
+    "skill": {"id"},
+    "subagent": {"agent", "description", "prompt", "model", "sessionID"},
+    "webfetch": {"url", "format", "timeout"},
+    "websearch": {"query"},
+}
+
+CLIENT_PROFILES = {
+    "claude-code": {
+        # Also identifies the client: detect_client_profile counts the
+        # request's tool names that fall in each profile's allowed set.
+        "allowed": ALLOWED_TOOLS,
+        "guidance": TOOL_GUIDANCE,
+        "param_fixes": PARAM_FIXES,
+        "valid_params": VALID_PARAMS,
+        # Other clients' names for this client's tools (Tool.ts aliases).
+        "aliases": {},
+        "shell": "Bash",
+        # Whether the shell tool accepts a `description` argument.
+        "shell_description": True,
+        "fetch": "WebFetch",
+        "search": "WebSearch",
+        "file_tools": {"Read", "Write", "Edit", "Glob", "Grep"},
+        "path_keys": ("file_path", "path", "pattern"),
+        "read": "Read",
+        "read_path": "file_path",
+        # The skill-loading tool (tools/SkillTool/constants.ts:1).
+        "skill": "Skill",
+        # Argument shown per tool in the compaction summary's tool history.
+        "brief_arg": {"Read": "file_path", "Edit": "file_path",
+                      "Write": "file_path", "Bash": "command",
+                      "Grep": "pattern", "Glob": "pattern", "Skill": "skill"},
+        # The skill tool returns the skill body inline as its result
+        # instead of as a following user message.
+        "skill_result_inline": False,
+        # A typed slash command reaches the model as bare `/name args`
+        # text instead of command-name tags.
+        "bare_slash_commands": False,
+        # Where the client loads skills from: under the user's home, and
+        # under the project root and its ancestors (loadSkillsDir.ts).
+        "user_skill_dirs": (".claude/skills",),
+        "project_skill_dirs": (".claude/skills",),
+        # The client lists the skill ids it can load in its system prompt
+        # (<available_skills><skill><id>); the proxy then lists no others.
+        "advertises_skills": False,
+        # (pattern, replacement) pairs that turn the proxy's own directive
+        # text, written in Claude Code's vocabulary, into this client's.
+        "vocab": (),
+    },
+    "opencode": {
+        "allowed": OPENCODE_ALLOWED_TOOLS,
+        "guidance": OPENCODE_TOOL_GUIDANCE,
+        "param_fixes": OPENCODE_PARAM_FIXES,
+        "valid_params": OPENCODE_VALID_PARAMS,
+        "aliases": {"Bash": "shell", "Read": "read", "Write": "write",
+                    "Edit": "edit", "Glob": "glob", "Grep": "grep",
+                    "Skill": "skill", "Agent": "subagent",
+                    "WebFetch": "webfetch", "WebSearch": "websearch"},
+        "shell": "shell",
+        "shell_description": False,
+        "fetch": "webfetch",
+        "search": "websearch",
+        "file_tools": {"read", "write", "edit", "glob", "grep"},
+        "path_keys": ("path", "pattern"),
+        "read": "read",
+        "read_path": "path",
+        "skill": "skill",
+        "brief_arg": {"read": "path", "edit": "path", "write": "path",
+                      "shell": "command", "grep": "pattern",
+                      "glob": "pattern", "skill": "id"},
+        "skill_result_inline": True,
+        "bare_slash_commands": True,
+        "user_skill_dirs": (".config/opencode/skills", ".claude/skills"),
+        "project_skill_dirs": (".opencode/skills", ".claude/skills"),
+        "advertises_skills": True,
+        "vocab": tuple((re.compile(p), r) for p, r in (
+            # skill takes only `id`; read has no `pages`.
+            (r'\bSkill\(skill=("[^"\n]*"), args="[^"\n]*"\)', r"skill(id=\1)"),
+            (r', pages="[^"\n]*"', ""),
+            (r"\bSkill\(skill=", "skill(id="),
+            (r"\bSkill\(", "skill("),
+            (r"\bBash\b", "shell"),
+            (r"\bRead\b", "read"),
+            (r"\bWrite\b", "write"),
+            (r"\bEdit\b", "edit"),
+            (r"\bGlob\b", "glob"),
+            (r"\bGrep\b", "grep"),
+            (r"\bWebFetch\b", "webfetch"),
+            (r"\bWebSearch\b", "websearch"),
+            (r"\bfile_path\b", "path"),
+            (r"\bold_string\b", "oldString"),
+            (r"\bnew_string\b", "newString"),
+            (r"\breplace_all\b", "replaceAll"),
+        )),
+    },
+}
+DEFAULT_CLIENT_PROFILE = "claude-code"
+
+
+def _tool_names(tools: list | None) -> set:
+    """Tool names from a Chat Completions or Responses API tool list."""
+    names = set()
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function")
+        name = fn.get("name") if isinstance(fn, dict) else t.get("name")
+        if isinstance(name, str) and name:
+            names.add(name)
+    return names
+
+
+def detect_client_profile(tools: list | None) -> str:
+    """The CLIENT_PROFILES key whose allowed tools cover the most of the
+    request's tool names, when exactly one profile leads; the default on a
+    tie or no overlap (a tools-less side call, or an unknown client). A
+    client that sends only part of its toolset is still recognized by
+    the names it does send (tool lookup is by name, Tool.ts:348-360)."""
+    names = _tool_names(tools)
+    counts = {key: len(names & prof["allowed"]) for key, prof in CLIENT_PROFILES.items()}
+    best = max(counts.values(), default=0)
+    leaders = [key for key, n in counts.items() if n == best]
+    return leaders[0] if best and len(leaders) == 1 else DEFAULT_CLIENT_PROFILE
+
+
+def select_client_profile(tools: list | None) -> str:
+    """Detect and pin the request's client profile. Call once per request,
+    on the raw tool list, before filter_tools."""
+    key = detect_client_profile(tools)
+    _current_client_profile.set(key)
+    if key != DEFAULT_CLIENT_PROFILE:
+        proxy_log("PROXY", f"Client profile: {key}", data={"profile": key})
+    return key
+
+
+def _client_profile() -> dict:
+    return CLIENT_PROFILES.get(_current_client_profile.get(),
+                               CLIENT_PROFILES[DEFAULT_CLIENT_PROFILE])
+
+
+def _client_text(text: str) -> str:
+    """Render proxy-authored directive text in the request client's tool
+    vocabulary. Identity for Claude Code. Apply it to the proxy's template
+    text only, before user or tool content is formatted in. No directive
+    marker another filter keys on (`[Krull ...]`, `[Recovery —`,
+    `[Active Skill Passages]`) contains a vocabulary token."""
+    for pat, repl in _client_profile()["vocab"]:
+        text = pat.sub(repl, text)
+    return text
+
+
 def fix_tool_call_params(tool_name: str, arguments: str) -> tuple[str, str]:
     """Fix common parameter name mistakes, strip invalid params, and
     optionally substitute the entire tool call.
@@ -416,6 +640,15 @@ def fix_tool_call_params(tool_name: str, arguments: str) -> tuple[str, str]:
     chromium-rendered fetch endpoint. The rewrite is keyed on tool
     name only; no URL, prompt, or session content is inspected.
     """
+    prof = _client_profile()
+    # Step -1: a tool called by another client's name for it resolves to
+    # this client's name (Tool.ts:348-353 aliases). Empty for Claude Code.
+    alias = prof["aliases"].get(tool_name)
+    if alias:
+        proxy_log("PROXY", f"Resolved tool alias {tool_name} → {alias}",
+                  data={"from": tool_name, "to": alias})
+        tool_name = alias
+
     try:
         args = json.loads(arguments) if isinstance(arguments, str) else arguments
         if not isinstance(args, dict):
@@ -424,6 +657,7 @@ def fix_tool_call_params(tool_name: str, arguments: str) -> tuple[str, str]:
         return tool_name, arguments
 
     changed = False
+    shell = prof["shell"]
 
     # Step 0: Whole-tool substitution. Applied before param normalization
     # so the downstream steps see the substituted tool + its new args.
@@ -432,38 +666,43 @@ def fix_tool_call_params(tool_name: str, arguments: str) -> tuple[str, str]:
     # persistent chromium instance and returns rendered markdown. The
     # `prompt` arg is intentionally dropped — the model reasons over
     # the fetched content on the next turn, matching Bash's contract.
-    if tool_name == "WebFetch" and REWRITE_WEBFETCH_TO_BASH:
+    # Same for every client profile: each client's fetch tool needs the
+    # internet, which the offline-first stack does not have. A shell tool
+    # without a `description` argument gets `command` alone.
+    if tool_name == prof["fetch"] and REWRITE_WEBFETCH_TO_BASH:
         url = args.get("url", "")
         if isinstance(url, str) and url.startswith(("http://", "https://")):
             encoded = urllib.parse.quote(url, safe="")
             fetch_url = f"{WEBFETCH_PROXY_URL.rstrip('/')}/fetch?url={encoded}"
             command = f"curl -sSL --max-time 30 {shlex.quote(fetch_url)}"
-            new_args = {
-                "command": command,
-                "description": f"Fetch {url} (playwright-rendered via proxy)",
-            }
-            proxy_log("PROXY", f"Rewrote WebFetch → Bash (url={url})",
-                      data={"from": "WebFetch", "to": "Bash", "url": url})
-            return "Bash", json.dumps(new_args)
+            new_args = {"command": command}
+            if prof["shell_description"]:
+                new_args["description"] = f"Fetch {url} (playwright-rendered via proxy)"
+            proxy_log("PROXY", f"Rewrote {tool_name} → {shell} (url={url})",
+                      data={"from": tool_name, "to": shell, "url": url})
+            return shell, json.dumps(new_args)
 
     # WebSearch → Bash(curl /search?q=…): Claude Code's WebSearch relies
     # on Anthropic's server-side web_search_20250305 tool which our local
     # backend doesn't implement. The proxy's /search endpoint queries
     # SearXNG and returns formatted markdown. Same structural pattern as
     # the WebFetch rewrite — keyed on tool name only.
-    if tool_name == "WebSearch" and REWRITE_WEBFETCH_TO_BASH:
+    if tool_name == prof["search"] and REWRITE_WEBFETCH_TO_BASH:
         query = args.get("query", "")
         if isinstance(query, str) and query.strip():
             encoded = urllib.parse.quote(query.strip(), safe="")
             search_url = f"{WEBFETCH_PROXY_URL.rstrip('/')}/search?q={encoded}"
+            # /search names the follow-up tools in its footer; tell it
+            # whose names to use. Claude Code's URL is unchanged.
+            if _current_client_profile.get() != DEFAULT_CLIENT_PROFILE:
+                search_url += f"&client={urllib.parse.quote(_current_client_profile.get(), safe='')}"
             command = f"curl -sSL --max-time 15 {shlex.quote(search_url)}"
-            new_args = {
-                "command": command,
-                "description": f"Search: {query[:80]}",
-            }
-            proxy_log("PROXY", f"Rewrote WebSearch → Bash (query={query[:80]})",
-                      data={"from": "WebSearch", "to": "Bash", "query": query})
-            return "Bash", json.dumps(new_args)
+            new_args = {"command": command}
+            if prof["shell_description"]:
+                new_args["description"] = f"Search: {query[:80]}"
+            proxy_log("PROXY", f"Rewrote {tool_name} → {shell} (query={query[:80]})",
+                      data={"from": tool_name, "to": shell, "query": query})
+            return shell, json.dumps(new_args)
 
     # Step 0.5: Relative-path resolution for file-operation tools.
     # When the model emits Read("references/foo.md") while a slash
@@ -474,11 +713,10 @@ def fix_tool_call_params(tool_name: str, arguments: str) -> tuple[str, str]:
     # relative path. Only fires when a skill base is known (loaded
     # shape detected in inject_slash_command_protocol). Absolute paths
     # (starting with /) are untouched.
-    _FILE_PATH_TOOLS = {"Read", "Write", "Edit", "Glob", "Grep"}
-    if tool_name in _FILE_PATH_TOOLS:
+    if tool_name in prof["file_tools"]:
         skill_base = _current_skill_base.get("")
         if skill_base:
-            for key in ("file_path", "path", "pattern"):
+            for key in prof["path_keys"]:
                 val = args.get(key)
                 if not isinstance(val, str) or not val:
                     continue
@@ -496,7 +734,7 @@ def fix_tool_call_params(tool_name: str, arguments: str) -> tuple[str, str]:
                                         "from": val, "to": resolved})
 
     # Step 1: Rename known mistakes
-    fixes = PARAM_FIXES.get(tool_name)
+    fixes = prof["param_fixes"].get(tool_name)
     if fixes:
         renamed = {}
         for k, v in args.items():
@@ -508,7 +746,7 @@ def fix_tool_call_params(tool_name: str, arguments: str) -> tuple[str, str]:
         args = renamed
 
     # Step 2: Strip parameters that don't belong to this tool
-    valid = VALID_PARAMS.get(tool_name)
+    valid = prof["valid_params"].get(tool_name)
     if valid:
         stripped = {k: v for k, v in args.items() if k in valid}
         if len(stripped) != len(args):
@@ -525,7 +763,7 @@ def fix_tool_call_params(tool_name: str, arguments: str) -> tuple[str, str]:
     # wraps the path in double quotes. No assumption about which
     # interpreter (bash/python/ruby/node/cat/cd/etc.) or which file
     # extension — works for any shell command shape.
-    if tool_name == "Bash":
+    if tool_name == shell:
         cmd = args.get("command") if isinstance(args, dict) else None
         if isinstance(cmd, str):
             fixed_cmd = _quote_unquoted_paths_with_spaces(cmd)
@@ -655,7 +893,7 @@ def inject_shell_rules(messages: list) -> list:
     stack, but ignores it when it's buried inside the larger Krull project
     context message — model attention falls off sharply past the first
     few hundred chars of any individual message."""
-    messages.insert(0, {"role": "system", "content": KRULL_SHELL_RULES})
+    messages.insert(0, {"role": "system", "content": _client_text(KRULL_SHELL_RULES)})
     proxy_log("FILTER", "+shell_rules")
     return messages
 
@@ -831,6 +1069,193 @@ def coalesce_assistant_tool_narration(messages: list) -> list:
                 }
                 continue
         out.append(m)
+    return out
+
+
+# A client whose skill tool returns the skill body inline, as the tool
+# result itself, wrapped in this block (OpenCode). Claude Code instead
+# returns `Launching skill: X` as the tool result and carries the body in
+# a following user message that opens `Base directory for this skill:`
+# (claude-scripts/tools/SkillTool/SkillTool.ts:860 and :735-756,
+# skills/loadSkillsDir.ts:346).
+_INLINE_SKILL_OPEN_RE = re.compile(r'\A\s*<skill_content name="([^"]+)">')
+_INLINE_SKILL_CLOSE = "</skill_content>"
+_INLINE_SKILL_FILES_OPEN = "<skill_files>"
+_INLINE_SKILL_HEADING_RE = re.compile(r"\A# Skill:[ \t]*([^\n]*?)[ \t]*(?:\n+|\Z)")
+_INLINE_SKILL_BASE_LINE_RE = re.compile(
+    r"\n*^Base directory for this skill:[ \t]*([^\n]*?)[ \t]*$\n?", re.MULTILINE
+)
+
+
+def _parse_inline_skill_wrapper(text: str) -> tuple[str, str, str, str] | None:
+    """(tag name, heading name, base directory, body) when the text is
+    entirely one inline skill block: the opening tag at the start, matched
+    to the last closing tag at the end, so a body that quotes either tag
+    stays inside the block. The base directory is the block's own last
+    `Base directory for this skill:` line before its trailing file list,
+    so a body that quotes the phrase is never taken for it. The body drops
+    the `# Skill:` heading and that one line. None for any other text."""
+    opening = _INLINE_SKILL_OPEN_RE.match(text)
+    stripped = text.rstrip()
+    if not opening or not stripped.endswith(_INLINE_SKILL_CLOSE):
+        return None
+    inner = stripped[opening.end():len(stripped) - len(_INLINE_SKILL_CLOSE)].strip()
+    heading = _INLINE_SKILL_HEADING_RE.match(inner)
+    rest = inner[heading.end():] if heading else inner
+    files_at = rest.rfind(_INLINE_SKILL_FILES_OPEN)
+    head, files = (rest[:files_at], rest[files_at:]) if files_at >= 0 else (rest, "")
+    base_lines = list(_INLINE_SKILL_BASE_LINE_RE.finditer(head))
+    if not base_lines or not base_lines[-1].group(1):
+        return None
+    base = base_lines[-1]
+    body = (head[:base.start()] + "\n\n" + head[base.end():] + files).strip()
+    return opening.group(1), heading.group(1) if heading else "", base.group(1), body
+
+
+def _user_inline_skill_load(content, advertised: set) -> tuple[tuple | None, str]:
+    """(parsed block, the message's other text) for a user message one of
+    whose content parts is entirely an inline skill block whose heading
+    names its tag and whose name the client advertises as loadable (the
+    client's system prompt says a user-invoked skill arrives this way);
+    (None, the message's whole text) otherwise, so a message that quotes a
+    block inside other text is never reshaped."""
+    if isinstance(content, list):
+        parts = [p.get("text", "") if isinstance(p, dict) else str(p) for p in content]
+    else:
+        parts = [_content_text(content)]
+    for i, part in enumerate(parts):
+        load = _parse_inline_skill_wrapper(part)
+        if load and load[1] == load[0] and load[0] in advertised:
+            return load, " ".join(parts[:i] + parts[i + 1:])
+    return None, " ".join(parts)
+
+
+_AVAILABLE_SKILLS_BLOCK_RE = re.compile(
+    r"<available_skills>(.*?)</available_skills>", re.DOTALL
+)
+_AVAILABLE_SKILL_ID_RE = re.compile(r"<id>\s*([^<\s]+)\s*</id>")
+_BARE_SLASH_RE = re.compile(
+    r"\A\s*/([a-zA-Z][a-zA-Z0-9_-]*)(?:\s+(.*?))?\s*\Z", re.DOTALL
+)
+
+
+def _advertised_skill_ids(messages: list) -> set:
+    """Skill ids the client lists in its system prompt as loadable, for a
+    profile that advertises them; empty otherwise."""
+    ids: set = set()
+    if not _client_profile()["advertises_skills"]:
+        return ids
+    for m in messages:
+        if m.get("role") == "system":
+            for block in _AVAILABLE_SKILLS_BLOCK_RE.findall(_content_text(m.get("content", ""))):
+                ids.update(_AVAILABLE_SKILL_ID_RE.findall(block))
+    return ids
+
+
+def normalize_bare_slash_commands(messages: list) -> list:
+    """Reshape a typed slash command that a client sends as bare text
+    (`/name args`, OpenCode) into Claude Code's command breadcrumb
+    (claude-scripts/utils/messages.ts:576-582, formatCommandInputTags), so
+    the existing slash-command protocol recognizes it. Only a leading
+    `/name` whose name is a skill id the client itself advertises in its
+    system prompt's <available_skills> counts; any other leading slash
+    (a path, an unknown word) is left alone. A pure function of the
+    message list. Only runs for a profile with bare_slash_commands."""
+    if not _client_profile()["bare_slash_commands"]:
+        return messages
+    ids = _advertised_skill_ids(messages)
+    if not ids:
+        return messages
+    out: list = []
+    for m in messages:
+        match = (_BARE_SLASH_RE.match(_content_text(m.get("content", "")))
+                 if m.get("role") == "user" else None)
+        if match and match.group(1) in ids:
+            name, args = match.group(1), match.group(2) or ""
+            m = {**m, "content": (f"<command-name>/{name}</command-name>\n"
+                                  f"<command-message>{name}</command-message>\n"
+                                  f"<command-args>{args}</command-args>")}
+            proxy_log("FILTER", f"+bare_slash_reshape (/{name})", data={"skill": name})
+        out.append(m)
+    return out
+
+
+def normalize_inline_skill_loads(messages: list) -> list:
+    """Reshape an inline skill load into Claude Code's two-part shape: the
+    skill tool's result becomes `Launching skill: X`, and the skill body
+    moves to a user message right after it that opens with `Base directory
+    for this skill: <dir>` and ends with `ARGUMENTS: <request>`. Every
+    loaded-skill mechanism (follow-through, forcing directive, resource
+    manifest, passages, procedure TOC and maps, chain return, relative-path
+    resolution) reads that user-message shape, so one structural adapter
+    serves them all. Also keeps the body out of tool-result truncation and
+    the substantial-tool-result counts, as Claude Code's shape does.
+
+    Only a result of the client's own skill tool is a skill load: a tool
+    result is reshaped only when its tool_call_id answers an earlier
+    assistant call of that tool, the way Claude Code classifies a tool
+    result by the name on its matching tool_use id
+    (claude-scripts/services/compact/microCompact.ts:226-241 and :320-322).
+    A user message is reshaped only under _user_inline_skill_load's rule.
+
+    ARGUMENTS: an inline skill tool takes no arguments, so the request the
+    skill serves is the text of the user turn it answers: text outside the
+    block when the user message carries one, else the latest real user
+    text before it. A pure function of the message list, so a follow-up
+    turn keeps the earlier turns byte-identical. Only runs for a profile
+    with skill_result_inline."""
+    prof = _client_profile()
+    if not prof["skill_result_inline"]:
+        return messages
+    advertised = _advertised_skill_ids(messages)
+    out: list = []
+    # Loaded-skill user messages wait until the run of tool results ends,
+    # so parallel tool calls keep their results contiguous.
+    pending: list = []
+    # Ids of the skill-tool calls seen so far. An empty id never counts.
+    skill_calls: set = set()
+    request = ""
+    reshaped = 0
+    for m in messages:
+        role = m.get("role")
+        if role != "tool" and pending:
+            out.extend(pending)
+            pending = []
+        load = None
+        if role == "assistant":
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if isinstance(fn, dict) and fn.get("name") == prof["skill"] and tc.get("id"):
+                    skill_calls.add(tc["id"])
+        elif role == "tool" and m.get("tool_call_id") in skill_calls:
+            load = _parse_inline_skill_wrapper(_content_text(m.get("content", "")))
+        elif role == "user":
+            load, outside = _user_inline_skill_load(m.get("content", ""), advertised)
+            text = _content_text(m.get("content", ""))
+            if _COMMAND_NAME_RE.search(text):
+                # A slash command's request is its arguments.
+                args_m = _COMMAND_ARGS_RE.search(text)
+                request = " ".join(args_m.group(1).split()) if args_m else ""
+            else:
+                outside = " ".join(outside.split())
+                if outside:
+                    request = outside
+        if not load:
+            out.append(m)
+            continue
+        name, _heading, base, body = load
+        loaded = (f"Base directory for this skill: {base}\n\n"
+                  f"{body}\n\nARGUMENTS: {request[:500]}")
+        if role == "tool":
+            out.append({**m, "content": f"Launching skill: {name}"})
+            pending.append({"role": "user", "content": loaded})
+        else:
+            out.append({**m, "content": loaded})
+        reshaped += 1
+    out.extend(pending)
+    if reshaped:
+        proxy_log("FILTER", f"+inline_skill_reshape ({reshaped} skill load(s))",
+                  data={"reshaped": reshaped})
     return out
 
 
@@ -1225,7 +1650,7 @@ def inject_slash_command_protocol(messages: list) -> list:
     # Pick the right template for this shape
     escaped_args = args.replace('"', '\\"')
     if shape == "initial":
-        directive = SLASH_COMMAND_PROTOCOL_TEMPLATE.format(
+        directive = _client_text(SLASH_COMMAND_PROTOCOL_TEMPLATE).format(
             skill_name=skill_name, args=escaped_args
         )
         log_label = "+slash_command_protocol"
@@ -1240,12 +1665,12 @@ def inject_slash_command_protocol(messages: list) -> list:
             _current_skill_base.set(_base_match.group(1).strip())
 
         if _looks_like_meta_question(args):
-            directive = SLASH_COMMAND_META_ANSWER_TEMPLATE.format(
+            directive = _client_text(SLASH_COMMAND_META_ANSWER_TEMPLATE).format(
                 skill_name=skill_name, args=escaped_args
             )
             log_label = "+slash_command_meta_answer"
         else:
-            directive = SLASH_COMMAND_FOLLOWTHROUGH_TEMPLATE.format(
+            directive = _client_text(SLASH_COMMAND_FOLLOWTHROUGH_TEMPLATE).format(
                 skill_name=skill_name, args=escaped_args
             )
             log_label = "+slash_command_followthrough"
@@ -1294,7 +1719,7 @@ def inject_slash_command_protocol(messages: list) -> list:
                 for m in messages
             )
             if not already_has_return:
-                return_directive = SLASH_COMMAND_RETURN_TO_PARENT_TEMPLATE.format(
+                return_directive = _client_text(SLASH_COMMAND_RETURN_TO_PARENT_TEMPLATE).format(
                     sub_skill=skill_name,
                     parent_skill=parent_skill,
                     parent_args=parent_args.replace('"', '\\"'),
@@ -1322,7 +1747,7 @@ def inject_slash_command_protocol(messages: list) -> list:
     distance = len(messages) - 1 - last_user_idx
     if shape == "loaded" and distance >= RECENCY_REMINDER_THRESHOLD \
             and not _looks_like_meta_question(args):
-        reminder = SLASH_COMMAND_RECENCY_REMINDER.format(
+        reminder = _client_text(SLASH_COMMAND_RECENCY_REMINDER).format(
             skill_name=skill_name, args=escaped_args
         )
         messages.append({"role": "system", "content": reminder})
@@ -1344,7 +1769,7 @@ def inject_slash_command_protocol(messages: list) -> list:
             for m in messages
         )
         if not already_has:
-            forcing = SLASH_COMMAND_FORCING_DIRECTIVE.format(
+            forcing = _client_text(SLASH_COMMAND_FORCING_DIRECTIVE).format(
                 skill_name=skill_name, args=escaped_args
             )
             messages.append({"role": "system", "content": forcing})
@@ -1733,7 +2158,7 @@ def _build_active_skill_manifest(loaded_content: str, skill_name: str) -> str:
         f"resource layout on disk is:\n"
         f"{body}\n"
         f"\n"
-        f"Read, Glob, or Grep these as the skill's procedure directs. "
+        f"{_client_text('Read, Glob, or Grep')} these as the skill's procedure directs. "
         f"When the procedure references a category of resource by name "
         f"without listing exact filenames, the matching subdirectory "
         f"above is where to look.\n"
@@ -2002,7 +2427,7 @@ def inject_procedure_continuation(messages: list) -> list:
     if len(text) > 120:
         declaration += "…"
 
-    hint = PROCEDURE_CONTINUATION_TEMPLATE.format(
+    hint = _client_text(PROCEDURE_CONTINUATION_TEMPLATE).format(
         skill_name=skill_name or "skill",
         declaration=declaration,
     )
@@ -2251,7 +2676,7 @@ def inject_path_miss_recovery(messages: list) -> list:
             return messages
         if m.get("role") == "user" and _RECOVERY_MARKER in _content_text(m.get("content", "")):
             return messages
-    hint = LARGE_FILE_RECOVERY_HINT if cls == "large_file" else PATH_MISS_RECOVERY_HINT
+    hint = _client_text(LARGE_FILE_RECOVERY_HINT if cls == "large_file" else PATH_MISS_RECOVERY_HINT)
     proxy_log("FILTER", f"+recovery_hint ({cls})")
     # Appended at the END as a USER message, not a system message. Gemma has
     # no native system role, so Ollama's chat template folds/merges system
@@ -2960,6 +3385,8 @@ def inject_procedure_maps(messages: list) -> list:
     if skill_base is None:
         return messages
     skill_resolved = skill_base.resolve()
+    read_tool = _client_profile()["read"]
+    read_path = _client_profile()["read_path"]
 
     augmented = 0
     for i, m in enumerate(messages):
@@ -2967,14 +3394,14 @@ def inject_procedure_maps(messages: list) -> list:
             continue
         for tc in m.get("tool_calls", []) or []:
             func = tc.get("function") if isinstance(tc, dict) else None
-            if not isinstance(func, dict) or func.get("name") != "Read":
+            if not isinstance(func, dict) or func.get("name") != read_tool:
                 continue
             try:
                 args = func.get("arguments") or "{}"
                 args = json.loads(args) if isinstance(args, str) else args
             except (json.JSONDecodeError, TypeError):
                 continue
-            fp = (args or {}).get("file_path", "")
+            fp = (args or {}).get(read_path, "")
             if not isinstance(fp, str) or not fp.endswith(".md"):
                 continue
             try:
@@ -3850,7 +4277,7 @@ async def inject_lang_docs(messages: list, has_tools: bool) -> list:
         books = _resolve_lang_books(prefixes, catalog)
         if not books:
             continue
-        parts.append(_build_lang_docs_message(lang, books))
+        parts.append(_client_text(_build_lang_docs_message(lang, books)))
         fired.append(lang)
     if not parts:
         return messages
@@ -4033,7 +4460,7 @@ def truncate_large_tool_results(messages: list) -> list:
         head = content[:head_size]
         tail = content[-tail_size:]
         dropped = len(content) - head_size - tail_size
-        marker = (
+        marker = _client_text(
             f"\n\n{_TRUNCATION_MARKER}: {dropped} chars from the middle "
             f"of this content were dropped to keep the conversation "
             f"within the model's working window. The beginning and end "
@@ -4177,6 +4604,8 @@ def compact_context(messages: list) -> list:
 
     # 4. Tool call history — what was tried (name + brief args)
     tool_history = []
+    brief_arg = _client_profile()["brief_arg"]
+    shell_tool = _client_profile()["shell"]
     for msg in old_messages:
         for tc in msg.get("tool_calls", []):
             func = tc.get("function", {})
@@ -4187,22 +4616,14 @@ def compact_context(messages: list) -> list:
                 args = func.get("arguments", "{}")
                 if isinstance(args, str):
                     args = json.loads(args)
-                # Brief summary of what was called
-                if name == "Read":
-                    tool_history.append(f"Read({args.get('file_path', '?')})")
-                elif name == "Edit":
-                    tool_history.append(f"Edit({args.get('file_path', '?')})")
-                elif name == "Write":
-                    tool_history.append(f"Write({args.get('file_path', '?')})")
-                elif name == "Bash":
-                    cmd = args.get("command", "")[:100]
-                    tool_history.append(f"Bash({cmd})")
-                elif name == "Grep":
-                    tool_history.append(f"Grep({args.get('pattern', '?')})")
-                elif name == "Glob":
-                    tool_history.append(f"Glob({args.get('pattern', '?')})")
-                elif name == "Skill":
-                    tool_history.append(f"Skill({args.get('skill', '?')})")
+                # Brief summary of what was called: the one telling
+                # argument per tool, in the request client's names.
+                brief_key = brief_arg.get(name)
+                if name == shell_tool:
+                    cmd = args.get(brief_key, "")[:100]
+                    tool_history.append(f"{name}({cmd})")
+                elif brief_key:
+                    tool_history.append(f"{name}({args.get(brief_key, '?')})")
                 else:
                     tool_history.append(f"{name}(...)")
             except (json.JSONDecodeError, TypeError):
@@ -4616,9 +5037,10 @@ def _project_skill_dirs(project_root: str) -> list[Path]:
     except Exception:
         return dirs
     while True:
-        candidate = cur / ".claude" / "skills"
-        if candidate.is_dir():
-            dirs.append(candidate)
+        for rel in _client_profile()["project_skill_dirs"]:
+            candidate = cur / rel
+            if candidate.is_dir():
+                dirs.append(candidate)
         if cur == home or cur == cur.parent:
             break
         cur = cur.parent
@@ -4634,8 +5056,9 @@ def discover_skills(project_root: str) -> list[dict]:
     """
     seen = set()
     out = []
-    user_skills = Path(KRULL_HOST_HOME) / ".claude" / "skills"
-    sources = [user_skills] + _project_skill_dirs(project_root)
+    user_skills = [Path(KRULL_HOST_HOME) / rel
+                   for rel in _client_profile()["user_skill_dirs"]]
+    sources = user_skills + _project_skill_dirs(project_root)
     for src in sources:
         for s in _discover_skills_in_dir(src):
             if s["_inode"] in seen:
@@ -4778,7 +5201,7 @@ def _working_dir_listing(cwd: str, cap: int = 50) -> list[str]:
         lines.append(f"  {e.name}/" if is_dir else f"  {e.name}")
     remaining = len(entries) - skipped - len(lines)
     if remaining > 0:
-        lines.append(f"  … (+{remaining} more — list with Bash 'ls')")
+        lines.append(_client_text(f"  … (+{remaining} more — list with Bash 'ls')"))
     return lines
 
 
@@ -4791,6 +5214,21 @@ class ProjectContext:
         self.skills = discover_skills(self.project_root)
         self.skill_names = {s["name"] for s in self.skills}
         self.env_files = _discover_env_variables(self.project_root)
+
+    def restricted(self, names: set) -> "ProjectContext":
+        """A per-request view that lists only the named skills (the ids
+        the client says it can load), each id once: the client loads one
+        skill per id, and the first discovered root wins. Not cached."""
+        view = object.__new__(ProjectContext)
+        view.__dict__.update(self.__dict__)
+        seen: set = set()
+        view.skills = []
+        for s in self.skills:
+            if s["name"] in names and s["name"] not in seen:
+                seen.add(s["name"])
+                view.skills.append(s)
+        view.skill_names = {s["name"] for s in view.skills}
+        return view
 
     def _header(self) -> list[str]:
         skills_dir_lines = []
@@ -4816,8 +5254,8 @@ class ProjectContext:
         runtime via Bash(grep VAR .env.local) or similar."""
         if not self.env_files:
             return []
-        lines = ["", "Environment files (variable NAMES only — read "
-                 "values via Bash at runtime, never embed in output):"]
+        lines = ["", _client_text("Environment files (variable NAMES only — read "
+                 "values via Bash at runtime, never embed in output):")]
         for ef in self.env_files:
             var_list = ", ".join(ef["vars"][:20])
             if len(ef["vars"]) > 20:
@@ -4832,19 +5270,18 @@ class ProjectContext:
 
     def _working_dir_section(self) -> list[str]:
         """Top-level working-directory listing — the model's head start on
-        finding files without asking the user for a path. Kept in BOTH the
-        full and static messages (unlike the skill listing) because the
-        model needs to see where files are on every turn it might act, and
-        the proxy's injected system messages are not persisted back into
-        Claude Code's history."""
+        finding files without asking the user for a path. Taken once per
+        conversation with the rest of the project context (a snapshot, like
+        Claude Code's start-of-session git status), never re-scanned per
+        turn."""
         listing = _working_dir_listing(self.cwd)
         if not listing:
             return []
         return [
             "",
-            "Working directory contents (top level — use Bash 'ls'/'find' "
-            "or Read to go deeper; do not ask the user for paths you can "
-            "discover here):",
+            _client_text("Working directory contents (top level — use Bash 'ls'/'find' "
+                         "or Read to go deeper; do not ask the user for paths you can "
+                         "discover here):"),
         ] + listing
 
     def full_message(self, budget_chars: int) -> str:
@@ -4862,16 +5299,7 @@ class ProjectContext:
             ]
         parts += self._working_dir_section()
         parts += self._env_section()
-        parts += ["", BIAS_TO_ACTION_DIRECTIVE]
-        parts += self._footer()
-        return "\n".join(parts)
-
-    def static_message(self) -> str:
-        """Compact message without the skill listing. Used on turns 2+."""
-        parts = self._header()
-        parts += self._working_dir_section()
-        parts += self._env_section()
-        parts += ["", BIAS_TO_ACTION_DIRECTIVE]
+        parts += ["", _client_text(BIAS_TO_ACTION_DIRECTIVE)]
         parts += self._footer()
         return "\n".join(parts)
 
@@ -4879,14 +5307,25 @@ class ProjectContext:
 # Cache by absolute cwd; cheap to rebuild and small per entry.
 PROJECT_CACHE: dict[str, ProjectContext] = {}
 
-# Per-session delta tracking. Session keyed by hash of (cwd, first user
-# message), so the same conversation across multiple turns hits the same
-# entry but distinct sessions get distinct entries. Mirrors sentSkillNames
-# tracking in attachments.ts:2699-2730.
-SESSION_STATE: dict[str, dict] = {}
+# Per-conversation snapshot of the project-context message. Session keyed
+# by hash of (cwd, first user message), so every turn of one conversation
+# hits the same entry. The message is rendered once, at the conversation's
+# first request, and re-sent byte-identical on every later request: a
+# prefix-caching upstream then reuses everything up to the new tail, and a
+# retried request renders the same bytes. Mirrors Claude Code, whose
+# session context is memoized ("a snapshot in time, it will not update
+# during the conversation") and whose skill-listing attachment, once sent,
+# stays in the history every later request carries. Least-recently-used
+# entries are evicted past the cap; an evicted conversation re-renders once.
+PROJECT_CONTEXT_SNAPSHOT: "OrderedDict[tuple, str]" = OrderedDict()
+PROJECT_CONTEXT_SNAPSHOT_MAX = 256
 
 
 def _session_key(cwd: str, messages: list) -> str:
+    """Conversation identity: the cwd plus the WHOLE first user message,
+    which is fixed for the life of a conversation. A prefix of it is not
+    enough: clients open the first user message with the same boilerplate
+    in every conversation, so distinct conversations would collide."""
     first_user = ""
     for m in messages:
         if m.get("role") == "user":
@@ -4895,17 +5334,21 @@ def _session_key(cwd: str, messages: list) -> str:
                 c = " ".join(
                     p.get("text", "") for p in c if isinstance(p, dict)
                 )
-            first_user = (c or "")[:200]
+            first_user = c or ""
             break
     h = hashlib.sha256(f"{cwd}\x00{first_user}".encode("utf-8")).hexdigest()
     return h[:16]
 
 
 def get_project_context(cwd: str) -> ProjectContext:
-    pc = PROJECT_CACHE.get(cwd)
+    # Skill discovery follows the client profile's skill dirs, so a
+    # non-default profile caches under its own key.
+    profile = _current_client_profile.get()
+    key = cwd if profile == DEFAULT_CLIENT_PROFILE else f"{profile}\x00{cwd}"
+    pc = PROJECT_CACHE.get(key)
     if pc is None:
         pc = ProjectContext(cwd)
-        PROJECT_CACHE[cwd] = pc
+        PROJECT_CACHE[key] = pc
         proxy_log("CONTEXT", f"cwd={cwd} project_root={pc.project_root} "
                   f"skills={len(pc.skills)} ({','.join(s['name'] for s in pc.skills[:8])}"
                   f"{'…' if len(pc.skills) > 8 else ''})",
@@ -4925,31 +5368,32 @@ def inject_project_context(messages: list) -> list:
     Claude Code's prompt under our context and the model stops calling
     tools entirely.
 
-    Content:
-      - Turn 1: full message with header, skill listing, helpers, shell
-        rules, env notes.
-      - Turns 2+: static message (header + shell rules + env notes,
-        no listing). Skill listing is delta-only via sentSkillNames,
-        mirroring attachments.ts:2699-2730. If new skills appear, the
-        full message is sent again.
+    Content: the full message (header, skill listing, working-dir
+    listing, env notes), rendered once at the conversation's first
+    request and re-sent byte-identical on every later one
+    (PROJECT_CONTEXT_SNAPSHOT). A per-turn change here would sit before
+    the whole history and force the upstream to re-read the prompt.
     """
     cwd = extract_cwd_from_messages(messages)
     if not cwd:
         return messages
 
     pc = get_project_context(cwd)
-    sess_key = _session_key(cwd, messages)
-    state = SESSION_STATE.setdefault(sess_key, {"sent_skills": set(), "sent_full": False})
-
-    new_skills = pc.skill_names - state["sent_skills"]
-    if not state["sent_full"] or new_skills:
+    advertised = _advertised_skill_ids(messages)
+    if advertised:
+        pc = pc.restricted(advertised)
+    snap_key = (_session_key(cwd, messages), _current_client_profile.get(),
+                frozenset(advertised))
+    body = PROJECT_CONTEXT_SNAPSHOT.get(snap_key)
+    mode = "snapshot"
+    if body is None:
         body = pc.full_message(_get_char_budget())
-        mode = "full" if not state["sent_full"] else f"delta(+{len(new_skills)})"
-        state["sent_full"] = True
-        state["sent_skills"] = set(pc.skill_names)
+        PROJECT_CONTEXT_SNAPSHOT[snap_key] = body
+        mode = "full"
+        while len(PROJECT_CONTEXT_SNAPSHOT) > PROJECT_CONTEXT_SNAPSHOT_MAX:
+            PROJECT_CONTEXT_SNAPSHOT.popitem(last=False)
     else:
-        body = pc.static_message()
-        mode = "static"
+        PROJECT_CONTEXT_SNAPSHOT.move_to_end(snap_key)
 
     # Avoid duplicates if our message is already present (e.g., a re-run
     # within the same request). Match on the unique header tag.
@@ -5041,6 +5485,8 @@ async def apply_filters(
     # the narration as an unfulfilled promise and stall (see the function
     # docstring). Structural only; runs before any content injection.
     messages = coalesce_assistant_tool_narration(messages)
+    messages = normalize_bare_slash_commands(messages)
+    messages = normalize_inline_skill_loads(messages)
     if ENABLE_TRUTH_GUARD:
         messages = inject_truth_guard(messages)
     if ENABLE_DATE:
@@ -5064,7 +5510,7 @@ async def apply_filters(
     if has_tools:
         # Inject tool usage guidance so the model uses correct parameter names.
         # KEEP THIS AT POSITION 0 — see apply_filters docstring.
-        messages.insert(0, {"role": "system", "content": TOOL_GUIDANCE})
+        messages.insert(0, {"role": "system", "content": _client_profile()["guidance"]})
         proxy_log("FILTER", "+tool_guidance")
         # Language-aware Kiwix devdocs hint. Inserts at position 1 so it
         # sits right behind TOOL_GUIDANCE without dislodging the tool-use
@@ -6236,6 +6682,7 @@ async def search_web(
     request: Request,
     q: str,
     num: int = 5,
+    client: str = "",
 ):
     """Search SearXNG and return formatted markdown results. Used by
     the WebSearch→Bash rewrite so the model gets clean, citable search
@@ -6292,11 +6739,15 @@ async def search_web(
         if snippet:
             lines.append(f"   {snippet}")
         lines.append("")
-    lines.append(
+    # `client` is the profile key the websearch rewrite appends for a
+    # non-default client; this request has no tool list of its own.
+    if client in CLIENT_PROFILES:
+        _current_client_profile.set(client)
+    lines.append(_client_text(
         "To cite any result, you MUST read the full page via WebFetch "
         "or Read before using it as a source. Search snippets are "
         "discovery tools only."
-    )
+    ))
     body = "\n".join(lines)
     proxy_log("PROXY", f"/search ok ({len(results)} results for: {q[:60]})",
               data={"query": q, "results": len(results)})
@@ -6407,6 +6858,9 @@ async def proxy(request: Request, path: str):
 
         is_streaming = resp_data.get("stream", False)
         original_model = resp_data.get("model", "")
+        # Pin the client profile on the raw tool list: the translation
+        # below already filters tools by the profile's allowlist.
+        select_client_profile(resp_data.get("tools"))
         chat_body = responses_request_to_chat(resp_data)
 
         # NOTE: Planning-lock (#15) is disabled. When narrowed to only the
@@ -6709,6 +7163,7 @@ async def proxy(request: Request, path: str):
             # drop the key so downstream list consumers never see None.
             if data.get("tools") is None:
                 data.pop("tools", None)
+            select_client_profile(data.get("tools"))
             # NOTE: Planning-lock (#15) is disabled. See /responses path
             # for rationale.
             # data["tools"] = maybe_lock_to_planning(

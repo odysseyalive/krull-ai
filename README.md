@@ -166,19 +166,19 @@ sh install.sh
 
 After that, `./krull install-model` launches Strata with the right pack.
 
-> **How fast is the CPU path?** It works, but the first turn of a session is slow. On a ThinkPad T490 (i7-10510U, Intel UHD 620, 30 GB RAM) the model loads in about 30 seconds, reads a prompt at 10 to 14 tokens a second, and writes at 2.2 to 3.2 tokens a second. Claude Code opens every session with a prompt of about 20,800 tokens, so the first reply takes 20 to 35 minutes. Later turns reuse llama.cpp's prompt cache and read only the new tokens, so they're fast. The server peaked at 18.9 GB of RAM and left at least 15.6 GB free. A supported GPU with Strata is the intended experience; the CPU path is there so Krull still works without one. See [TECHNICAL.md](TECHNICAL.md#installing-the-model) for the measurements and the timeouts that make it work.
+> **How fast is the CPU path?** It works, but the first turn of a session is slow. On a ThinkPad T490 (i7-10510U, Intel UHD 620, 30 GB RAM) the model loads in about 30 seconds, reads a prompt at 10 to 14 tokens a second, and writes at 2.2 to 3.2 tokens a second. In later runs on a 4-core i7, Claude Code and OpenCode opened a session with a prompt of 12,000 to 13,000 tokens, and the model took about 20 to 25 minutes to read it before the first reply started. Later turns reuse llama.cpp's prompt cache and read only the new tokens, so they take minutes. The server peaked at 18.9 GB of RAM and left at least 15.6 GB free. A supported GPU with Strata is the intended experience; the CPU path is there so Krull still works without one. See [TECHNICAL.md](TECHNICAL.md#installing-the-model) for the measurements and the timeouts that make it work.
 
 > **Ollama is retired.** It no longer starts, and `./krull pull-model` prints a deprecation notice and stops. Anything already in `data/ollama/` is left exactly where it is.
 
 #### Context window and auto-compact
 
-The hardware check sets the context window along with the engine: 64K on the CPU, and 32K to 128K on Strata depending on the pack (table above). The SSE proxy compacts the conversation at 75% of it (`KRULL_COMPACT_LIMIT`), and `krull-claude` gives Claude Code the same window. There's nothing to tune by hand.
+The hardware check sets the context window along with the engine: 64K on the CPU, and 32K to 128K on Strata depending on the pack (table above). The SSE proxy compacts the conversation at 75% of it (`KRULL_COMPACT_LIMIT`), and both launchers make their client compact at that point too. Claude Code 2.1.340 won't use a window smaller than 100K, so `krull-claude` sets the window to 100K (or the real window, if that's bigger) and adds a percentage that pulls Claude Code's compaction point back down. On the 64K CPU window, Claude Code compacts at about 48.8K tokens, just under the proxy's 49,152. There's nothing to tune by hand.
 
 ---
 
 ## Connecting Claude Code
 
-The first `./krull start` automatically provisions Open WebUI's filters and installs the `krull-claude` launcher to `~/.local/bin/`. After that:
+The first `./krull start` automatically provisions Open WebUI's filters and installs the `krull-claude` and `krull-opencode` launchers to `~/.local/bin/`. After that:
 
 ```bash
 krull-claude         # launches Claude Code pre-configured to use your local stack
@@ -186,7 +186,15 @@ krull-claude         # launches Claude Code pre-configured to use your local sta
 
 Your existing Claude Code skills, plan mode, hooks, and workflows all keep working — Krull plugs in at the model layer.
 
-On the CPU engine, the first reply of each session takes 20 to 35 minutes while the model reads Claude Code's opening prompt (see [The model](#the-model)). `krull-claude` waits for it, and later turns are quick.
+On the CPU engine, each session starts with about 20 to 25 minutes of the model reading Claude Code's opening prompt of 12,000 to 13,000 tokens (see [The model](#the-model)). `krull-claude` waits for it. Later turns reuse the cache and take minutes. On a 4-core i7, a four-step task took 35 minutes from start to finish.
+
+**OpenCode.** `krull-opencode` runs OpenCode against the same model, through the same LiteLLM and SSE proxy path as `krull-claude`, so Krull's filters apply. Every session gets its own private OpenCode server (`--standalone`), because your background OpenCode service never sees Krull's settings. Pass `--server` if you want a server of your own instead. Krull's settings are passed inline, so `~/.config/opencode` is left untouched. The launcher also copies the environment you gave your `opencode service` (for example `OPENCODE_DISABLE_CLAUDE_CODE`), so it sees the same plugins, skills and agents as your normal OpenCode. Only the model changes.
+
+A few things are switched off for the local model. Code Mode is denied, so the model calls OpenCode's tools directly instead of writing JavaScript that calls them. The question tool is denied, and so is opening `.env` files with the read tool. That keeps `run` from stalling on a read it would otherwise ask about; it isn't a sandbox, since the shell can still read them, just as Claude Code's Bash can. `krull-opencode run` doesn't approve anything OpenCode would normally ask you about, so that step waits with nobody to answer it. Set `KRULL_OPENCODE_AUTO=1` to approve those asks automatically. The denials hold either way.
+
+There's no time limit on a whole request, because a CPU turn can run past an hour. Only the wait for the reply to start and the gaps between its pieces are limited, by the proxy's own `UPSTREAM_TIMEOUT_SECONDS` (an hour on the CPU engine), so a stalled engine is still caught. OpenCode compacts at `KRULL_COMPACT_LIMIT`, the same point as the proxy.
+
+On the CPU engine, OpenCode's first turn reads a 12,000 to 13,000-token prompt in about 20 to 25 minutes, and later turns reuse the cache and take minutes. On a 4-core i7, the same four-step task took 64 minutes under `krull-opencode` and 35 minutes under `krull-claude`.
 
 **Codex.** `scripts/krull-codex` runs OpenAI Codex against the same model. It talks to the engine directly and skips the SSE proxy, so none of Krull's filters (web search, offline knowledge, compaction, tool-call fixes) apply. Use `krull-claude` when you want them.
 

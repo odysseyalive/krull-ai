@@ -73,6 +73,10 @@ map-viewer/style-*.json
 # Playwright MCP (browser automation state)
 .playwright-mcp/
 
+# opencode-workforce plugin: per-session state OpenCode writes in any
+# project it runs in (krull-opencode included)
+.opencode/workforce/
+
 # Claude Code local config and skills (user-specific)
 .claude/
 CLAUDE.md

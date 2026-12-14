@@ -1266,6 +1266,368 @@ def _render_tail(tail: list, builder) -> list:
     return builder({"model": "m", "messages": tail})["messages"]
 
 
+# ---------------------------------------------------------------------------
+# Client profiles: a second client's tool vocabulary
+# ---------------------------------------------------------------------------
+def _fn_tool(name: str, props: list[str]) -> dict:
+    return {"type": "function", "function": {
+        "name": name, "description": "d",
+        "parameters": {"type": "object", "additionalProperties": False,
+                       "properties": {p: {"type": "string"} for p in props}}}}
+
+
+_OPENCODE_TOOLS = [
+    _fn_tool("read", ["path", "offset", "limit"]),
+    _fn_tool("write", ["path", "content"]),
+    _fn_tool("edit", ["path", "oldString", "newString", "replaceAll"]),
+    _fn_tool("shell", ["command", "workdir", "timeout", "background"]),
+    _fn_tool("glob", ["pattern", "path"]),
+    _fn_tool("grep", ["pattern", "path", "include"]),
+    _fn_tool("skill", ["id"]),
+    _fn_tool("subagent", ["agent", "description", "prompt"]),
+    _fn_tool("webfetch", ["url", "format", "timeout"]),
+    _fn_tool("websearch", ["query"]),
+    _fn_tool("question", ["questions"]),
+    _fn_tool("execute", ["code"]),
+]
+
+
+def test_client_profile_tools_and_params() -> bool:
+    """A request in OpenCode's vocabulary keeps its tools, gets its own
+    parameter names repaired (never Claude Code's), and has web tools
+    rewritten to its own shell tool with only the arguments that tool's
+    strict schema accepts. Claude Code requests are unchanged."""
+    print("\n=== client profile: tools survive, params not corrupted ===")
+    ok = True
+    sp = sse_patch
+    ok = _check("detect: opencode vocabulary", sp.detect_client_profile(_OPENCODE_TOOLS), "opencode") and ok
+    ok = _check("detect: claude code vocabulary",
+                sp.detect_client_profile([_fn_tool("Bash", []), _fn_tool("Read", [])]), "claude-code") and ok
+    ok = _check("detect: no tools → default", sp.detect_client_profile(None), "claude-code") and ok
+    partial = [t for t in _OPENCODE_TOOLS
+               if t["function"]["name"] not in ("read", "write", "edit")]
+    ok = _check("detect: partial opencode toolset (no read/write/edit) → opencode",
+                sp.detect_client_profile(partial), "opencode") and ok
+    ok = _check("detect: unknown tool names only → default",
+                sp.detect_client_profile([_fn_tool("alpha", []), _fn_tool("bravo", [])]),
+                "claude-code") and ok
+    ok = _check("detect: equal overlap with two profiles → default",
+                sp.detect_client_profile([_fn_tool("Bash", []), _fn_tool("shell", [])]),
+                "claude-code") and ok
+    tok = sp._current_client_profile.set(sp.detect_client_profile(partial))
+    try:
+        ok = _check("partial opencode toolset keeps every allowed tool",
+                    [t["function"]["name"] for t in sp.filter_tools(list(partial))],
+                    ["shell", "glob", "grep", "skill", "subagent", "webfetch", "websearch"]) and ok
+    finally:
+        sp._current_client_profile.reset(tok)
+
+    # Claude Code (default profile) behaviour is untouched.
+    name, args = sp.fix_tool_call_params("WebFetch", json.dumps({"url": "https://example.org/x"}))
+    ok = _check("claude code: WebFetch → Bash keeps description",
+                (name, sorted(json.loads(args))), ("Bash", ["command", "description"])) and ok
+    ok = _check("claude code: read(file_path) not aliased",
+                sp.fix_tool_call_params("Read", json.dumps({"path": "/p/q.txt"})),
+                ("Read", json.dumps({"file_path": "/p/q.txt"}))) and ok
+    ok = _check("claude code: _client_text is identity",
+                sp._client_text("use Bash or Read(file_path=x)"), "use Bash or Read(file_path=x)") and ok
+
+    tok = sp._current_client_profile.set("opencode")
+    try:
+        kept = [t["function"]["name"] for t in sp.filter_tools(list(_OPENCODE_TOOLS))]
+        ok = _check("opencode: allowlist keeps its tools, drops question/execute", kept,
+                    ["read", "write", "edit", "shell", "glob", "grep", "skill",
+                     "subagent", "webfetch", "websearch"]) and ok
+        ok = _check("opencode: read.path is never renamed",
+                    sp.fix_tool_call_params("read", json.dumps({"path": "/p/q.txt", "limit": 5})),
+                    ("read", json.dumps({"path": "/p/q.txt", "limit": 5}))) and ok
+        name, args = sp.fix_tool_call_params("read", json.dumps({"file_path": "/p/q.txt"}))
+        ok = _check("opencode: read file_path → path", (name, json.loads(args)),
+                    ("read", {"path": "/p/q.txt"})) and ok
+        name, args = sp.fix_tool_call_params(
+            "edit", json.dumps({"file_path": "/p/q.txt", "old_string": "a", "new_string": "b"}))
+        ok = _check("opencode: edit snake_case → camelCase", (name, json.loads(args)),
+                    ("edit", {"path": "/p/q.txt", "oldString": "a", "newString": "b"})) and ok
+        name, args = sp.fix_tool_call_params("Bash", json.dumps({"command": "ls", "description": "x"}))
+        ok = _check("opencode: Claude Code name resolves to its alias, extra param stripped",
+                    (name, json.loads(args)), ("shell", {"command": "ls"})) and ok
+        name, args = sp.fix_tool_call_params("webfetch", json.dumps({"url": "https://example.org/a b"}))
+        a = json.loads(args)
+        ok = _check("opencode: webfetch → shell with command only", (name, sorted(a)),
+                    ("shell", ["command"])) and ok
+        ok = _check("opencode: webfetch curl targets /fetch",
+                    "/fetch?url=https%3A%2F%2Fexample.org%2Fa%20b" in a["command"], True) and ok
+        name, args = sp.fix_tool_call_params("websearch", json.dumps({"query": "two words"}))
+        a = json.loads(args)
+        ok = _check("opencode: websearch → shell curl /search for this client",
+                    (name, sorted(a), "/search?q=two%20words&client=opencode" in a["command"]),
+                    ("shell", ["command"], True)) and ok
+        name, args = sp.fix_tool_call_params("shell", json.dumps({"cmd": "python3 /tmp/a b/c.py"}))
+        ok = _check("opencode: shell cmd → command, spaced path quoted", (name, json.loads(args)),
+                    ("shell", {"command": 'python3 "/tmp/a b/c.py"'})) and ok
+        ok = _check("opencode: fixer is idempotent on its own output",
+                    sp.fix_tool_call_params(name, args), (name, args)) and ok
+        ok = _check("opencode: directive text uses its names",
+                    sp._client_text('Bash(command=ls), Read(file_path=x), Skill(skill="s")'),
+                    'shell(command=ls), read(path=x), skill(id="s")') and ok
+        ok = _check("opencode: directive text drops params its tools lack",
+                    sp._client_text('Skill(skill="p", args="a") or Read(file_path="f", pages="1-2")'),
+                    'skill(id="p") or read(path="f")') and ok
+    finally:
+        sp._current_client_profile.reset(tok)
+    return ok
+
+
+def test_inline_skill_load_reshape() -> bool:
+    """A skill tool that returns the skill body inline is reshaped into the
+    tool-result + loaded-user-message pair the skill mechanisms read, with
+    the user turn's text as ARGUMENTS; the Claude Code profile is a no-op."""
+    print("\n=== client profile: inline skill load reshaped ===")
+    ok = True
+    sp = sse_patch
+    base = tempfile.mkdtemp(prefix="skilltest-") + "/skills/demo"
+    Path(base).mkdir(parents=True)
+    (Path(base) / "notes.md").write_text("# Notes\n")
+    block = (f'<skill_content name="demo">\n# Skill: demo\n\nStep one.\n\n'
+             f"Base directory for this skill: {base}\nRelative paths are relative.\n"
+             f"\n<skill_files>\n<file>{base}/notes.md</file>\n</skill_files>\n</skill_content>")
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "please do the thing"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
+            "function": {"name": "skill", "arguments": json.dumps({"id": "demo"})}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": block},
+    ]
+    ok = _check("claude code profile: untouched", sp.normalize_inline_skill_loads(list(msgs)), msgs) and ok
+    tok = sp._current_client_profile.set("opencode")
+    try:
+        out = sp.normalize_inline_skill_loads(list(msgs))
+        ok = _check("tool result becomes the launch line", out[3]["content"], "Launching skill: demo") and ok
+        ok = _check("tool_call_id kept", out[3].get("tool_call_id"), "c1") and ok
+        ok = _check("body follows as a user message", (len(out), out[4]["role"]), (5, "user")) and ok
+        ok = _check("loaded shape parses with the user turn as args",
+                    sp._parse_slash_command(out[4]["content"]), ("demo", "please do the thing", "loaded")) and ok
+        ok = _check("skill body and file list kept, heading dropped",
+                    ("Step one." in out[4]["content"], f"{base}/notes.md" in out[4]["content"],
+                     "# Skill:" in out[4]["content"]), (True, True, False)) and ok
+        ok = _check("reshape is a pure function (follow-up turn keeps the prefix)",
+                    sp.normalize_inline_skill_loads(list(msgs) + [{"role": "user", "content": "more"}])[:5],
+                    out) and ok
+        par = msgs[:2] + [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "skill", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "shell", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": block},
+            {"role": "tool", "tool_call_id": "c2", "content": "ok"}]
+        ok = _check("parallel tool results stay contiguous, body after them",
+                    [m["role"] for m in sp.normalize_inline_skill_loads(par)],
+                    ["system", "user", "assistant", "tool", "tool", "user"]) and ok
+
+        async def _turn():
+            # The skill base pinned by the filters is read by the param
+            # fixer in the same request context.
+            await sp.apply_filters(list(msgs), has_tools=True, tools=_OPENCODE_TOOLS)
+            return sp.fix_tool_call_params("read", json.dumps({"path": "notes.md"}))
+        import asyncio
+        ok = _check("relative read path resolves against the reshaped skill base",
+                    asyncio.run(_turn()), ("read", json.dumps({"path": f"{base}/notes.md"}))) and ok
+
+        # Only a result of the skill tool is a skill load.
+        read_turn = msgs[:2] + [
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "r1", "type": "function",
+                "function": {"name": "read", "arguments": json.dumps({"path": "/x/y.md"})}}]},
+            {"role": "tool", "tool_call_id": "r1", "content": block}]
+        ok = _check("a read result that is a whole block is left unchanged",
+                    sp.normalize_inline_skill_loads(list(read_turn)), read_turn) and ok
+        empty_ids = msgs[:2] + [
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "", "type": "function",
+                "function": {"name": "skill", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "", "content": block}]
+        ok = _check("an empty tool_call_id never matches a skill call",
+                    sp.normalize_inline_skill_loads(list(empty_ids)), empty_ids) and ok
+
+        # The block's own base line and closing tag win over quoted copies.
+        quoting = (f'<skill_content name="demo">\n# Skill: demo\n\nStep one.\n\n'
+                   f"Base directory for this skill: /quoted/elsewhere\n"
+                   f"An example closes with </skill_content> here.\n\nStep two.\n\n"
+                   f"Base directory for this skill: {base}\nRelative paths are relative.\n"
+                   f"\n<skill_files>\n<file>{base}/notes.md</file>\n</skill_files>\n</skill_content>")
+        q_out = sp.normalize_inline_skill_loads(msgs[:3] + [{**msgs[3], "content": quoting}])
+        ok = _check("quoted closing tag and base phrase: the block's own base, body whole",
+                    (q_out[3]["content"],
+                     sp._LOADED_SKILL_FULL_PATH_RE.search(q_out[4]["content"]).group(1),
+                     sp._parse_slash_command(q_out[4]["content"]),
+                     "Step two." in q_out[4]["content"], f"{base}/notes.md" in q_out[4]["content"]),
+                    ("Launching skill: demo", base, ("demo", "please do the thing", "loaded"),
+                     True, True)) and ok
+
+        # A user-invoked skill arrives as a user content part that is the block.
+        adv = {"role": "system", "content":
+               "sys\n<available_skills>\n  <skill>\n    <id>demo</id>\n  </skill>\n</available_skills>"}
+        user_load = [adv, {"role": "user", "content": [
+            {"type": "text", "text": block}, {"type": "text", "text": "go ahead now"}]}]
+        u_out = sp.normalize_inline_skill_loads(list(user_load))
+        ok = _check("user part that is an advertised block → loaded shape, other parts as args",
+                    sp._parse_slash_command(u_out[1]["content"]), ("demo", "go ahead now", "loaded")) and ok
+        quoted_user = [adv, {"role": "user", "content": f"why does this fail?\n{block}\nthanks"}]
+        ok = _check("a user message quoting a block inside other text is left unchanged",
+                    sp.normalize_inline_skill_loads(list(quoted_user)), quoted_user) and ok
+        ok = _check("a user block whose name is not advertised is left unchanged",
+                    sp.normalize_inline_skill_loads(user_load[1:]), user_load[1:]) and ok
+    finally:
+        sp._current_client_profile.reset(tok)
+    return ok
+
+
+def test_bare_slash_and_advertised_skills() -> bool:
+    """A client that sends a typed slash command as bare `/name args` text
+    gets Claude Code's command breadcrumb (so the slash protocol fires),
+    only for a skill id the client advertises; the proxy's skill listing
+    names only advertised ids. Claude Code is untouched."""
+    import asyncio
+    print("\n=== client profile: bare slash command, advertised skills ===")
+    ok = True
+    sp = sse_patch
+    adv = ("harness\n<available_skills>\n  <skill>\n    <id>alpha</id>\n"
+           "    <name>alpha</name>\n  </skill>\n</available_skills>\n")
+    msgs = [{"role": "system", "content": adv},
+            {"role": "user", "content": "/alpha do it now"}]
+    ok = _check("claude code profile: untouched", sp.normalize_bare_slash_commands(list(msgs)), msgs) and ok
+    tok = sp._current_client_profile.set("opencode")
+    try:
+        out = sp.normalize_bare_slash_commands(list(msgs))
+        ok = _check("advertised /id → initial slash shape",
+                    sp._parse_slash_command(out[1]["content"]), ("alpha", "do it now", "initial")) and ok
+        for text in ("/beta x", "/tmp/file.txt is here", "say /alpha"):
+            other = [msgs[0], {"role": "user", "content": text}]
+            ok = _check(f"left alone: {text!r}", sp.normalize_bare_slash_commands(list(other)), other) and ok
+        ok = _check("advertised ids parsed", sp._advertised_skill_ids(msgs), {"alpha"}) and ok
+
+        root = Path(tempfile.mkdtemp(prefix="advtest-"))
+        (root / ".git").mkdir()
+        for name in ("alpha", "gamma"):
+            d = root / ".opencode" / "skills" / name
+            d.mkdir(parents=True)
+            (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: does {name} work\n---\nbody\n")
+        listed = [{"role": "system", "content": adv + f"<env>\n  Working directory: {root}\n</env>"},
+                  {"role": "user", "content": "hello"}]
+
+        async def _turn():
+            return sp.inject_project_context(list(listed))
+        ctx = next(m["content"] for m in asyncio.run(_turn()) if "[Krull Project Context]" in m["content"])
+        ok = _check("listing keeps the advertised project skill, drops the other",
+                    ("- alpha:" in ctx, "- gamma:" in ctx), (True, False)) and ok
+    finally:
+        sp._current_client_profile.reset(tok)
+    return ok
+
+
+def test_client_profile_filters() -> bool:
+    """apply_filters for an OpenCode-shaped request leads with that
+    client's guidance and names no Claude Code tool in the proxy's
+    front-loaded directives."""
+    import asyncio
+    import copy
+    print("\n=== client profile: inlet filters speak the client's names ===")
+    ok = True
+    sp = sse_patch
+    msgs = [{"role": "system", "content": "harness prompt\n<env>\n  Working directory: /nonexistent-dir\n</env>"},
+            {"role": "user", "content": "list the files"}]
+    tok = sp._current_client_profile.set("opencode")
+    try:
+        out = asyncio.run(sp.apply_filters(copy.deepcopy(msgs), has_tools=True, tools=_OPENCODE_TOOLS))
+    finally:
+        sp._current_client_profile.reset(tok)
+    ok = _check("guidance at position 0 is the client's", out[0]["content"], sp.OPENCODE_TOOL_GUIDANCE) and ok
+    shell_rules = next(m["content"] for m in out if "[Krull Shell Rules" in str(m.get("content")))
+    ok = _check("shell rules name no Claude Code tool or param",
+                any(w in shell_rules for w in ("Bash", "file_path", "Read/")), False) and ok
+    cc = asyncio.run(sp.apply_filters(copy.deepcopy(msgs), has_tools=True, tools=_OPENCODE_TOOLS))
+    ok = _check("default profile still leads with TOOL_GUIDANCE", cc[0]["content"], sp.TOOL_GUIDANCE) and ok
+    return ok
+
+
+def test_project_context_snapshot_prefix_stable() -> bool:
+    """The project-context message sits before the whole history, so it
+    must render the same bytes for a retried request and for every later
+    turn of one conversation, even when the working directory changes
+    between turns. Uses a real directory so the context actually fires."""
+    import shutil
+    print("\n=== project context is a per-conversation snapshot ===")
+    root = tempfile.mkdtemp(prefix="pc-snap-")
+    Path(root, "alpha.txt").write_text("x")
+    tools = [_fn_tool(n, ["command"]) for n in ("Bash", "Glob", "Edit")]
+    first = {"model": "m", "stream": True, "tools": tools, "messages": [
+        {"role": "system", "content": f"You are a coding agent.\nWorking directory: {root}"},
+        {"role": "user", "content": "count the words in every text file"}]}
+    tail = [{"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c1", "type": "function",
+         "function": {"name": "Bash", "arguments": "{\"command\": \"touch beta.txt\"}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": ""}]
+    second = dict(first, messages=first["messages"] + tail)
+    builder = sse_patch.chat_to_openai_request
+    dump = lambda body: [json.dumps(m, sort_keys=True) for m in body["messages"]]
+    ok = True
+    try:
+        a = dump(_render_upstream(first, builder))
+        retry = dump(_render_upstream(first, builder))
+        Path(root, "beta.txt").write_text("y")  # the tool call's effect
+        b = dump(_render_upstream(second, builder))
+        ok = _check("project context fired", any("[Krull Project Context]" in m for m in a), True) and ok
+        ok = _check("identical retry renders identical bytes", retry == a, True) and ok
+        first_diff = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), None)
+        ok = _check("turn N+1: first differing message index", first_diff, None) and ok
+        ok = _check("turn N+1 = turn N + appended tail",
+                    b == a + [json.dumps(m, sort_keys=True) for m in _render_tail(tail, builder)],
+                    True) and ok
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    return ok
+
+
+def test_project_context_snapshot_per_conversation() -> bool:
+    """Two conversations in one cwd whose first user messages share a long
+    opening but differ later are distinct conversations: each gets its own
+    snapshot, so the second sees the directory as it is when it starts.
+    The snapshot store stays within its cap."""
+    import shutil
+    print("\n=== project context snapshot is keyed per conversation ===")
+    root = tempfile.mkdtemp(prefix="pc-conv-")
+    Path(root, "first.txt").write_text("x")
+    opening = "<note>\n" + "shared opening line\n" * 20 + "</note>\n"
+    tools = [_fn_tool(n, ["command"]) for n in ("Bash", "Glob", "Edit")]
+
+    def body(ask):
+        return {"model": "m", "stream": True, "tools": tools, "messages": [
+            {"role": "system", "content": f"You are a coding agent.\nWorking directory: {root}"},
+            {"role": "user", "content": opening + ask}]}
+
+    def context_of(rendered):
+        return next(m["content"] for m in rendered["messages"]
+                    if "[Krull Project Context]" in str(m.get("content", "")))
+
+    builder = sse_patch.chat_to_openai_request
+    saved_max = sse_patch.PROJECT_CONTEXT_SNAPSHOT_MAX
+    ok = True
+    try:
+        ok = _check("openings share 200+ chars", len(opening) > 200, True) and ok
+        a = context_of(_render_upstream(body("sort the numbers in the list"), builder))
+        Path(root, "second.txt").write_text("y")
+        b = context_of(_render_upstream(body("rename the heading in the page"), builder))
+        ok = _check("first conversation: listing taken at its start",
+                    ("first.txt" in a, "second.txt" in a), (True, False)) and ok
+        ok = _check("second conversation: own snapshot, sees the new file",
+                    "second.txt" in b, True) and ok
+        sse_patch.PROJECT_CONTEXT_SNAPSHOT_MAX = 1
+        _render_upstream(body("count the lines in the log"), builder)
+        ok = _check("snapshot store bounded by its cap",
+                    len(sse_patch.PROJECT_CONTEXT_SNAPSHOT) <= 1, True) and ok
+    finally:
+        sse_patch.PROJECT_CONTEXT_SNAPSHOT_MAX = saved_max
+        shutil.rmtree(root, ignore_errors=True)
+    return ok
+
+
 def main() -> int:
     results = [
         test_meta_question_detector(),
@@ -1286,6 +1648,12 @@ def main() -> int:
         test_openai_stream_fold_edges(),
         test_stream_starts_before_upstream(),
         test_followup_prefix_stability(),
+        test_client_profile_tools_and_params(),
+        test_inline_skill_load_reshape(),
+        test_bare_slash_and_advertised_skills(),
+        test_client_profile_filters(),
+        test_project_context_snapshot_prefix_stable(),
+        test_project_context_snapshot_per_conversation(),
     ]
     passed = sum(results)
     total = len(results)

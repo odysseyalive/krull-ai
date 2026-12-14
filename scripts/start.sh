@@ -393,7 +393,7 @@ for svc in $SERVICES; do
     fi
 done
 
-# --- First boot: auto-run setup to provision filters + install krull-claude ---
+# --- First boot: auto-run setup to provision filters + install krull-claude and krull-opencode ---
 # The sentinel data/.setup-complete is written by setup.sh on success.
 # To force a re-run, delete it: rm data/.setup-complete && ./krull start
 if [ ! -f "$PROJECT_DIR/data/.setup-complete" ]; then

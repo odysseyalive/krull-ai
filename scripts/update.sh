@@ -163,9 +163,9 @@ fi
 
 # Run setup LAST, as the final provisioning pass, so everything is
 # (re)provisioned against the freshly-updated stack: Open WebUI filters,
-# the LiteLLM -> Open WebUI API key, the krull-claude CLI, and the setup
-# sentinel. setup.sh is the single source of truth for filter
-# registration — it installs each function with the correct id, name,
+# the LiteLLM -> Open WebUI API key, the krull-claude and krull-opencode
+# CLIs, and the setup sentinel. setup.sh is the single source of truth for
+# filter registration — it installs each function with the correct id, name,
 # description, and filter type — which is why update.sh no longer runs a
 # separate registration pass of its own.
 echo "Running setup (final provisioning pass)..."

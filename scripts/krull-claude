@@ -113,14 +113,48 @@ fi
 #     local backend ignores; smaller, simpler request bodies.
 #   DISABLE_COST_WARNINGS=1 — cost accounting is meaningless against a
 #     local backend.
+#   CLAUDE_STREAM_IDLE_TIMEOUT_MS — Claude Code aborts a stream that
+#     delivers no chunk for this long and falls back to a non-streaming
+#     request (services/api/claude.ts:1877, :2310). A CPU first turn reads
+#     its prompt for 20+ minutes before the first token, so the idle limit
+#     follows the same upstream timeout as API_TIMEOUT_MS.
+#     Claude Code 2.1.340 caps that setting (600000 by default) unless
+#     API_FORCE_IDLE_TIMEOUT=0, which its own message names as the way to
+#     remove the cap. Its watchdog counts content, not Anthropic `ping`
+#     events: LiteLLM sends a ping every 15 s during the wait (measured),
+#     and the stream was still dropped after ~750 s.
+#   CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1 — if a stream still fails,
+#     retry it as a stream (withRetry) instead of re-sending it
+#     non-streaming. The non-streaming retry is capped per attempt and
+#     re-reads the whole prompt each time on a slow engine
+#     (services/api/claude.ts:2470, :807).
+#   CLAUDE_CODE_AUTO_COMPACT_WINDOW / CLAUDE_AUTOCOMPACT_PCT_OVERRIDE —
+#     Claude Code floors the window at 100k, so a 64K engine window alone
+#     no longer moves its compaction point. Keep the window at the floor
+#     and set the percentage so the threshold lands at or below
+#     KRULL_COMPACT_LIMIT, where the proxy compacts
+#     (services/compact/autoCompact.ts:33-49, :79-88; the threshold is
+#     min(pct% of (window - 20000), window - 20000 - 13000)).
 # All overridable from the environment.
+KRULL_UPSTREAM_MS=$(( ${KRULL_UPSTREAM_TIMEOUT:-600} * 1000 ))
+KRULL_CC_WINDOW=${KRULL_NUM_CTX:-65536}
+[ "$KRULL_CC_WINDOW" -lt 100000 ] && KRULL_CC_WINDOW=100000
+KRULL_COMPACT_AT="$(grep -E '^KRULL_COMPACT_LIMIT=' "${KRULL_ENV_FILE:-/dev/null}" 2>/dev/null | tail -1 | grep -oE '[0-9]+' | head -1)"
+KRULL_COMPACT_AT=${KRULL_COMPACT_AT:-$(( ${KRULL_NUM_CTX:-65536} * 3 / 4 ))}
+KRULL_COMPACT_PCT=$(( KRULL_COMPACT_AT * 100 / (KRULL_CC_WINDOW - 20000) ))
+[ "$KRULL_COMPACT_PCT" -lt 1 ] && KRULL_COMPACT_PCT=1
+[ "$KRULL_COMPACT_PCT" -gt 100 ] && KRULL_COMPACT_PCT=100
 ANTHROPIC_AUTH_TOKEN=sk-local-dev-key \
 ANTHROPIC_BASE_URL=http://localhost:4000 \
 ANTHROPIC_MODEL=${ANTHROPIC_MODEL:-claude-sonnet-4-6} \
 ANTHROPIC_SMALL_FAST_MODEL=${ANTHROPIC_SMALL_FAST_MODEL:-claude-haiku-4-5-20251001} \
-CLAUDE_CODE_AUTO_COMPACT_WINDOW=${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-${KRULL_NUM_CTX:-65536}} \
+CLAUDE_CODE_AUTO_COMPACT_WINDOW=${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-$KRULL_CC_WINDOW} \
+CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=${CLAUDE_AUTOCOMPACT_PCT_OVERRIDE:-$KRULL_COMPACT_PCT} \
 MAX_THINKING_TOKENS=${MAX_THINKING_TOKENS:-0} \
-API_TIMEOUT_MS=${API_TIMEOUT_MS:-$(( ${KRULL_UPSTREAM_TIMEOUT:-600} * 1000 ))} \
+API_TIMEOUT_MS=${API_TIMEOUT_MS:-$KRULL_UPSTREAM_MS} \
+CLAUDE_STREAM_IDLE_TIMEOUT_MS=${CLAUDE_STREAM_IDLE_TIMEOUT_MS:-$KRULL_UPSTREAM_MS} \
+API_FORCE_IDLE_TIMEOUT=${API_FORCE_IDLE_TIMEOUT:-0} \
+CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=${CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK:-1} \
 DISABLE_PROMPT_CACHING=${DISABLE_PROMPT_CACHING:-1} \
 DISABLE_COST_WARNINGS=${DISABLE_COST_WARNINGS:-1} \
 DISABLE_TELEMETRY=1 \

@@ -148,7 +148,7 @@ export const ENV_SCHEMA: EnvField[] = [
     description:
       "llama-server tuning flags as one string (threads, GPU layers, reasoning format). Applies on the next ./krull start: the flags are part of the container's command, which a save cannot change.",
     kind: "text",
-    default: "-ngl 0 -t 4 --jinja -lm mmap -lzm on --reasoning-format deepseek -np 1",
+    default: "-ngl 0 -t 4 --jinja -lm mmap -lzm on --reasoning-format deepseek -np 1 -ub 2048 --cache-ram 4096",
     group: "Engine",
     affects: [],
   },

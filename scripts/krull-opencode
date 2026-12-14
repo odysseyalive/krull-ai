@@ -1,0 +1,228 @@
+#!/bin/bash
+# Run OpenCode against Krull's local stack, the way krull-claude runs Claude
+# Code: OpenCode -> LiteLLM (:4000) -> krull-sse-proxy (filters, tool-call
+# fixes, compaction) -> the engine (llama.cpp or Strata).
+#
+# OpenCode uses its Anthropic provider pointed at LiteLLM's /v1/messages, the
+# same endpoint Claude Code uses, so both clients go through the proxy's
+# /responses branch. The proxy tells the two clients apart by their tool names
+# (OpenCode: shell/read/edit/...; Claude Code: Bash/Read/Edit/...).
+#
+# Everything is passed inline through OPENCODE_CONFIG_CONTENT, which OpenCode
+# merges over the user's own config. Nothing is written to ~/.config/opencode,
+# so the user's plugins, skills, agents and AGENTS.md still load, the way
+# krull-claude still loads ~/.claude.
+#
+# OpenCode's background service is started once per user with that user's
+# own config, so it never sees the inline provider and answers "Model
+# unavailable". Every launch therefore runs with --standalone (a private
+# server for this process), unless the caller passes --server.
+
+KRULL_ENV_FILE="${KRULL_ENV_FILE:-${KRULL_REPO:+$KRULL_REPO/.env}}"
+if [ -z "$KRULL_ENV_FILE" ]; then
+  _krull_self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  [ -f "$_krull_self_dir/../.env" ] && KRULL_ENV_FILE="$_krull_self_dir/../.env"
+fi
+
+env_get() {
+  [ -n "$KRULL_ENV_FILE" ] && [ -f "$KRULL_ENV_FILE" ] || return 0
+  grep -E "^$1=" "$KRULL_ENV_FILE" | tail -1 | cut -d= -f2-
+}
+env_int() { env_get "$1" | grep -oE '[0-9]+' | head -1; }
+
+# Context window: KRULL_CONTEXT (written by scripts/detect-backend.sh) wins,
+# OLLAMA_NUM_CTX is the deprecated fallback; same order as krull-claude.
+context="$(env_int KRULL_CONTEXT)"
+[ -n "$context" ] || context="$(env_int OLLAMA_NUM_CTX)"
+context="${context:-65536}"
+# OpenCode compacts automatically at (window - compaction.buffer), where the
+# buffer defaults to 15% (at least 16K). The proxy compacts at
+# KRULL_COMPACT_LIMIT (75% of the window by default), so the buffer is the
+# remainder and OpenCode compacts at the same point instead of sending a
+# prompt the proxy has to cut. limit.output is only the per-request
+# generation cap (max_tokens); the proxy clamps the engine's real length.
+# A missing, stale or out-of-range limit (under half the window, or past
+# it) falls back to the proxy's own 75% default, so OpenCode never compacts
+# after every reply or never at all.
+compact="$(env_int KRULL_COMPACT_LIMIT)"
+if [ -z "$compact" ] || [ "$compact" -lt $(( context / 2 )) ] || [ "$compact" -ge "$context" ]; then
+  compact=$(( context * 3 / 4 ))
+fi
+buffer=$(( context - compact ))
+output=8192
+# The first turn of a session on the CPU engine reads OpenCode's whole prompt
+# before any token comes back (many minutes), so the provider timeouts follow
+# the proxy's upstream timeout, as krull-claude's API_TIMEOUT_MS does. OpenCode
+# has three: the whole request (timeout), the wait for response headers
+# (headerTimeout, default 5 min) and the gap between chunks (chunkTimeout).
+# The two waits get the proxy's limit, the way the proxy's own upstream read
+# timeout works, or the first turn dies at five minutes. The whole-request
+# cap is off: a CPU turn is prompt reading plus generation, and measured on a
+# 4-core i7 it ran past 60 minutes (28 min reading a 13K-token prompt, then
+# 31 min of reasoning at 0.6 tokens/s) while tokens were still arriving;
+# OpenCode then cancelled and re-sent the whole turn. A stalled engine is
+# still caught by the two waits.
+timeout_s="$(env_int UPSTREAM_TIMEOUT_SECONDS)"
+timeout_ms=$(( ${timeout_s:-600} * 1000 ))
+model_label="$(env_get KRULL_MODEL)"
+model_label="${model_label:-local model}"
+
+# The LiteLLM route name. Every route in litellm/config.yaml resolves to the
+# active Krull model; claude-sonnet-4-6 is the one krull-claude pins.
+route="${KRULL_OPENCODE_ROUTE:-claude-sonnet-4-6}"
+base_url="${KRULL_LITELLM_URL:-http://localhost:4000}/v1"
+
+# Session ID, so proxy logs can be correlated with this run. Same file and
+# same rules as krull-claude: the proxy reads ~/.krull-session (its $HOME
+# mount is read-only), and an ID inherited from another session's shell is
+# replaced so nested and concurrent runs never share one.
+if [ -z "${KRULL_SESSION_ID:-}" ] || [ "${KRULL_SESSION_OWNER_PID:-}" != "$$" ]; then
+  KRULL_SESSION_ID="$(date +%Y%m%dT%H%M%S)-$$"
+  unset KRULL_SESSION_META
+fi
+export KRULL_SESSION_ID
+export KRULL_SESSION_OWNER_PID=$$
+KRULL_SESSION_FILE="$HOME/.krull-session"
+echo "$KRULL_SESSION_ID" > "$KRULL_SESSION_FILE"
+echo "krull-opencode session: $KRULL_SESSION_ID" >&2
+echo "  logs: tail -f logs/proxy.jsonl | grep $KRULL_SESSION_ID" >&2
+
+# The launch below is an exec, so a trap would never fire. A detached watcher
+# removes the session file once this PID is gone, if it still holds this
+# session's ID (see krull-claude for the full reasoning).
+_krull_pid=$$
+(
+  trap '' HUP INT TERM
+  while kill -0 "$_krull_pid" 2>/dev/null; do sleep 1; done
+  if [ "$(cat "$KRULL_SESSION_FILE" 2>/dev/null)" = "$KRULL_SESSION_ID" ]; then
+    rm -f "$KRULL_SESSION_FILE"
+  fi
+) </dev/null >/dev/null 2>&1 &
+
+# Inline config, written in OpenCode v2's own schema (providers/package/
+# settings, permissions, policies; `opencode debug config --standalone`
+# shows it merged):
+#   providers.krull — the Anthropic package at LiteLLM. limit.context is the
+#     real window: for a model OpenCode's catalog does not know it assumes
+#     200K/32K and would wait to compact until the proxy had to cut the
+#     prompt, the bug krull-claude's CLAUDE_CODE_AUTO_COMPACT_WINDOW fixes.
+#     No reasoning capability, so OpenCode asks for no thinking budget
+#     (krull-claude sets MAX_THINKING_TOKENS=0 for the same reason).
+#   model / agents.title — the main loop and OpenCode's title side call both
+#     go to the local route, as krull-claude's ANTHROPIC_SMALL_FAST_MODEL
+#     does. Nothing leaves the machine.
+#   compaction — buffer as above; background:false because a summary written
+#     ahead of time is an extra model call queued on a single-slot engine.
+#   policies — only the local provider may be used, so a session cannot
+#     drift to a cloud provider the user is signed in to.
+#   permissions — appended after the user's own rules, and the last matching
+#     rule wins. `execute` (Code Mode) is denied so the model calls read,
+#     shell, edit... directly instead of writing JavaScript that calls them;
+#     a small model loses that. `question` is denied because a turn parked
+#     on its form never ends under `run`, and Claude Code's AskUserQuestion
+#     is not offered to the local model either (proxy ALLOWED_TOOLS).
+#     .env reads, which OpenCode's base policy only asks about, are denied:
+#     an ask under `run` parks the turn with nobody to answer, and an
+#     unattended local model has no business reading Krull's keys (this is
+#     the read tool only, not a sandbox: shell can still cat a file). The bare
+#     pattern is the base policy's own; a **/ form misses the project root.
+#   update / share — no network calls a local, offline session never needs.
+#     `update` is honoured only in the global config, so the env switch is
+#     set too.
+config=$(cat <<JSON
+{
+  "providers": {
+    "krull": {
+      "name": "Krull (local)",
+      "package": "aisdk:@ai-sdk/anthropic",
+      "settings": {
+        "baseURL": "$base_url",
+        "apiKey": "sk-local-dev-key",
+        "timeout": false,
+        "headerTimeout": $timeout_ms,
+        "chunkTimeout": $timeout_ms
+      },
+      "models": {
+        "$route": {
+          "name": "$model_label (Krull)",
+          "capabilities": { "tools": true },
+          "limit": { "context": $context, "output": $output }
+        }
+      }
+    }
+  },
+  "compaction": { "buffer": $buffer, "background": false },
+  "model": "krull/$route",
+  "agents": { "title": { "model": "krull/$route" } },
+  "policies": [
+    { "action": "provider.use", "resource": "*", "effect": "deny" },
+    { "action": "provider.use", "resource": "krull", "effect": "allow" }
+  ],
+  "permissions": [
+    { "action": "execute", "resource": "*", "effect": "deny" },
+    { "action": "question", "resource": "*", "effect": "deny" },
+    { "action": "read", "resource": "*.env", "effect": "deny" },
+    { "action": "read", "resource": "*.env.*", "effect": "deny" }
+  ],
+  "update": "disable",
+  "share": "disabled"
+}
+JSON
+)
+export OPENCODE_CONFIG_CONTENT="$config"
+export OPENCODE_DISABLE_AUTOUPDATE=1
+
+# A standalone server does not get the environment the user gave their
+# background service (`opencode service set env`), so copy it over, without
+# overriding anything the caller set. On this kind of install it carries
+# OPENCODE_DISABLE_CLAUDE_CODE=1, which stops OpenCode also loading
+# ~/.claude skills on top of its own (opencode-workforce and
+# claude-workforce share skill IDs). Without it a standalone session lists
+# both sets, about 10K tokens of a 64K window. krull-opencode then sees the
+# same skills and agents as the user's normal OpenCode; only the model
+# changes. The values are flat strings (`opencode service get env`).
+_copied=()
+while IFS=$'\t' read -r _k _v; do
+  [ -n "$_k" ] && [ -z "${!_k+x}" ] && export "$_k=$_v" && _copied+=("$_k")
+done < <(timeout 10 opencode service get env 2>/dev/null \
+  | sed -nE 's/^[[:space:]]*"([A-Za-z_][A-Za-z0-9_]*)":[[:space:]]*"([^"]*)",?[[:space:]]*$/\1\t\2/p')
+[ ${#_copied[@]} -gt 0 ] && echo "  service env copied: ${_copied[*]}" >&2
+
+# --standalone goes after a subcommand that talks to a server (or first, for
+# the TUI), never when the caller chose a server of their own. Subcommands
+# that manage the install or the background service pass through untouched.
+STANDALONE=(--standalone)
+for arg in "$@"; do
+  case "$arg" in
+    --server|--server=*|--standalone) STANDALONE=(); break ;;
+  esac
+done
+
+case "${1:-}" in
+  run)
+    # OpenCode's own defaults already allow edits and ordinary shell
+    # commands, which covers what krull-claude's acceptEdits under -p is
+    # for (the proxy's shell curl to /search and /fetch included). What it
+    # still asks about is the risky remainder: commands its scanner cannot
+    # analyse, .env reads, paths outside the project. Under `run` nobody can
+    # answer, so that turn waits; blanket approval (--auto) is opt-in with
+    # KRULL_OPENCODE_AUTO=1, never the default. The denies hold either way.
+    shift
+    AUTO=()
+    [ "${KRULL_OPENCODE_AUTO:-0}" = 1 ] && AUTO=(--auto)
+    exec opencode run "${STANDALONE[@]}" "${AUTO[@]}" "$@"
+    ;;
+  mini|models|debug|session|stats|mcp|plugin|acp|api|auth)
+    sub="$1"; shift
+    exec opencode "$sub" "${STANDALONE[@]}" "$@"
+    ;;
+  ""|-*|.|/*|./*|../*|~*)
+    exec opencode "${STANDALONE[@]}" "$@"
+    ;;
+  *)
+    if [ -d "$1" ]; then
+      exec opencode "${STANDALONE[@]}" "$@"
+    fi
+    exec opencode "$@"
+    ;;
+esac

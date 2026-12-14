@@ -47,6 +47,13 @@ services:
   #
   # Every server flag lives here. KRULL_LLM_FLAGS replaces the tuning flags
   # as one string; the model path, context and listen address stay fixed.
+  # -ub 2048: the model is hybrid (recurrent layers), so a later request can
+  # only resume from a saved checkpoint at or before the first changed token.
+  # This build saves checkpoints n_ubatch tokens and just before each prompt's
+  # end, so -ub 2048 keeps the cache when a turn changes up to ~2K tokens
+  # before the end (the default 512 forced a full re-read). --cache-ram 4096
+  # caps the RAM prompt cache (default 8192 MiB) that restores the main
+  # conversation after a small side call (title, summary) takes the slot.
   # Network: ONLY on `engine-internal` (internal: true, no route out), so
   # neither the model nor llama.cpp can send anything to the internet, the
   # host, or the rest of the stack's networks. It loads from the read-only
@@ -69,7 +76,7 @@ services:
       ${KRULL_MMPROJ_FILE:+--mmproj /models/$KRULL_MMPROJ_FILE}
       -c ${KRULL_CONTEXT:-65536}
       --host 0.0.0.0 --port 8090
-      ${KRULL_LLM_FLAGS:--ngl 0 -t 4 --jinja -lm mmap -lzm on --reasoning-format deepseek -np 1}
+      ${KRULL_LLM_FLAGS:--ngl 0 -t 4 --jinja -lm mmap -lzm on --reasoning-format deepseek -np 1 -ub 2048 --cache-ram 4096}
     # The image's own HEALTHCHECK probes :8080; this server listens on 8090.
     # /health answers 503 while the model loads (~30 s from mmap), so allow a
     # start period before failures count.
