@@ -38,7 +38,7 @@ export async function GrowPage(): Promise<HTMLElement> {
       eyebrow: "Autopoiesis",
       title: "Krull grows itself.",
       subtitle:
-        "This is the driving force of the work. Krull makes and maintains its own knowledge: it tests theories against its offline library, edits its own documents, and commits what it learns with sources, on whatever model it runs.",
+        "Whatever model it runs on, Krull keeps building its own knowledge right here, offline. It tests theories against its library, edits its own documents, and commits what it learns along with the sources it pulled from. You get to watch it happen, and see why.",
     }),
   );
 
@@ -108,7 +108,7 @@ export async function GrowPage(): Promise<HTMLElement> {
       return true;
     } catch (err) {
       if (err instanceof GrowConflict) {
-        toast("Someone changed these files since the page loaded them. Showing the latest; your edit was not saved.", "error", 8000);
+        toast("Someone else changed these files after the page loaded. Here's the latest version. Your edit wasn't saved, so you may want to make it again.", "error", 8000);
         editing = null;
         await load();
       } else {
@@ -127,7 +127,7 @@ export async function GrowPage(): Promise<HTMLElement> {
       await load();
     } catch (err) {
       if (err instanceof GrowConflict) {
-        toast("Someone changed these files since the page loaded them. Showing the latest; your edit was not saved.", "error", 8000);
+        toast("Someone else changed these files after the page loaded. Here's the latest version. Your edit wasn't saved, so you may want to make it again.", "error", 8000);
         editingProof = null;
         await load();
       } else {
@@ -141,7 +141,7 @@ export async function GrowPage(): Promise<HTMLElement> {
   function paperPanel(d: GrowPayload): HTMLElement {
     const panel = panelShell(
       "Paper & theories",
-      "The paper is the living document this work follows. Each theory is a claim it makes that Krull can test against the library.",
+      "The paper is the living document behind all of this. Each theory is one claim the paper makes, something Krull can actually test against its library.",
     );
 
     const paper = el("div", "grow-paper");
@@ -205,7 +205,7 @@ export async function GrowPage(): Promise<HTMLElement> {
     }
     if (editing === "new") list.append(theoryForm(d, null));
     if (list.children.length) panel.append(list);
-    else panel.append(el("p", "grow-empty", "No theories yet. Add the first claim you want Krull to test."));
+    else panel.append(el("p", "grow-empty", "No theories yet. What's the first claim you'd like Krull to test?"));
     return panel;
   }
 
@@ -248,7 +248,7 @@ export async function GrowPage(): Promise<HTMLElement> {
     for (const p of t.proofs) list.append(editingProof === p.id ? proofForm(t, p) : proofCard(p));
     if (adding) list.append(proofForm(t, null));
     if (list.children.length) wrap.append(list);
-    else wrap.append(el("p", "grow-empty", "No proofs yet. A proof is one small claim Krull can check in a single run."));
+    else wrap.append(el("p", "grow-empty", "No proofs yet. Think of a proof as one small claim Krull can check in a single run."));
     return wrap;
   }
 
@@ -264,7 +264,7 @@ export async function GrowPage(): Promise<HTMLElement> {
         `${est ? "~" : ""}${p.size.tokens.toLocaleString()} / ${p.size.limit.toLocaleString()} tokens`,
       );
       chip.title = est
-        ? "Estimated: the engine's tokenizer did not answer."
+        ? "Estimated: the engine's tokenizer didn't answer."
         : "Counted by the running engine's tokenizer.";
       top.append(chip);
     }
@@ -291,7 +291,7 @@ export async function GrowPage(): Promise<HTMLElement> {
       note.append(
         el("strong", "grow-proof__split-label", "split this proof"),
         document.createTextNode(
-          ` It is ${p.size.method === "estimate" ? "about " : ""}${p.size.tokens.toLocaleString()} tokens, over the ${p.size.limit.toLocaleString()}-token limit: an eighth of the smallest context Krull supports, so every check fits on any model.`,
+          ` It's ${p.size.method === "estimate" ? "about " : ""}${p.size.tokens.toLocaleString()} tokens, over the ${p.size.limit.toLocaleString()}-token limit. That limit is an eighth of the smallest context Krull supports, so every check fits on any model.`,
         ),
       );
       li.append(note);
@@ -303,7 +303,7 @@ export async function GrowPage(): Promise<HTMLElement> {
         ["Why it matters", p.why],
         ["How it is checked", p.check],
         ["Library needed", p.requires.join(", "), "None listed."],
-        ["Sources", p.sources.join("\n"), "None yet: added when it has been run."],
+        ["Sources", p.sources.join("\n"), "None yet. These get added once it's been run."],
       ]),
     );
     return li;
@@ -459,7 +459,7 @@ export async function GrowPage(): Promise<HTMLElement> {
 function stagesPanel(stages: GrowStage[]): HTMLElement {
   const panel = panelShell(
     "Stages",
-    "Autopoiesis means a system that makes and maintains itself. These are the stages by which Krull keeps growing its own knowledge from its current architecture, without needing more copies of itself to grow. It edits its own documents, commits each discovery with its sources, re-tests its theories on whatever model it runs, and compiles what it learns into its library. Those mechanisms steer this work. Each stage says what it is and why it is there.",
+    "Autopoiesis means a system that makes and maintains itself. Think of a forest that reseeds its own clearings. Nobody plants the new growth; the forest does it with what's already there. That's the idea here. Krull keeps growing its own knowledge from the architecture it already has, without needing more copies of itself to do it. It edits its own documents, commits each discovery with its sources, re-tests its theories on whatever model it runs, and compiles what it learns into its library. Those mechanisms steer this work. Each stage below says what it is and why it's there, so you're never left guessing why something is happening.",
   );
   if (stages.length === 0) {
     panel.append(el("p", "grow-empty", "Stages load from the paper's blueprint"));
@@ -501,7 +501,7 @@ function itemRow(item: GrowItem): HTMLElement {
 function changesPanel(commits: GrowCommit[]): HTMLElement {
   const panel = panelShell(
     "Changes",
-    "Every edit to these documents is a commit, whether it came from this page, from Krull or from a Claude session.",
+    "Every edit to these documents becomes a commit, whether it came from this page, from Krull or from a Claude session. That way we can always look back and see how it grew.",
   );
   if (commits.length === 0) {
     panel.append(el("p", "grow-empty", "No changes yet."));
