@@ -234,8 +234,17 @@ install_function \
 # them in Admin Panel > Settings > Interface.
 echo ""
 echo "Disabling auxiliary task generation (title/tags/follow-up/autocomplete)..."
-TASK_CONFIG=$(webui_api GET "/api/v1/tasks/config")
-if [ -n "$TASK_CONFIG" ] && echo "$TASK_CONFIG" | python3 -c "import sys,json; json.load(sys.stdin)" 2>/dev/null; then
+# Open WebUI moved this from /api/v1/tasks to /api/v1/system_model; an
+# unknown path answers with the HTML app shell, so the JSON check here
+# tells the two apart. Newest first.
+TASK_PATH=""
+for p in /api/v1/system_model /api/v1/tasks; do
+    TASK_CONFIG=$(webui_api GET "$p/config")
+    if echo "$TASK_CONFIG" | python3 -c "import sys,json; json.load(sys.stdin)" 2>/dev/null; then
+        TASK_PATH="$p"; break
+    fi
+done
+if [ -n "$TASK_PATH" ]; then
     PATCHED=$(echo "$TASK_CONFIG" | python3 -c "
 import sys, json
 cfg = json.load(sys.stdin)
@@ -246,7 +255,7 @@ cfg['ENABLE_AUTOCOMPLETE_GENERATION'] = False
 cfg['ENABLE_RETRIEVAL_QUERY_GENERATION'] = False
 print(json.dumps(cfg))
 ")
-    RESP=$(webui_api POST "/api/v1/tasks/config/update" "$PATCHED")
+    RESP=$(webui_api POST "$TASK_PATH/config/update" "$PATCHED")
     if echo "$RESP" | python3 -c "import sys,json; json.load(sys.stdin)" 2>/dev/null >/dev/null; then
         echo "[+] Task generation disabled"
     else
@@ -608,8 +617,11 @@ fi
 # comment shows the Wayland mount that enables it.
 
 # --- Sentinel: mark setup complete so start.sh won't re-run it on every boot ---
+# The second line records the engine Open WebUI was pointed at; start.sh
+# re-runs setup when .env's UPSTREAM_URL no longer matches it (an engine
+# switch), because Open WebUI keeps its saved connection over the env var.
 mkdir -p "$PROJECT_DIR/data"
-date -Iseconds > "$PROJECT_DIR/data/.setup-complete"
+{ date -Iseconds; echo "UPSTREAM_URL=$ENGINE_URL"; } > "$PROJECT_DIR/data/.setup-complete"
 
 echo ""
 echo "============================================"
