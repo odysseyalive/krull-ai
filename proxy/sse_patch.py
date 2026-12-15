@@ -4506,8 +4506,15 @@ def compact_context(messages: list) -> list:
     This prevents the infinite-loop problem where the model loses context
     about what it was doing, rediscovers the same issue, and repeats.
     """
-    max_ctx = int(os.environ.get("CONTEXT_COMPACT_LIMIT", str(NUM_CTX)))
-    threshold = int(max_ctx * 0.75)
+    # A last-resort guard, not routine compaction. Claude Code and OpenCode
+    # compact on their own (krull-claude and krull-opencode tell them the
+    # window), so the proxy steps in only when a request would
+    # not fit the engine's window at all: NUM_CTX, the window
+    # scripts/detect-backend.sh sized for Halogen or llama.cpp, less room
+    # for the reply. It then compacts to half that, so the next turns do
+    # not trip it again. (It used to fire at 0.75 x CONTEXT_COMPACT_LIMIT,
+    # itself 75% of the window: about 56%, ahead of the clients' own.)
+    threshold = NUM_CTX - min(32768, NUM_CTX // 4)
 
     total_tokens = sum(_msg_tokens(m) for m in messages)
 
@@ -4528,7 +4535,7 @@ def compact_context(messages: list) -> list:
     # ── Budget: how many tokens can the summary use? ──────────────────
     system_tokens = sum(_msg_tokens(m) for m in system_messages)
     # Reserve 40% of remaining budget for recent messages, 60% for summary
-    remaining_budget = threshold - system_tokens
+    remaining_budget = threshold // 2 - system_tokens
     recent_budget = int(remaining_budget * 0.4)
     summary_budget = int(remaining_budget * 0.55)  # leave 5% margin
 

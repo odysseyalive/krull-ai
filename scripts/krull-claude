@@ -129,19 +129,20 @@ fi
 #     re-reads the whole prompt each time on a slow engine
 #     (services/api/claude.ts:2470, :807).
 #   CLAUDE_CODE_AUTO_COMPACT_WINDOW / CLAUDE_AUTOCOMPACT_PCT_OVERRIDE —
-#     Claude Code floors the window at 100k, so a 64K engine window alone
-#     no longer moves its compaction point. Keep the window at the floor
-#     and set the percentage so the threshold lands at or below
-#     KRULL_COMPACT_LIMIT, where the proxy compacts
-#     (services/compact/autoCompact.ts:33-49, :79-88; the threshold is
-#     min(pct% of (window - 20000), window - 20000 - 13000)).
+#     Claude Code compacts by its own rule given the engine's real window:
+#     min(pct% of (window - 20000), window - 20000 - 13000)
+#     (services/compact/autoCompact.ts:33-49, :79-88). It floors the window
+#     at 100k, so under that (the 64K CPU engine) the percentage pulls the
+#     threshold back to where its rule would put it on the real window.
+#     At 100k and above the percentage is 100: Claude Code's own default.
 # All overridable from the environment.
 KRULL_UPSTREAM_MS=$(( ${KRULL_UPSTREAM_TIMEOUT:-600} * 1000 ))
 KRULL_CC_WINDOW=${KRULL_NUM_CTX:-65536}
 [ "$KRULL_CC_WINDOW" -lt 100000 ] && KRULL_CC_WINDOW=100000
-KRULL_COMPACT_AT="$(grep -E '^KRULL_COMPACT_LIMIT=' "${KRULL_ENV_FILE:-/dev/null}" 2>/dev/null | tail -1 | grep -oE '[0-9]+' | head -1)"
-KRULL_COMPACT_AT=${KRULL_COMPACT_AT:-$(( ${KRULL_NUM_CTX:-65536} * 3 / 4 ))}
-KRULL_COMPACT_PCT=$(( KRULL_COMPACT_AT * 100 / (KRULL_CC_WINDOW - 20000) ))
+KRULL_COMPACT_PCT=100
+if [ "${KRULL_NUM_CTX:-65536}" -lt 100000 ]; then
+  KRULL_COMPACT_PCT=$(( (${KRULL_NUM_CTX:-65536} - 33000) * 100 / (KRULL_CC_WINDOW - 20000) ))
+fi
 [ "$KRULL_COMPACT_PCT" -lt 1 ] && KRULL_COMPACT_PCT=1
 [ "$KRULL_COMPACT_PCT" -gt 100 ] && KRULL_COMPACT_PCT=100
 ANTHROPIC_AUTH_TOKEN=sk-local-dev-key \

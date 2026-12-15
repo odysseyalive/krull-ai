@@ -35,20 +35,10 @@ env_int() { env_get "$1" | grep -oE '[0-9]+' | head -1; }
 context="$(env_int KRULL_CONTEXT)"
 [ -n "$context" ] || context="$(env_int OLLAMA_NUM_CTX)"
 context="${context:-65536}"
-# OpenCode compacts automatically at (window - compaction.buffer), where the
-# buffer defaults to 15% (at least 16K). The proxy compacts at
-# KRULL_COMPACT_LIMIT (75% of the window by default), so the buffer is the
-# remainder and OpenCode compacts at the same point instead of sending a
-# prompt the proxy has to cut. limit.output is only the per-request
-# generation cap (max_tokens); the proxy clamps the engine's real length.
-# A missing, stale or out-of-range limit (under half the window, or past
-# it) falls back to the proxy's own 75% default, so OpenCode never compacts
-# after every reply or never at all.
-compact="$(env_int KRULL_COMPACT_LIMIT)"
-if [ -z "$compact" ] || [ "$compact" -lt $(( context / 2 )) ] || [ "$compact" -ge "$context" ]; then
-  compact=$(( context * 3 / 4 ))
-fi
-buffer=$(( context - compact ))
+# OpenCode compacts by its own rule at (window - compaction.buffer), the
+# buffer defaulting to 15% (at least 16K), so it is told the real window and
+# nothing else. limit.output is only the per-request generation cap
+# (max_tokens); the proxy clamps the engine's real length.
 output=8192
 # The first turn of a session on the CPU engine reads OpenCode's whole prompt
 # before any token comes back (many minutes), so the provider timeouts follow
@@ -111,7 +101,7 @@ _krull_pid=$$
 #   model / agents.title — the main loop and OpenCode's title side call both
 #     go to the local route, as krull-claude's ANTHROPIC_SMALL_FAST_MODEL
 #     does. Nothing leaves the machine.
-#   compaction — buffer as above; background:false because a summary written
+#   compaction — OpenCode's own buffer; background:false because a summary written
 #     ahead of time is an extra model call queued on a single-slot engine.
 #   policies — only the local provider may be used, so a session cannot
 #     drift to a cloud provider the user is signed in to.
@@ -151,7 +141,7 @@ config=$(cat <<JSON
       }
     }
   },
-  "compaction": { "buffer": $buffer, "background": false },
+  "compaction": { "background": false },
   "model": "krull/$route",
   "agents": { "title": { "model": "krull/$route" } },
   "policies": [

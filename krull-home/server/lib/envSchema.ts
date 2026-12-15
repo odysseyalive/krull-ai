@@ -44,7 +44,7 @@ export const ENV_SCHEMA: EnvField[] = [
   {
     key: "KRULL_BACKEND",
     label: "Inference engine",
-    description: `strata (GPU), halogen (AMD Strix Halo GPU, imported .hgn model) or llamacpp (CPU). ${DETECTED}`,
+    description: `strata (GPU), halogen (AMD Strix Halo GPU with 48 GiB+ unified memory, or an imported .hgn model) or llamacpp (CPU). ${DETECTED}`,
     kind: "text",
     group: "Engine",
     affects: [],
@@ -79,15 +79,6 @@ export const ENV_SCHEMA: EnvField[] = [
     readOnly: true,
   },
   {
-    key: "KRULL_COMPACT_LIMIT",
-    label: "Auto-compact threshold",
-    description: `Token count at which the SSE proxy compacts history: 75% of the context window. ${DETECTED}`,
-    kind: "number",
-    group: "Engine",
-    affects: [],
-    readOnly: true,
-  },
-  {
     key: "KRULL_ACTIVE_MODEL",
     label: "Imported model",
     description:
@@ -99,8 +90,17 @@ export const ENV_SCHEMA: EnvField[] = [
   },
   {
     key: "KRULL_MODEL_FILE",
-    label: "Imported model file",
-    description: `The imported model's file relative to data/models, which the engine loads. ${DETECTED}`,
+    label: "Model file",
+    description: `The imported model's file (or the shipped Halogen pack's) relative to data/models, which the engine loads. ${DETECTED}`,
+    kind: "text",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
+    key: "KRULL_HALOGEN_DIR",
+    label: "Halogen model folder",
+    description: `The one data/models folder krull-halogen mounts: the imported model's, or the shipped pack's. ${DETECTED}`,
     kind: "text",
     group: "Engine",
     affects: [],
@@ -227,7 +227,7 @@ export const ENV_SCHEMA: EnvField[] = [
     key: "PHOTON_COUNTRY_CODE",
     label: "Geocoding country",
     description:
-      "Restrict Photon geocoding to one country (ISO 3166-1 alpha-2). Leave empty for worldwide.",
+      "Restrict Photon geocoding to one region: a country code or name (us, de, japan) or a continent (europe). Only regions with a prebuilt Photon index work. Leave empty for worldwide (~60 GB download).",
     kind: "text",
     default: "",
     group: "Geocoding",
@@ -244,10 +244,9 @@ export const ENV_SCHEMA: EnvField[] = [
     affects: ["krull-tileserver"],
   },
   // Legacy Ollama path. Ollama no longer starts by default, and nothing in
-  // krull-home pulls or re-tunes Ollama models any more. OLLAMA_NUM_CTX and
-  // CONTEXT_COMPACT_LIMIT no longer reach the SSE proxy: compose passes it
-  // KRULL_CONTEXT and KRULL_COMPACT_LIMIT under those names, so a save here
-  // must not recreate the proxy with the legacy values.
+  // krull-home pulls or re-tunes Ollama models any more. OLLAMA_NUM_CTX no
+  // longer reaches the SSE proxy: compose passes it KRULL_CONTEXT under that
+  // name, so a save here must not recreate the proxy with the legacy value.
   {
     key: "OLLAMA_MODEL",
     label: "Ollama model",
@@ -344,15 +343,6 @@ export const ENV_SCHEMA: EnvField[] = [
     description: `Baked into a model by ./krull pull-model. ${LEGACY_NOTE}`,
     kind: "number",
     default: "4096",
-    group: LEGACY,
-    affects: [],
-  },
-  {
-    key: "CONTEXT_COMPACT_LIMIT",
-    label: "Ollama auto-compact threshold",
-    description: `Replaced by KRULL_COMPACT_LIMIT, which the SSE proxy now uses. ${LEGACY_NOTE}`,
-    kind: "number",
-    default: "98304",
     group: LEGACY,
     affects: [],
   },

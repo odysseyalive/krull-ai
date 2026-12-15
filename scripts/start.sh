@@ -168,16 +168,16 @@ ensure_env_default OLLAMA_TEMPERATURE      "0.8"
 ensure_env_default OLLAMA_TOP_P            "0.8"
 ensure_env_default OLLAMA_TOP_K            "20"
 ensure_env_default OLLAMA_PRESENCE_PENALTY "1.5"
-ensure_env_default CONTEXT_COMPACT_LIMIT   "98304"
 ensure_env_default WEBUI_SECRET_KEY        "changeme-generate-a-real-key"
 ensure_env_default LITELLM_MASTER_KEY      "sk-local-dev-key"
 ensure_env_default FAA_EDITION             "03-19-2026"
 # PHOTON_COUNTRY_CODE intentionally not defaulted — empty means worldwide coverage.
 
-# Pick the inference engine from the hardware (Strata on a supported GPU,
-# llama.cpp on the CPU otherwise) and write it to .env: KRULL_BACKEND,
-# KRULL_MODEL, KRULL_CONTEXT, UPSTREAM_*, and COMPOSE_PROFILES=cpu for the
-# krull-llm container.
+# Pick the inference engine from the hardware (Halogen on an AMD Strix Halo
+# that can hold its pack, Strata on another supported GPU, llama.cpp on the
+# CPU otherwise) and write it to .env: KRULL_BACKEND, KRULL_MODEL,
+# KRULL_CONTEXT, UPSTREAM_*, and COMPOSE_PROFILES=cpu for the krull-llm
+# container (halogen for krull-halogen).
 echo "[+] Detecting inference engine..."
 "$SCRIPT_DIR/detect-backend.sh" --write
 # shellcheck source=lib/krull-backend.sh
@@ -277,6 +277,7 @@ echo "[+] start.sh will not pull updates — use ./scripts/update.sh for that"
 mkdir -p "$PROJECT_DIR/data/ollama" "$PROJECT_DIR/data/webui" "$PROJECT_DIR/data/tiles" "$PROJECT_DIR/data/photon"
 mkdir -p "$PROJECT_DIR/data/searxng"
 mkdir -p "$PROJECT_DIR/data/models" "$PROJECT_DIR/data/strata" "$PROJECT_DIR/data/heretic"
+mkdir -p "$PROJECT_DIR/zim"
 
 # Write default SearXNG config if it doesn't exist
 if [ ! -f "$PROJECT_DIR/data/searxng/settings.yml" ]; then
@@ -355,6 +356,20 @@ if [ "$KRULL_BACKEND" = strata ]; then
         echo "    which runs: KRULL_STRATA_KEY=<from .env> strata ${KRULL_STRATA_ARGS[*]}"
         [ -n "$STRATA_BIN" ] || echo "    Strata is not installed; install it first (see Strata's INSTALL.md)."
     fi
+elif [ "$KRULL_BACKEND" = halogen ] && [ "${KRULL_HALOGEN_DIR:-}" = "$KRULL_HGN_DIR" ]; then
+    # The shipped Halogen pack (no imported model): every file
+    # ./krull install-model downloads must be there.
+    MISSING_HGN=0
+    while read -r f; do
+        [ -f "$PROJECT_DIR/data/models/$KRULL_HGN_DIR/$f" ] || MISSING_HGN=1
+    done < <(krull_hgn_files)
+    if [ "$MISSING_HGN" -eq 0 ]; then
+        echo "[+] Halogen pack data/models/$KRULL_HGN_DIR found"
+        echo "    krull-halogen loads the model for several minutes; its health stays 'starting' until it answers."
+    else
+        echo "[!] The Halogen pack is missing from data/models/$KRULL_HGN_DIR/ (about 40 GB)."
+        echo "    Download it with: ./krull install-model   (krull-halogen cannot start until then)"
+    fi
 elif [ -n "${KRULL_MODEL_FILE:-}" ]; then
     # An imported model (KRULL_ACTIVE_MODEL), on llama.cpp or Halogen.
     if [ -f "$PROJECT_DIR/data/models/$KRULL_MODEL_FILE" ]; then
@@ -400,6 +415,18 @@ if [ ! -f "$PROJECT_DIR/data/.setup-complete" ]; then
     echo ""
     echo "============================================"
     echo "  First boot detected — running setup..."
+    echo "============================================"
+    echo ""
+    "$SCRIPT_DIR/setup.sh"
+elif [ "$(krull_env_get "$PROJECT_DIR/data/.setup-complete" UPSTREAM_URL)" \
+        != "$(krull_env_get "$ENV_FILE" UPSTREAM_URL)" ]; then
+    # The engine changed since setup last ran (a model import, or the
+    # hardware check picked another engine). Open WebUI keeps the connection
+    # setup saved and ignores OPENAI_API_BASE_URL, so chat would still ask the
+    # old engine. setup.sh is idempotent (./krull update runs it every time).
+    echo ""
+    echo "============================================"
+    echo "  Engine changed — re-running setup to point chat at it..."
     echo "============================================"
     echo ""
     "$SCRIPT_DIR/setup.sh"
