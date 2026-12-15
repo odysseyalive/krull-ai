@@ -439,7 +439,9 @@ services:
   # LiteLLM / sse-proxy path.
   #
   # Network: the broker is ONLY on `web-internal` (internal: true, no route out),
-  # shared with egress-proxy, SearXNG and Open WebUI. Its one way to the internet
+  # shared with egress-proxy, SearXNG, Open WebUI and web-relay (krull-home's
+  # page reads come through web-relay; krull-home itself is never on
+  # web-internal). Its one way to the internet
   # is krull-egress-proxy, which checks every connection's RESOLVED address and
   # refuses loopback, private, link-local/metadata, CGNAT and Docker ranges, so a
   # redirect or DNS rebind cannot steer Chromium into them. Anything that ignores
@@ -522,6 +524,44 @@ services:
       - no-new-privileges:true
     volumes:
       - ./egress-proxy:/config:ro
+
+  # krull-home's one door to the web broker, for the Autopoiesis research
+  # chat's web_read tool (krull-home/server/lib/growChat.ts). krull-home runs
+  # as root with the Docker socket, so it must never join web-internal: the
+  # broker's Chromium could then reach it. The relay sits on web-internal and
+  # on home-web, a network it shares only with krull-home, and forwards one
+  # operation: POST /read {url} -> one broker POST /load for that http(s)
+  # URL, answered with the page's readable text (cut to
+  # RELAY_MAX_TEXT_CHARS), its title and URL. Anything else is refused. It
+  # listens only on its home-web address and answers only the address
+  # krull-home resolves to, so nothing on web-internal can connect to it; it
+  # connects to nothing but the broker's fixed URL (no proxy, no redirects),
+  # so nothing can make it call krull-home. The broker's URL guard and
+  # krull-egress-proxy still judge every page it asks for. Standard-library
+  # Python, read-only, nobody, no capabilities. See web-relay/relay.py.
+  web-relay:
+    build: ./web-relay
+    container_name: krull-web-relay
+    # Python is PID 1; init passes it SIGTERM.
+    init: true
+    restart: "no"
+    depends_on:
+      - web-broker
+    networks:
+      - web-internal
+      - home-web
+    environment:
+      - RELAY_BROKER_URL=http://krull-web-broker:8130
+      - RELAY_CLIENT_HOST=krull-home
+      - RELAY_PORT=8140
+      - RELAY_TIMEOUT_S=${RELAY_TIMEOUT_S:-120}
+      - RELAY_MAX_TEXT_CHARS=${RELAY_MAX_TEXT_CHARS:-100000}
+    user: "65534:65534"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
 
   sse-proxy:
     build: ./proxy
@@ -687,10 +727,12 @@ services:
     container_name: krull-home
     restart: "no"
     # default for the rest of the stack; engine-internal so the Settings page
-    # can ask the engine whether it is up and count tokens with it.
+    # can ask the engine whether it is up and count tokens with it; home-web
+    # to reach krull-web-relay (and only it), never web-internal.
     networks:
       - default
       - engine-internal
+      - home-web
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -737,6 +779,9 @@ services:
 # bridge gateway either; containers on it still reach each other by name.
 # egress-out: krull-egress-proxy's own outbound network, shared with nothing
 # else in the stack.
+# home-web: krull-home and krull-web-relay only, so the chat can ask the
+# relay for a page read while krull-home stays off web-internal. Same
+# guarantees as web-internal (internal: true, no host-side IPv4 address).
 # engine-internal: the inference engines' only network (krull-llm,
 # krull-halogen), shared with their callers (sse-proxy, Open WebUI,
 # krull-home) and llm-relay. A model or its runtime must not be able to send
@@ -750,6 +795,10 @@ networks:
     driver_opts:
       com.docker.network.bridge.inhibit_ipv4: "true"
   engine-internal:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.inhibit_ipv4: "true"
+  home-web:
     internal: true
     driver_opts:
       com.docker.network.bridge.inhibit_ipv4: "true"
