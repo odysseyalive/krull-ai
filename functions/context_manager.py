@@ -21,10 +21,27 @@ from pydantic import BaseModel, Field
 from typing import Optional
 import logging
 
-# Import tokenizer util (tiktoken fallback)
-from .token_utils import count_tokens
+# Open WebUI loads each function as one standalone module, so helpers must
+# live in this file: a relative import fails with "no known parent package".
+try:
+    import tiktoken
 
-logging.basicConfig(filename="/app/logs/proxy_compact.log", level=logging.INFO)
+    _enc = tiktoken.get_encoding("cl100k_base")
+
+    def count_tokens(text: str) -> int:
+        if not text:
+            return 0
+        return len(_enc.encode(text))
+except Exception:
+    # Conservative fallback: 3 chars/token so compaction triggers early.
+    def count_tokens(text: str) -> int:
+        if not text:
+            return 0
+        return max(1, len(text) // 3)
+
+# Module logger, not basicConfig: this runs inside the Open WebUI process,
+# whose logging this must not reconfigure (and /app/logs does not exist there).
+log = logging.getLogger(__name__)
 
 
 class Filter:
@@ -77,7 +94,7 @@ class Filter:
         threshold = int(self.valves.max_context_tokens * self.valves.compact_threshold)
 
         # Log for observability
-        logging.info("context_manager: total_tokens=%d threshold=%d", total_tokens, threshold)
+        log.info("context_manager: total_tokens=%d threshold=%d", total_tokens, threshold)
 
         if total_tokens <= threshold:
             return body
@@ -116,7 +133,7 @@ class Filter:
 
         body["messages"] = system_messages + [note] + recent_messages
 
-        logging.info(
+        log.info(
             "context_manager: compaction triggered dropped=%d orig_tokens=%d threshold=%d",
             len(old_messages), total_tokens, threshold,
         )

@@ -13,10 +13,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-# context_manager.py calls logging.basicConfig(filename="/app/logs/...") at
-# import; that path exists only inside the Open WebUI container. basicConfig is
-# a no-op once the root logger has a handler, so configure one first. The
-# filter's own behaviour is untouched.
+# Show the filter's warnings on stderr.
 logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
 
 from functions.context_manager import Filter  # noqa: E402
