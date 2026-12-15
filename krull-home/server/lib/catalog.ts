@@ -33,6 +33,8 @@ export interface CatalogPackage {
   /** Set for an entry Krull builds by crawling a website (the CRAWL list in
    *  scripts/download-knowledge.sh) instead of downloading a Kiwix file. */
   crawl?: CrawlSpec;
+  /** The catalog's own file name, when `file` names a newer edition found on disk. */
+  pinnedFile?: string;
 }
 
 export type Crawler = "zimit" | "e2e";
@@ -410,6 +412,34 @@ function parseCrawl(text: string): CatalogPackage[] {
   return out;
 }
 
+/**
+ * A dated Kiwix file name, <base>_<YYYY-MM>.zim, split into its book and
+ * its edition. Null for any other name.
+ */
+export function zimEdition(file: string): { base: string; date: string } | null {
+  const m = /^(.+)_(\d{4}-\d{2})\.zim$/.exec(file);
+  return m ? { base: m[1], date: m[2] } : null;
+}
+
+/**
+ * Whether `file` (a name in the package's target folder) is this package,
+ * by the same rules loadCatalog uses to call a package installed: a crawl
+ * entry's dated edition, a map region's <key>.pmtiles, or a Kiwix book's
+ * file of the same base with any edition date. `older` is set when that
+ * edition predates the catalog pin, which loadCatalog does not count as
+ * installed (the page offers the newer one).
+ */
+export function fileIsPackage(pkg: CatalogPackage, file: string): { older: boolean } | null {
+  if (pkg.crawl) return crawlEditionRe(pkg.key).test(file) ? { older: false } : null;
+  if (pkg.kind === "maps") return file === `${pkg.key}.pmtiles` ? { older: false } : null;
+  const pinned = pkg.pinnedFile ?? pkg.file;
+  if (file === pinned) return { older: false };
+  const pin = zimEdition(pinned);
+  const ed = zimEdition(file);
+  if (!pin || !ed || ed.base !== pin.base) return null;
+  return { older: ed.date < pin.date };
+}
+
 /** zim/<key>_<YYYY-MM-DD>.zim: a crawl entry's built editions. */
 export function crawlEditionRe(key: string): RegExp {
   return new RegExp(`^${key}_(\\d{4}-\\d{2}-\\d{2})\\.zim$`);
@@ -590,6 +620,28 @@ function parseMaps(text: string): CatalogPackage[] {
   return out;
 }
 
+/**
+ * The extra map files scripts/download-maps.sh puts beside a region's
+ * <key>.pmtiles in data/tiles: global and per-region terrain, and the
+ * nautical and aero chart sections. Their names, for recognising them in
+ * a backup: null when `file` is none of them.
+ */
+export async function mapExtraFor(repo: string, file: string): Promise<string | null> {
+  if (file === "terrain-global.pmtiles") return "Global terrain";
+  const text = await fs.readFile(path.join(repo, SCRIPTS.maps), "utf8");
+  let m = /^terrain-(.+)\.pmtiles$/.exec(file);
+  if (m) {
+    const region = parseMaps(text).find((p) => p.key === m![1]);
+    return region ? `Terrain for ${region.name}` : null;
+  }
+  m = /^(nautical|aero)-(.+)\.mbtiles$/.exec(file);
+  if (m) {
+    const sections = parseChartSections(text, m[1] === "nautical" ? "NCDS_SECTIONS" : "FAA_SECTIONS");
+    if (sections.some((s) => s.id === m![2])) return `${m[1] === "nautical" ? "Nautical" : "Aero"} chart ${m[2]}`;
+  }
+  return null;
+}
+
 function prettyName(key: string): string {
   // TED keeps its all-caps brand when we strip the prefix. Handled
   // before the generic title-caser runs so "TED" doesn't become "Ted".
@@ -639,7 +691,7 @@ function prettyWikipediaName(key: string): string {
  *   { ok: false, reason: "magic" }         — wrong file format
  *   { ok: false, reason: "truncated" }     — partial download
  */
-async function inspectPackageFile(
+export async function inspectPackageFile(
   filePath: string,
   kind: PackageKind,
 ): Promise<
@@ -771,15 +823,11 @@ export async function loadCatalog(repo: string): Promise<Catalog> {
       continue;
     }
     if (pkg.kind === "maps" || zimFiles.includes(pkg.file)) continue;
-    const pin = /^(.+)_(\d{4}-\d{2})\.zim$/.exec(pkg.file);
-    if (!pin) continue;
-    const [, base, pinDate] = pin;
-    const newer = zimFiles
-      .map((f) => /^(.+)_(\d{4}-\d{2})\.zim$/.exec(f))
-      .filter((m): m is RegExpExecArray => !!m && m[1] === base && m[2] >= pinDate)
-      .map((m) => m[0])
-      .sort();
-    if (newer.length > 0) pkg.file = newer[newer.length - 1];
+    const newer = zimFiles.filter((f) => fileIsPackage(pkg, f)?.older === false).sort();
+    if (newer.length > 0) {
+      pkg.pinnedFile = pkg.file;
+      pkg.file = newer[newer.length - 1];
+    }
   }
 
   await Promise.all(

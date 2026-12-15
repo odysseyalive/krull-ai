@@ -12,6 +12,19 @@ import { restartContainer, isRestartable } from "../lib/docker.js";
 import { startCrawl, stopCrawlForRestart } from "../lib/crawler.js";
 import { installQueue } from "../lib/installQueue.js";
 import {
+  LibraryFileError,
+  listLibraryFiles,
+  openLibraryFile,
+  parseRange,
+  openImport,
+  writeImportSlice,
+  checkImport,
+  cancelImport,
+  claimForPlacing,
+  placeImport,
+  sweepImportLeftovers,
+} from "../lib/libraryFiles.js";
+import {
   readStateWithProgress,
   readErrors,
   readStateSync,
@@ -295,6 +308,161 @@ router.post("/library/delete", async (req, res) => {
   res.json({ jobId: job.id, kind: pkg.kind, key: pkg.key, position });
 });
 
+/* ---------- Back up and import (lib/libraryFiles.ts) ---------- */
+
+function sendFileError(res: import("express").Response, err: unknown): void {
+  if (err instanceof LibraryFileError) {
+    res.status(err.status).json({ error: err.message, ...err.body });
+    return;
+  }
+  res.status(500).json({ error: (err as Error).message });
+}
+
+/** Every library file on disk with its size and package: what to copy for a backup. */
+router.get("/library/files", async (_req, res) => {
+  try {
+    res.json(await listLibraryFiles());
+  } catch (err) {
+    sendFileError(res, err);
+  }
+});
+
+/**
+ * Download one library file: dir is zim or tiles. Range requests are
+ * answered (one range), with an ETag and Last-Modified so a resumed
+ * download (If-Range) only continues the same file.
+ */
+router.get("/library/file/:dir/:name", async (req, res) => {
+  let opened;
+  try {
+    opened = await openLibraryFile(req.params.dir, req.params.name);
+  } catch (err) {
+    sendFileError(res, err);
+    return;
+  }
+  const { handle, size, mtimeMs, name } = opened;
+  const etag = `"${size.toString(16)}-${Math.floor(mtimeMs).toString(16)}"`;
+  const lastModified = new Date(mtimeMs).toUTCString();
+  let range = parseRange(req.get("range"), size);
+  const ifRange = req.get("if-range");
+  if (range && ifRange && ifRange !== etag && ifRange !== lastModified) range = null;
+  res.set({
+    "Accept-Ranges": "bytes",
+    "Content-Type": "application/octet-stream",
+    "Content-Disposition": `attachment; filename="${name}"`,
+    ETag: etag,
+    "Last-Modified": lastModified,
+    "Cache-Control": "no-store",
+  });
+  if (range === "unsatisfiable") {
+    await handle.close();
+    res.status(416).set("Content-Range", `bytes */${size}`).end();
+    return;
+  }
+  const start = range ? range.start : 0;
+  const end = range ? range.end : size - 1;
+  if (range) res.status(206).set("Content-Range", `bytes ${start}-${end}/${size}`);
+  res.set("Content-Length", String(size === 0 ? 0 : end - start + 1));
+  if (req.method === "HEAD" || size === 0) {
+    await handle.close();
+    res.end();
+    return;
+  }
+  const stream = handle.createReadStream({ start, end, autoClose: true });
+  stream.on("error", () => res.destroy());
+  res.on("close", () => stream.destroy());
+  stream.pipe(res);
+});
+
+/** Open an import: { name, bytes, head } (head: the first bytes, hex). */
+router.post("/library/import", async (req, res) => {
+  try {
+    res.json(await openImport((req.body ?? {}) as Record<string, unknown>));
+  } catch (err) {
+    sendFileError(res, err);
+  }
+});
+
+/**
+ * One slice of the file at ?offset=, streamed to disk as the repo owner.
+ * Sent as application/octet-stream, which index.ts's JSON parser leaves
+ * unread.
+ */
+router.put("/library/import/:id", async (req, res) => {
+  const len = req.get("content-length");
+  try {
+    res.json(await writeImportSlice(req.params.id, req.query.offset, len === undefined ? null : Number(len), req));
+  } catch (err) {
+    if (!req.complete) res.setHeader("Connection", "close");
+    sendFileError(res, err);
+  }
+});
+
+/** Read the uploaded file and name its package; an unknown file is deleted (422). */
+router.post("/library/import/:id/check", async (req, res) => {
+  try {
+    res.json(await checkImport(req.params.id));
+  } catch (err) {
+    sendFileError(res, err);
+  }
+});
+
+/**
+ * Put the checked file in place, through the install queue: { replace }
+ * must be true when the package is installed already (409 code confirm
+ * otherwise). Then kiwix or tileserver restarts, as after an install.
+ */
+router.post("/library/import/:id/finish", (req, res) => {
+  const replace = (req.body as { replace?: unknown } | undefined)?.replace === true;
+  try {
+    const s = claimForPlacing(req.params.id, replace);
+    const rec = s.recognised;
+    const kind = rec.kind ?? "maps";
+    const job = createJob(`${kind}-import`, rec.key ?? rec.file);
+    const position = installQueue.enqueue(job, `Import ${rec.name}`, async () => {
+      pushEvent(job, { phase: "downloading", message: `Importing ${rec.file}…`, timestamp: Date.now() });
+      let placed: { file: string; removed: string[] };
+      try {
+        placed = await placeImport(s);
+      } catch (err) {
+        pushEvent(job, { phase: "failed", error: (err as Error).message, timestamp: Date.now() });
+        return;
+      }
+      console.log(
+        `[krull-home] library import: ${rec.dir === "zim" ? "zim" : "data/tiles"}/${placed.file}` +
+          (placed.removed.length ? ` (removed ${placed.removed.join(", ")})` : ""),
+      );
+      const container = affectedContainer(kind);
+      if (container && isRestartable(container)) {
+        pushEvent(job, { phase: "restarting", message: `Restarting ${container}`, timestamp: Date.now() });
+        try {
+          await restartContainer(container);
+        } catch (err) {
+          pushEvent(job, {
+            phase: "failed",
+            error: `imported ${placed.file} but failed to restart ${container}: ${(err as Error).message}`,
+            timestamp: Date.now(),
+          });
+          return;
+        }
+      }
+      pushEvent(job, { phase: "done", message: `Imported ${rec.name} (${placed.file})`, timestamp: Date.now() });
+    });
+    res.json({ jobId: job.id, position, match: rec });
+  } catch (err) {
+    sendFileError(res, err);
+  }
+});
+
+router.delete("/library/import/:id", async (req, res) => {
+  try {
+    await cancelImport(req.params.id);
+    res.json({ ok: true });
+  } catch (err) {
+    sendFileError(res, err);
+  }
+});
+
 router.get("/jobs/:id/stream", (req, res) => {
   const job = getJob(req.params.id);
   if (!job) {
@@ -404,6 +572,11 @@ function enqueueDelete(pkg: CatalogPackage): { job: Job; position: number } {
  * catalog no longer knows is dropped with a log line.
  */
 export async function restoreLibraryQueue(): Promise<void> {
+  // An import's upload cannot outlive the process that took it: remove
+  // the half-uploaded files a restart left behind.
+  await sweepImportLeftovers().catch((err) =>
+    console.log(`[krull-home] library import: could not clean up old uploads: ${(err as Error).message}`),
+  );
   const saved = readStateSync();
   const entries = [
     ...(saved.active && saved.active.phase !== "done" && saved.active.phase !== "failed"
@@ -428,6 +601,10 @@ export async function restoreLibraryQueue(): Promise<void> {
       } else if (kind.endsWith("-delete")) {
         const pkg = await findPackage(kind.slice(0, -"-delete".length), key);
         if (pkg?.installed) { enqueueDelete(pkg); restored++; }
+        continue;
+      } else if (kind.endsWith("-import")) {
+        // Its upload was swept above; the page has to send the file again.
+        console.log(`[krull-home] download queue: dropped ${id} (an import does not survive a restart)`);
         continue;
       } else {
         const pkg = await findPackage(kind, key);
