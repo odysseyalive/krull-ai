@@ -4,6 +4,7 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 ZIM_DIR="$PROJECT_DIR/zim"
+mkdir -p "$ZIM_DIR"
 
 # Shared progress + error log helpers (see scripts/lib/download-log.sh).
 # shellcheck source=lib/download-log.sh
@@ -75,11 +76,19 @@ echo "Destination: $ZIM_DIR/"
 echo ""
 
 if [ -f "$ZIM_DIR/$FILE" ]; then
-    echo "File already exists. Resume download? (y/n)"
-    read -r REPLY
-    if [ "$REPLY" != "y" ]; then
-        echo "Cancelled."
-        exit 0
+    if [ -t 0 ]; then
+        echo "File already exists. Resume download? (y/n)"
+        read -r REPLY
+        if [ "$REPLY" != "y" ]; then
+            echo "Cancelled."
+            exit 0
+        fi
+    else
+        # Non-interactive (the library's queue, or a resume after a
+        # restart): stdin is closed, so `read` failed under `set -e` and
+        # the job died before curl ran. Resume instead, as download-maps.sh
+        # does; dl_run_curl wipes the partial itself if upstream changed.
+        echo "[*] Existing file detected; resuming it"
     fi
 fi
 
@@ -101,9 +110,15 @@ trap _dl_on_exit EXIT
 if ! dl_run_curl "$ZIM_DIR/$FILE" \
     "https://download.kiwix.org/zim/wikipedia/$FILE" \
     --progress-bar; then
-    rm -f "$ZIM_DIR/$FILE"
     echo ""
-    echo "Download failed: the URL may be stale upstream."
+    # Keep a partial file: the next run resumes it (dl_run_curl wipes it
+    # first if the upstream file changed). Only an empty one goes.
+    if [ -s "$ZIM_DIR/$FILE" ]; then
+        echo "Download failed after retries; the partial file was kept and the next run resumes it."
+    else
+        rm -f "$ZIM_DIR/$FILE"
+        echo "Download failed: the URL may be stale upstream."
+    fi
     exit 1
 fi
 

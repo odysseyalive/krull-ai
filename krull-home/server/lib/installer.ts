@@ -9,13 +9,13 @@
  * root with the Docker socket (ISSUE-008). Root keeps only the container
  * restart through the Docker API.
  */
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { restartContainer, isRestartable } from "./docker.js";
 import { loadCatalog as loadCatalogForCleanup, type CatalogPackage } from "./catalog.js";
 import { type Job, pushEvent } from "./jobs.js";
-import { readStateWithProgress, appendError } from "./downloadState.js";
+import { readStateWithProgress, appendError, stateWritesSettled } from "./downloadState.js";
 import { type Owner, OwnerError, dropTo, handOver, repoOwner } from "./repoOwner.js";
 
 /**
@@ -51,6 +51,7 @@ async function preCleanCorrupt(keys: string[]): Promise<string[]> {
       // Also wipe the HEAD-probe sidecar so the next run re-probes
       // from scratch instead of trusting a stale ETag.
       await fs.unlink(`${filePath}.meta`).catch(() => {});
+      await fs.unlink(`${filePath}.aria2`).catch(() => {});
       cleaned.push(`${key} (${pkg.corrupt})`);
     }
   } catch {
@@ -83,6 +84,59 @@ async function scriptOwner(job: Job, files: string[]): Promise<Owner | null> {
   const state = path.join(REPO, "data", "downloads");
   await handOver([state, path.join(state, "state.json"), path.join(state, "errors.jsonl"), ...files]);
   return owner;
+}
+
+/**
+ * The download scripts running now, by job id, so POST /api/library/restart
+ * can stop one. Each runs detached, the leader of its own process group, so
+ * one kill reaches bash, curl and anything else it started.
+ */
+const runningScripts = new Map<string, { child: ChildProcess; stopping: boolean }>();
+
+function trackScript(job: Job, child: ChildProcess): void {
+  runningScripts.set(job.id, { child, stopping: false });
+}
+
+/**
+ * Called first in the script's close handler: forgets the script, and if
+ * stopScriptForRestart stopped it, ends the job and returns true. The
+ * partial file stays: SIGKILL runs no EXIT trap, so the script cannot
+ * delete it, and the next run resumes it with curl -C -.
+ */
+function endedByRestart(job: Job): boolean {
+  const entry = runningScripts.get(job.id);
+  runningScripts.delete(job.id);
+  if (!entry?.stopping) return false;
+  pushEvent(job, {
+    phase: "failed",
+    error: "Stopped from the Library page to restart the download (partial file kept)",
+    restarted: true,
+    timestamp: Date.now(),
+  });
+  return true;
+}
+
+/**
+ * Kill a job's download script and everything it started (SIGKILL to the
+ * whole process group: bash first would leave curl writing). Its close
+ * handler then fails the job with `restarted`, which lets the queue move
+ * on. False when no script of this job is running.
+ */
+export function stopScriptForRestart(jobId: string): boolean {
+  const entry = runningScripts.get(jobId);
+  if (!entry || entry.child.pid === undefined || entry.child.exitCode !== null) return false;
+  entry.stopping = true;
+  try {
+    process.kill(-entry.child.pid, "SIGKILL");
+  } catch {
+    try {
+      entry.child.kill("SIGKILL");
+    } catch {
+      entry.stopping = false;
+      return false;
+    }
+  }
+  return true;
 }
 
 /** The script's environment: no root HOME (the owner cannot write it). */
@@ -152,14 +206,18 @@ export async function startInstall(job: Job, pkg: CatalogPackage): Promise<void>
     timestamp: Date.now(),
   });
 
-  const owner = await scriptOwner(job, [target, `${target}.meta`]);
+  const owner = await scriptOwner(job, [target, `${target}.meta`, `${target}.aria2`]);
   if (!owner) return;
+  await stateWritesSettled();
   const child = spawn("bash", [script, pkg.key], {
     cwd: REPO,
     env: scriptEnv({ KRULL_DOWNLOAD_JOB_ID: job.id, KRULL_DOWNLOAD_KIND: pkg.kind }),
     stdio: ["ignore", "pipe", "pipe"],
+    // Its own process group, so a restart can kill curl along with bash.
+    detached: true,
     ...dropTo(owner),
   });
+  trackScript(job, child);
 
   let stderrTail = "";
   child.stderr.on("data", (chunk: Buffer) => {
@@ -192,6 +250,7 @@ export async function startInstall(job: Job, pkg: CatalogPackage): Promise<void>
 
   child.on("close", async (code) => {
     clearInterval(poll);
+    if (endedByRestart(job)) return;
     if (code !== 0) {
       const errMsg = `script exited ${code}: ${stderrTail.trim().slice(-400)}`;
       await appendError({
@@ -279,6 +338,7 @@ export async function startInstall(job: Job, pkg: CatalogPackage): Promise<void>
 
   child.on("error", (err) => {
     clearInterval(poll);
+    runningScripts.delete(job.id);
     pushEvent(job, {
       phase: "failed",
       error: `spawn failed: ${err.message}`,
@@ -357,15 +417,19 @@ export async function startBundleInstall(
 
   const owner = await scriptOwner(
     job,
-    members.flatMap((m) => [m.filePath, `${m.filePath}.meta`]),
+    members.flatMap((m) => [m.filePath, `${m.filePath}.meta`, `${m.filePath}.aria2`]),
   );
   if (!owner) return;
+  await stateWritesSettled();
   const child = spawn("bash", ["scripts/download-knowledge.sh", bundleKey], {
     cwd: REPO,
     env: scriptEnv({ KRULL_DOWNLOAD_JOB_ID: job.id, KRULL_DOWNLOAD_KIND: "knowledge" }),
     stdio: ["ignore", "pipe", "pipe"],
+    // Its own process group, so a restart can kill curl along with bash.
+    detached: true,
     ...dropTo(owner),
   });
+  trackScript(job, child);
 
   let stderrTail = "";
   let stdoutBuf = "";
@@ -509,6 +573,7 @@ export async function startBundleInstall(
 
   child.on("close", async (code) => {
     stopPolling();
+    if (endedByRestart(job)) return;
     if (code !== 0) {
       pushEvent(job, {
         phase: "failed",
@@ -587,6 +652,7 @@ export async function startBundleInstall(
 
   child.on("error", (err) => {
     stopPolling();
+    runningScripts.delete(job.id);
     pushEvent(job, {
       phase: "failed",
       error: `spawn failed: ${err.message}`,
@@ -665,4 +731,8 @@ export async function deletePackage(pkg: CatalogPackage): Promise<void> {
     throw new Error(`refusing to delete file outside ${pkg.targetDir}: ${full}`);
   }
   await fs.unlink(full);
+  // The HEAD-probe and aria2 sidecars go with the file, or a reinstall
+  // trusts a stale ETag and the zim folder collects orphans.
+  await fs.unlink(`${full}.meta`).catch(() => {});
+  await fs.unlink(`${full}.aria2`).catch(() => {});
 }

@@ -10,9 +10,11 @@
  * progress events through the Job system; the queue just observes the
  * job's terminal phase to know when to move on.
  *
- * The queue lives in-process. If krull-home restarts, the queue is
- * lost — but no data is lost (the on-disk install state is the source
- * of truth and the user can re-click).
+ * The queue lives in-process, mirrored to data/downloads/state.json on
+ * every change. When krull-home restarts (a reboot, ./krull start, an
+ * update), restoreLibraryQueue() in routes/library.ts re-queues the job
+ * that was running and the pending ones from that file, and the scripts
+ * resume partial files with curl -C -.
  */
 import { type Job, pushEvent, awaitJobTerminal, getJob } from "./jobs.js";
 import { writeQueue, type QueuedDownload } from "./downloadState.js";
@@ -36,16 +38,26 @@ class InstallQueue {
    * "queued" phase; the queue worker will let the runner emit its own
    * downloading/done/failed events through pushEvent().
    */
-  enqueue(job: Job, label: string, runner: () => void | Promise<void>): number {
-    const position = this.queue.length + (this.currentJobId ? 1 : 0);
-    this.queue.push({
+  enqueue(
+    job: Job,
+    label: string,
+    runner: () => void | Promise<void>,
+    opts: { front?: boolean } = {},
+  ): number {
+    // front: a restarted download goes ahead of everything waiting, so it
+    // resumes the moment the stopped run's job ends.
+    const position = opts.front ? (this.currentJobId ? 1 : 0) : this.queue.length + (this.currentJobId ? 1 : 0);
+    const item: QueueItem = {
       jobId: job.id,
       label,
       kind: job.kind,
       key: job.key,
       queuedAt: Date.now(),
       runner,
-    });
+    };
+    if (opts.front) this.queue.unshift(item);
+    else this.queue.push(item);
+    if (opts.front) this.broadcastPositions();
     this.syncQueueToDisk();
 
     // Tell the job (and any subscribers) where it sits in line.
@@ -84,6 +96,47 @@ class InstallQueue {
     void writeQueue(pending).catch(() => {
       /* never break the queue over a disk write */
     });
+  }
+
+  /** The job id of a pending (not running) item for kind/key, if any. */
+  pendingJobId(kind: string, key: string): string | null {
+    return this.queue.find((it) => it.kind === kind && it.key === key)?.jobId ?? null;
+  }
+
+  /** The job id the worker is running now, if any. */
+  runningJobId(): string | null {
+    return this.currentJobId;
+  }
+
+  /**
+   * Take pending items out of the queue: the one with `jobId`, or every
+   * pending item when `jobId` is omitted. The running job is never touched,
+   * so a download in progress keeps going. Each removed job ends as failed
+   * with `cancelled`, so its subscribers stop waiting. Returns the removed
+   * job ids.
+   */
+  removePending(jobId?: string): string[] {
+    let removed: QueueItem[];
+    if (jobId === undefined) {
+      removed = this.queue.splice(0);
+    } else {
+      const idx = this.queue.findIndex((it) => it.jobId === jobId);
+      removed = idx === -1 ? [] : this.queue.splice(idx, 1);
+    }
+    if (removed.length === 0) return [];
+    for (const item of removed) {
+      const job = getJob(item.jobId);
+      if (!job || job.phase !== "queued") continue;
+      pushEvent(job, {
+        phase: "failed",
+        error: "removed from the queue",
+        cancelled: true,
+        timestamp: Date.now(),
+      });
+    }
+    this.broadcastPositions();
+    this.syncQueueToDisk();
+    return removed.map((it) => it.jobId);
   }
 
   /** Number of jobs ahead of `jobId` in the queue (excluding the running one). */

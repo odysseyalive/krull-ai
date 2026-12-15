@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import servicesRouter from "./routes/services.js";
 import envRouter from "./routes/env.js";
 import systemRouter from "./routes/system.js";
-import libraryRouter from "./routes/library.js";
+import libraryRouter, { restoreLibraryQueue } from "./routes/library.js";
 import modelsRouter from "./routes/models.js";
 import updateRouter from "./routes/update.js";
 import growRouter from "./routes/grow.js";
@@ -110,6 +110,10 @@ if (distDir) {
 const server = app.listen(PORT, () => {
   console.log(`[krull-home] listening on :${PORT}`);
   console.log(`[krull-home] repo=${REPO} dist=${distDir ?? "(none)"}`);
+  // Resume the downloads the last restart interrupted.
+  void restoreLibraryQueue().catch((err) => {
+    console.log(`[krull-home] download queue: restore failed: ${(err as Error).message}`);
+  });
 });
 // Node stops any request that takes over 300 s to arrive; a model upload
 // slice on a slow link can. Loopback only (ALLOWED_HOSTS), so no limit.

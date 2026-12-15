@@ -35,6 +35,16 @@ export interface JobEvent {
    */
   memberKey?: string;
   memberStatus?: "downloading" | "installed" | "failed";
+  /**
+   * On the "failed" event of a job stopped by POST /api/library/restart:
+   * the same package is already queued again, so the page shows no error.
+   */
+  restarted?: boolean;
+  /**
+   * On the "failed" event of a job taken out of the queue before it ran
+   * (POST /api/library/unqueue or /api/library/queue/clear).
+   */
+  cancelled?: boolean;
 }
 
 export interface Job {
@@ -83,10 +93,15 @@ export function pushEvent(job: Job, event: JobEvent): void {
     event.phase === "downloading" ||
     event.phase === "restarting"
   ) {
-    void patchActive({
-      phase: event.phase,
-      message: event.message,
-    }).catch(() => {});
+    // Leave the message alone when the event has none: the progress
+    // ticks carry no message and would wipe the script's own note
+    // ("Stalled or dropped, resuming (attempt 3/20)").
+    void patchActive(
+      event.message === undefined
+        ? { phase: event.phase }
+        : { phase: event.phase, message: event.message },
+      job.id,
+    ).catch(() => {});
   }
 
   // Persist failures and completions to data/.install-log so the user
@@ -99,7 +114,13 @@ export function pushEvent(job: Job, event: JobEvent): void {
     // Clear the active slot on terminal events. The bash script's
     // EXIT trap also calls dl_state_end, but the two writes are
     // idempotent and the one that lands last wins cleanly.
-    void clearActive().catch(() => {});
+    // Keep an entry that belongs to another job still running: a
+    // restarted download's new script may already have written its own.
+    void clearActive((id) => {
+      if (id === job.id) return false;
+      const other = jobs.get(id);
+      return !!other && other.phase !== "done" && other.phase !== "failed";
+    }).catch(() => {});
   }
 }
 
@@ -109,7 +130,7 @@ const INSTALL_LOG = path.join(REPO, "data", ".install-log");
 async function appendInstallLog(job: Job, event: JobEvent): Promise<void> {
   try {
     const ts = new Date(event.timestamp).toISOString();
-    const status = event.phase === "done" ? "OK  " : "FAIL";
+    const status = event.phase === "done" ? "OK  " : event.cancelled ? "SKIP" : "FAIL";
     const detail =
       event.phase === "failed"
         ? event.error ?? event.message ?? ""

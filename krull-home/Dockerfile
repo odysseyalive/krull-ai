@@ -12,12 +12,13 @@ COPY server ./server
 RUN yarn build && yarn build:server
 
 # Stage 2: minimal runtime — Node + docker CLI for restarting siblings.
-# bash, curl and python3 run scripts/install-model.sh and the download-* scripts.
+# bash, curl and python3 run scripts/install-model.sh and the download-* scripts;
+# aria2 fetches big Kiwix ZIMs from several mirrors at once (download-log.sh).
 # git commits the Grow page documents in data/grow (server/lib/grow.ts).
 FROM node:lts-alpine
 WORKDIR /app
 RUN npm install -g --no-audit --no-fund yarn@1.22.22
-RUN apk add --no-cache docker-cli bash curl python3 git
+RUN apk add --no-cache docker-cli bash curl aria2 python3 git
 COPY package.json ./
 RUN yarn install --production
 COPY --from=build /app/dist ./dist
