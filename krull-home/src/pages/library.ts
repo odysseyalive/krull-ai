@@ -1,6 +1,7 @@
 import { Header } from "../components/Header";
 import { Nav } from "../components/Nav";
 import { PackageRow } from "../components/PackageRow";
+import { LibraryBackup } from "../components/LibraryBackup";
 import { toast } from "../components/Toast";
 import {
   deletePackage,
@@ -694,6 +695,9 @@ export async function LibraryPage(): Promise<HTMLElement> {
 
   selectTab("knowledge");
   section.append(tabStrip, panel);
+
+  // ----- Back up and restore (collapsed by default) -----
+  section.append(LibraryBackup({ onImported: () => void refreshCatalog() }));
 
   // ----- Error log panel (collapsed by default) -----
   const errorSection = document.createElement("details");

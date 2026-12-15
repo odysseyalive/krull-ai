@@ -799,3 +799,110 @@ export async function restoreGrow(
   if (!res.ok) throw new Error(await errorText(res));
   return (await res.json()) as { ok: true; backup: string | null; restored: GrowSummary };
 }
+
+/* ---------- Library back up and import ---------- */
+
+export type LibraryDir = "zim" | "tiles";
+
+export interface LibraryFile {
+  dir: LibraryDir;
+  name: string;
+  bytes: number;
+  package?: { kind: PackageKind; key: string; name: string; installed: boolean };
+  extra?: string;
+}
+
+export async function fetchLibraryFiles(): Promise<{ files: LibraryFile[]; totalBytes: number; repo: string }> {
+  return importJson(await fetch("/api/library/files"));
+}
+
+/** Where a library file downloads from (Range-capable, so it resumes). */
+export function libraryFileUrl(dir: LibraryDir, name: string): string {
+  return `/api/library/file/${dir}/${encodeURIComponent(name)}`;
+}
+
+/** The folder of a package's file, as libraryFileUrl names it. */
+export function libraryDirOf(pkg: CatalogPackage): LibraryDir {
+  return pkg.targetDir === "zim" ? "zim" : "tiles";
+}
+
+export interface LibraryImportMatch {
+  how: "name" | "metadata";
+  file: string;
+  dir: LibraryDir;
+  kind?: PackageKind;
+  key?: string;
+  name: string;
+  bundles: string[];
+  installed: boolean;
+  replaces: string[];
+  older: boolean;
+  title?: string;
+}
+
+/** Open an import: the server reads `head` (the file's first bytes) to tell what it is. */
+export async function openLibraryImport(body: {
+  name: string;
+  bytes: number;
+  head: string;
+}): Promise<{ id: string; type: string; dir: string; match: LibraryImportMatch | null }> {
+  return importJson(
+    await fetch("/api/library/import", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  );
+}
+
+/** One slice of an import at `offset` (XHR for upload progress). */
+export function uploadLibrarySlice(
+  id: string,
+  offset: number,
+  blob: Blob,
+  onProgress: (sent: number) => void,
+  signal: AbortSignal,
+): Promise<{ bytes: number }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", `/api/library/import/${encodeURIComponent(id)}?offset=${offset}`);
+    xhr.setRequestHeader("content-type", "application/octet-stream");
+    xhr.upload.onprogress = (e) => onProgress(e.loaded);
+    xhr.onload = () => {
+      let body: Record<string, unknown> = {};
+      try {
+        body = JSON.parse(xhr.responseText) as Record<string, unknown>;
+      } catch {
+        /* not JSON */
+      }
+      if (xhr.status >= 200 && xhr.status < 300) resolve(body as { bytes: number });
+      else reject(new ImportApiError(xhr.status, String(body.error ?? `HTTP ${xhr.status}`), body));
+    };
+    xhr.onerror = () => reject(new Error("The upload was interrupted."));
+    xhr.onabort = () => reject(new DOMException("cancelled", "AbortError"));
+    signal.addEventListener("abort", () => xhr.abort(), { once: true });
+    xhr.send(blob);
+  });
+}
+
+export async function checkLibraryImport(id: string): Promise<LibraryImportMatch> {
+  return importJson(await fetch(`/api/library/import/${encodeURIComponent(id)}/check`, { method: "POST" }));
+}
+
+/** Queue the placing; 409 with code "confirm" when it would replace an installed package. */
+export async function finishLibraryImport(
+  id: string,
+  replace: boolean,
+): Promise<{ jobId: string; position: number; match: LibraryImportMatch }> {
+  return importJson(
+    await fetch(`/api/library/import/${encodeURIComponent(id)}/finish`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ replace }),
+    }),
+  );
+}
+
+export async function cancelLibraryImport(id: string): Promise<void> {
+  await importJson(await fetch(`/api/library/import/${encodeURIComponent(id)}`, { method: "DELETE" }));
+}

@@ -1,4 +1,4 @@
-import { formatBytes, type CatalogPackage } from "../lib/api";
+import { formatBytes, libraryDirOf, libraryFileUrl, type CatalogPackage } from "../lib/api";
 
 /**
  * Parse a human-readable size string like "20 GB" / "~65 MB" into bytes.
@@ -115,6 +115,19 @@ export function PackageRow(opts: PackageRowOptions): HTMLElement {
       del.addEventListener("click", () => opts.onDelete!(pkg));
     }
     actions.append(del);
+    // Save the file for a backup. A link, not a button: the browser does
+    // the download (and resumes it), and the row's first button stays the
+    // one the page drives.
+    const save = document.createElement("a");
+    save.className = "btn btn--ghost btn--sm pkg-row__download";
+    save.href = libraryFileUrl(libraryDirOf(pkg), pkg.file);
+    save.download = pkg.file;
+    save.textContent = "Download";
+    save.title =
+      pkg.kind === "maps"
+        ? `Save ${pkg.file} for a backup. The terrain and chart files are listed under Back up and restore.`
+        : `Save ${pkg.file} for a backup; import it later from Back up and restore.`;
+    actions.append(save);
   } else {
     // A file may exist on disk but be corrupt. Branch the button
     // label on pkg.corrupt so the user knows what will happen:
