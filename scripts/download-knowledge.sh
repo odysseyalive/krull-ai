@@ -4,6 +4,7 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 ZIM_DIR="$PROJECT_DIR/zim"
+mkdir -p "$ZIM_DIR"
 
 # Shared progress + error log helpers. Writes data/downloads/state.json so
 # the library page can show live progress even across navigations, and
@@ -327,6 +328,44 @@ CATALOG=(
     "gutenberg-pl|gutenberg/gutenberg_en_lcc-pl_2026-03.zim|Gutenberg — Eastern Asian, African and Oceanian languages and literatures|102 MB"
     "gutenberg-pn|gutenberg/gutenberg_en_lcc-pn_2026-03.zim|Gutenberg — Literature (general), drama, criticism, journalism|3 GB"
     "gutenberg-pt|gutenberg/gutenberg_en_lcc-pt_2026-03.zim|Gutenberg — Germanic and Scandinavian literatures|724 MB"
+)
+
+# --- Built from a website (crawl entries) ---
+# Sites Kiwix publishes no ZIM for. Krull builds the ZIM on this machine:
+# the Library page (Krull Home) crawls the site and installs the result as
+# zim/<KEY>_<YYYY-MM-DD>.zim, and offers Rebuild later to crawl it again
+# (the old file is replaced only after the new one is complete). See
+# krull-home/server/lib/crawler.ts and TECHNICAL.md "Building a ZIM from a
+# website". From a terminal, `./scripts/download-knowledge.sh <KEY>` asks the
+# running Krull Home to queue the build.
+#
+# Each entry: KEY|SEED_URL|DESCRIPTION|SIZE|CRAWLER|OPTIONS
+#   KEY       letters, digits and dashes; also the ZIM file's name
+#   SEED_URL  where the crawl starts (also the ZIM's main page)
+#   SIZE      an estimate, shown before the first build
+#   CRAWLER   zimit (default, empty means zimit): Kiwix's own crawler
+#             (ghcr.io/openzim/zimit), a full browser copy of the pages with
+#             their styles and images. e2e: for sites zimit cannot get
+#             through (CAPTCHA, bot walls, logins); every page is read by
+#             e2e-proof-mcp inside krull-web-broker and written as a
+#             text-only ZIM with an index page.
+#   OPTIONS   space-separated key=value, all optional (the last field, so a
+#             value may contain "|", as a regex alternation does):
+#             name=TEXT     the name shown (and the ZIM title, 30 characters
+#                           at most); _ stands for a space
+#             scope=URL     stay under this URL prefix (default: the seed's
+#                           folder, e.g. https://site/docs/ for .../docs/x)
+#             limit=N       at most N pages (default 5000 zimit, 200 e2e)
+#             exclude=REGEX zimit only: skip page URLs matching it
+#             sitemap=URL   zimit only: also queue the pages a sitemap lists
+#             session=NAME  e2e only: read through a saved e2e-proof-mcp
+#                           login session, which must be named crawl-<...>
+#                           (captured by you in a headed window with
+#                           session_login; Krull never handles credentials)
+# The crawl never leaves the scope (same scheme, host and path prefix).
+CRAWL=(
+    # Built from websites
+    "comfyui-docs|https://docs.comfy.org/|ComfyUI documentation (docs.comfy.org), English pages: installation, interface, tutorials, built-in nodes, custom nodes and the API|~500 MB|zimit|name=ComfyUI_docs exclude=^https?://docs\.comfy\.org/(zh|ja|ko|es|ru|de|fr|pt|it|zh-CN|zh-TW)(/|$) sitemap=https://docs.comfy.org/sitemap.xml"
 )
 
 # --- Bundles ---
@@ -672,6 +711,12 @@ print_usage() {
         esac
     done
     echo ""
+    echo "  Built from a website (crawled by Krull Home, see the CRAWL list):"
+    for entry in "${CRAWL[@]}"; do
+        IFS='|' read -r key seed desc size crawler _ <<< "$entry"
+        printf "    %-25s %s (%s, %s from %s)\n" "$key" "$desc" "$size" "${crawler:-zimit}" "$seed"
+    done
+    echo ""
     print_bundles
     echo "Examples:"
     echo "  $0 devdocs-python devdocs-git       # Download two packages"
@@ -681,11 +726,41 @@ print_usage() {
     echo "After downloading, restart Kiwix: docker restart krull-kiwix"
 }
 
+# A crawl entry's key, or nothing.
+crawl_entry() {
+    local entry k
+    for entry in "${CRAWL[@]}"; do
+        IFS='|' read -r k _ <<< "$entry"
+        if [ "$k" = "$1" ]; then
+            echo "$entry"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Crawl entries run in Krull Home, which holds the Docker access a crawl
+# needs (this script runs as you, and inside Krull Home as the repo owner
+# with no Docker socket). Ask it to queue the build and follow it there.
+queue_crawl() {
+    local key="$1" url="${KRULL_HOME_URL:-http://127.0.0.1:8000}" reply
+    if ! reply=$(timeout 20 curl -sS --fail-with-body -X POST "$url/api/library/install" \
+            -H 'Content-Type: application/json' \
+            --data "{\"kind\":\"knowledge\",\"key\":\"$key\"}" 2>&1); then
+        echo "[-] $key is built from a website by Krull Home, which did not answer at $url: $reply"
+        echo "    Start the stack (./krull start), then open $url/library and click Build."
+        return 1
+    fi
+    echo "[*] Queued in Krull Home: $key is crawled there and installed when it is done."
+    echo "    Follow it on $url/library (reply: $reply)"
+}
+
 download_package() {
     local key="$1"
     local file=""
     local desc=""
     local size=""
+
 
     for entry in "${CATALOG[@]}"; do
         IFS='|' read -r k f d s <<< "$entry"
@@ -743,8 +818,11 @@ download_package() {
         have_bytes=$(stat -c%s "$ZIM_DIR/$filename" 2>/dev/null || stat -f%z "$ZIM_DIR/$filename" 2>/dev/null || echo 0)
         want_bytes=$(dl_parse_size "$size")
         # Allow a ~5% slack because catalog sizes are human-rounded
-        # ("20 GB") and the real file may be a bit smaller.
-        if [ "$want_bytes" -gt 0 ] && [ "$have_bytes" -ge "$((want_bytes * 95 / 100))" ]; then
+        # ("20 GB") and the real file may be a bit smaller. An aria2
+        # partial (it has a .aria2 control file) can be full size with
+        # holes, so it is never done.
+        if [ "$want_bytes" -gt 0 ] && [ "$have_bytes" -ge "$((want_bytes * 95 / 100))" ] \
+            && [ ! -f "$ZIM_DIR/$filename.aria2" ]; then
             echo "[+] Already downloaded: $desc ($filename)"
             return 0
         fi
@@ -761,8 +839,14 @@ download_package() {
     if ! dl_run_curl "$ZIM_DIR/$filename" \
         "https://download.kiwix.org/zim/$file" \
         --progress-bar; then
-        rm -f "$ZIM_DIR/$filename"
-        echo "[-] Download failed: $filename (the catalog URL may be stale upstream)"
+        # Keep a partial file for the next run to resume (dl_run_curl wipes
+        # it first if the upstream file changed); only an empty one goes.
+        if [ -s "$ZIM_DIR/$filename" ]; then
+            echo "[-] Download failed after retries: $filename (partial kept; the next run resumes it)"
+        else
+            rm -f "$ZIM_DIR/$filename"
+            echo "[-] Download failed: $filename (the catalog URL may be stale upstream)"
+        fi
         return 1
     fi
 
@@ -791,6 +875,23 @@ done
 # Remove duplicates while preserving order
 PACKAGES=$(echo "$PACKAGES" | tr ' ' '\n' | awk '!seen[$0]++' | tr '\n' ' ')
 
+# Crawl entries are queued in Krull Home (queue_crawl), before and apart
+# from the downloads below: they must not touch the download state file,
+# whose active slot Krull Home owns while it runs them.
+CRAWL_FAIL=0
+DOWNLOADS=""
+for pkg in $PACKAGES; do
+    if crawl_entry "$pkg" >/dev/null; then
+        queue_crawl "$pkg" || CRAWL_FAIL=1
+    else
+        DOWNLOADS="$DOWNLOADS $pkg"
+    fi
+done
+if [ -z "${DOWNLOADS// /}" ]; then
+    exit "$CRAWL_FAIL"
+fi
+PACKAGES="$DOWNLOADS"
+
 # Label the active entry with the first argument the user passed —
 # that way a bundle install shows up as the bundle name instead of
 # the first expanded member.
@@ -816,7 +917,7 @@ for pkg in $PACKAGES; do
     download_package "$pkg" || FAIL=1
 done
 
-if [ "$FAIL" -eq 0 ]; then
+if [ "$FAIL" -eq 0 ] && [ "$CRAWL_FAIL" -eq 0 ]; then
     echo ""
     echo "All downloads complete. Restart Kiwix to load them:"
     echo "  docker restart krull-kiwix"

@@ -30,6 +30,8 @@ zim/*.meta
 
 # Download tracker runtime state (live-updating; never commit)
 data/downloads/
+# Website crawls for the Library (krull-home/server/lib/crawler.ts)
+data/crawl/
 # ./krull heretic work (BF16 intermediates, published Halogen pack, caches)
 data/heretic/
 

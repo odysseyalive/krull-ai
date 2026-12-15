@@ -52,6 +52,14 @@ export function PackageRow(opts: PackageRowOptions): HTMLElement {
   desc.textContent = pkg.description;
 
   info.append(titleRow, desc);
+  if (pkg.crawl) {
+    // Built here, not downloaded: say from where and with what.
+    const src = document.createElement("p");
+    src.className = "pkg-row__crawl";
+    const how = pkg.crawl.crawler === "e2e" ? "e2e-proof-mcp (text only)" : "zimit";
+    src.textContent = `Built on this machine from ${pkg.crawl.seed} with ${how}, up to ${pkg.crawl.limit} pages.`;
+    info.append(src);
+  }
 
   // Right-side metadata + actions column
   const meta = document.createElement("div");
@@ -84,6 +92,20 @@ export function PackageRow(opts: PackageRowOptions): HTMLElement {
     badge.className = "pkg-row__badge";
     badge.textContent = "Installed";
     actions.append(badge);
+    if (pkg.crawl) {
+      // Crawl the site again for updates. First button of the row, so the
+      // library page shows the rebuild's progress on it.
+      const rebuild = document.createElement("button");
+      rebuild.type = "button";
+      rebuild.className = "btn btn--ghost btn--sm";
+      rebuild.textContent = "Rebuild";
+      rebuild.title = "Crawl the site again. The installed copy stays until the new one is complete.";
+      rebuild.disabled = !!disabled;
+      if (!disabled && opts.onInstall) {
+        rebuild.addEventListener("click", () => opts.onInstall!(pkg));
+      }
+      actions.append(rebuild);
+    }
     const del = document.createElement("button");
     del.type = "button";
     del.className = "btn btn--ghost btn--sm";
@@ -117,7 +139,7 @@ export function PackageRow(opts: PackageRowOptions): HTMLElement {
       install.classList.add("btn--redownload");
       install.title = `Previous file was corrupt (${pkg.corrupt}); will be deleted and re-fetched.`;
     } else {
-      install.textContent = "Install";
+      install.textContent = pkg.crawl ? "Build" : "Install";
     }
 
     install.disabled = !!disabled;

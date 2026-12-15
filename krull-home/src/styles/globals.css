@@ -1458,6 +1458,12 @@ button {
   margin: 0.25rem 0 0;
   max-width: none;
 }
+.pkg-row__crawl {
+  font-size: 0.78rem;
+  color: var(--ink-faint);
+  margin: 0.2rem 0 0;
+  overflow-wrap: anywhere;
+}
 .pkg-row__meta {
   display: flex;
   align-items: center;
@@ -1570,6 +1576,39 @@ button {
   font-size: 0.85rem;
   color: var(--ink);
 }
+.library-queue-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin: 0.75rem 0 0;
+  padding: 0.6rem 1rem;
+  border: 1px solid var(--border);
+  background: var(--bg-deep);
+  border-radius: 6px;
+  font-size: 0.85rem;
+  color: var(--ink);
+}
+.library-queue-bar__text {
+  flex: 1 1 20rem;
+}
+.library-queue-bar__clear--armed {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+/* A queued item's button: click removes it from the queue. */
+.btn--unqueue::after {
+  content: " \2715";
+  opacity: 0.6;
+}
+.btn--unqueue:hover:not(:disabled),
+.btn--unqueue:focus-visible {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+.btn--unqueue:hover:not(:disabled)::after {
+  opacity: 1;
+}
 .library-errors {
   margin: 2rem 0 0;
   padding: 0.75rem 1rem;
@@ -1626,6 +1665,37 @@ button {
   display: flex;
   align-items: center;
   gap: 0.5rem;
+}
+/* Live line under the downloading row: speed, time left, mirror. */
+.pkg-row__live {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem 0.9rem;
+  margin: 0.45rem 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--accent-2);
+  max-width: none;
+}
+.pkg-row__live-note {
+  color: var(--ink-dim);
+}
+.pkg-row__live--stalled .pkg-row__live-stats {
+  color: var(--warn);
+  font-weight: 600;
+}
+.pkg-row__live--stalled .pkg-row__live-stats::before {
+  content: "\25CF  "; /* a dot, like the offline rows */
+}
+/* Restart download: ghost, turning warn-amber when the download stalls */
+.pkg-row__restart--urgent {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+.pkg-row__restart--urgent:hover:not(:disabled) {
+  background: var(--warn);
+  color: var(--bg-deep);
+  border-color: var(--warn);
 }
 .pkg-row__badge {
   font-family: var(--font-mono);

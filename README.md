@@ -73,7 +73,7 @@ First run checks your hardware, picks the engine, pulls Docker images (~10 GB), 
 ./krull install-model
 ```
 
-On a CPU machine this downloads the model files into `data/models/` (about 29 GB; an interrupted download resumes where it stopped). On a Strata machine it launches Strata with the right pack. When it finishes, run `./krull start` again so the engine comes up. You can also do this from the homepage's Settings page.
+On a CPU machine this downloads the model files into `data/models/` (about 29 GB; an interrupted download resumes where it stopped). On an AMD Strix Halo machine that Halogen runs on, it downloads the published Halogen pack the same way (about 40 GB). On a Strata machine it launches Strata with the right pack. When it finishes, run `./krull start` again so the engine comes up. You can also do this from the homepage's Settings page.
 
 ### macOS
 
@@ -128,8 +128,8 @@ The **Update** button in the top-right of the Krull Home nav (visible on every p
 
 ### First things to do
 
-1. **Install the model.** If you skipped `./krull install-model`, open the homepage's **Settings** page. The model card at the top says which engine the hardware check picked. On the CPU engine, click **Install** (a partial download resumes). On a Strata machine the card shows the host command to run, with a Copy button. Once the model is ready, **Set as chat default** makes it the default for new Open WebUI chats.
-2. **Install some knowledge.** From the homepage, click **Library of Alexandria**. Browse the Knowledge / Wikipedia / Maps tabs. Click Install on anything that looks useful. The download bar fills, the affected service auto-restarts, and the new content shows up in the corresponding door.
+1. **Install the model.** If you skipped `./krull install-model`, open the homepage's **Settings** page. The model card at the top says which engine the hardware check picked. On the CPU engine, click **Install** (a partial download resumes). On a Strata or Halogen machine the card shows the host command to run, with a Copy button. Once the model is ready, **Set as chat default** makes it the default for new Open WebUI chats.
+2. **Install some knowledge.** From the homepage, click **Library of Alexandria**. Browse the Knowledge / Wikipedia / Maps tabs. Click Install on anything that looks useful. The download bar fills, the affected service auto-restarts, and the new content shows up in the corresponding door. Sites Kiwix has no ZIM for, such as ComfyUI's docs, are under **Built from websites**: **Build** crawls the site on your machine and installs the result, and **Rebuild** crawls it again later for updates (see [TECHNICAL.md](TECHNICAL.md#building-a-zim-from-a-website) to add your own).
 3. **Check your settings.** Below the model card on the Settings page, every environment variable is editable inline. Click Save; click "Restart affected services" if needed.
 
 ### The model
@@ -140,16 +140,17 @@ There is no engine to choose. `scripts/detect-backend.sh` reads your hardware wh
 
 | Your hardware | Engine | What it downloads | Context |
 |---|---|---|---|
-| NVIDIA RTX 20 series or newer with 6 GB+ VRAM; AMD Radeon RX 6000 / 7000 / 9000 or AI PRO R9700; AMD Ryzen AI Max (Strix Halo); Apple silicon | **Strata** on the host, on the GPU | One pack, sized to your memory (below), plus an 11.52 GB lookup table | 32K to 128K |
+| AMD Ryzen AI Max (Strix Halo, for example the ROG Z13) with 48 GB+ of unified memory and the GPU driver's compute interface (`/dev/kfd`) up | **Halogen** in the `krull-halogen` container, on the GPU | The published Halogen pack: 18.40 GB checkpoint, 20.48 GB n-gram table read through the file cache, 1.43 GB draft head, vision tower and tokenizer | 128K |
+| NVIDIA RTX 20 series or newer with 6 GB+ VRAM; AMD Radeon RX 6000 / 7000 / 9000 or AI PRO R9700; a Strix Halo below 48 GB or without `/dev/kfd`; Apple silicon | **Strata** on the host, on the GPU | One pack, sized to your memory (below), plus an 11.52 GB lookup table | 32K to 128K |
 | Everything else, including Intel integrated graphics and 2 GB cards like the MX250 or GT-class | **llama.cpp** `llama-server` on the CPU, in the `krull-llm` container | Unsloth UD-IQ3_XXS: 17.21 GB, plus an 11.52 GB lookup table read from the SSD as needed | 64K |
 
-On AMD Strix Halo (for example the ROG Z13) you can also import a Halogen `.hgn` model on the Settings page; it then runs in the `krull-halogen` container. See [Running on a ROG Z13 (Halogen)](TECHNICAL.md#running-on-a-rog-z13-halogen).
+On a Strix Halo, memory means system RAM plus the BIOS VRAM carve-out. Halogen keeps the 18.4 GB checkpoint, the draft head and a 128K-per-slot KV pool (about 28 GB together) on the GPU; 48 GB lets a 64 GB machine in with room left for the n-gram table's cache, and keeps a 32 GB one on Strata. You can also import another Halogen `.hgn` model on the Settings page; it then runs in place of the shipped pack, on any Strix Halo. See [Running on a ROG Z13 (Halogen)](TECHNICAL.md#running-on-a-rog-z13-halogen).
 
-Strata packs, picked by GPU memory (unified memory on Apple silicon and Strix Halo):
+Strata packs, picked by GPU memory (unified memory on Apple silicon and on a Strix Halo below 48 GB):
 
 | Memory | Pack | Size | Context |
 |---|---|---|---|
-| 96 GB+ unified | Ultra | 28.08 GB | 131,072 |
+| 96 GB+ unified (Apple silicon) | Ultra | 28.08 GB | 131,072 |
 | 24 GB+ | Balanced | 22.64 GB | 65,536 |
 | 12 GB+ | Compact | 11.49 GB | 65,536 |
 | 6 to 11 GB | Compact | 11.49 GB | 32,768 |
@@ -172,7 +173,7 @@ After that, `./krull install-model` launches Strata with the right pack.
 
 #### Context window and auto-compact
 
-The hardware check sets the context window along with the engine: 64K on the CPU, and 32K to 128K on Strata depending on the pack (table above). The SSE proxy compacts the conversation at 75% of it (`KRULL_COMPACT_LIMIT`), and both launchers make their client compact at that point too. Claude Code 2.1.340 won't use a window smaller than 100K, so `krull-claude` sets the window to 100K (or the real window, if that's bigger) and adds a percentage that pulls Claude Code's compaction point back down. On the 64K CPU window, Claude Code compacts at about 48.8K tokens, just under the proxy's 49,152. There's nothing to tune by hand.
+The hardware check sets the context window along with the engine: 64K on the CPU, 32K to 128K on Strata depending on the pack (table above), and on Halogen as much as the model allows and memory holds (1M on a 128 GB Strix Halo with Qwen4 35B-A3B, which keeps a KV cache in only 10 of its 40 layers). Claude Code and OpenCode compact on their own: both launchers tell them the real window, and they use their built-in rules. The SSE proxy steps in only if a request would not fit the window at all. Claude Code 2.1.340 won't use a window smaller than 100K, so `krull-claude` sets the window to 100K (or the real window, if that's bigger) and adds a percentage that pulls Claude Code's compaction point back down. On the 64K CPU window, Claude Code compacts at about 48.8K tokens, just under the proxy's 49,152. There's nothing to tune by hand.
 
 ---
 
@@ -192,7 +193,7 @@ On the CPU engine, each session starts with about 20 to 25 minutes of the model 
 
 A few things are switched off for the local model. Code Mode is denied, so the model calls OpenCode's tools directly instead of writing JavaScript that calls them. The question tool is denied, and so is opening `.env` files with the read tool. That keeps `run` from stalling on a read it would otherwise ask about; it isn't a sandbox, since the shell can still read them, just as Claude Code's Bash can. `krull-opencode run` doesn't approve anything OpenCode would normally ask you about, so that step waits with nobody to answer it. Set `KRULL_OPENCODE_AUTO=1` to approve those asks automatically. The denials hold either way.
 
-There's no time limit on a whole request, because a CPU turn can run past an hour. Only the wait for the reply to start and the gaps between its pieces are limited, by the proxy's own `UPSTREAM_TIMEOUT_SECONDS` (an hour on the CPU engine), so a stalled engine is still caught. OpenCode compacts at `KRULL_COMPACT_LIMIT`, the same point as the proxy.
+There's no time limit on a whole request, because a CPU turn can run past an hour. Only the wait for the reply to start and the gaps between its pieces are limited, by the proxy's own `UPSTREAM_TIMEOUT_SECONDS` (an hour on the CPU engine), so a stalled engine is still caught. OpenCode compacts by its own rule, 15% of the window (at least 16K) before the end.
 
 On the CPU engine, OpenCode's first turn reads a 12,000 to 13,000-token prompt in about 20 to 25 minutes, and later turns reuse the cache and take minutes. On a 4-core i7, the same four-step task took 64 minutes under `krull-opencode` and 35 minutes under `krull-claude`.
 

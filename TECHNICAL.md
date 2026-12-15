@@ -13,6 +13,7 @@ This document holds the deep technical material that used to live in `README.md`
   - [Wikipedia](#wikipedia)
   - [Knowledge packages and bundles](#knowledge-packages-and-bundles)
   - [Project Gutenberg](#project-gutenberg)
+  - [Building a ZIM from a website](#building-a-zim-from-a-website)
 - [Offline maps](#offline-maps)
   - [Map types and layers](#map-types-and-layers)
   - [Base map regions](#base-map-regions)
@@ -42,14 +43,15 @@ This document holds the deep technical material that used to live in `README.md`
 | **Krull Home** | `krull-home` | 127.0.0.1:8000 | Project homepage, library installer, .env editor |
 | **Open WebUI** | `krull-webui` | 3000 | Browser chat with RAG, tools, and pipelines |
 | **llama.cpp engine** | `krull-llm` | 127.0.0.1:8091 | CPU inference: `llama-server` (image `ghcr.io/ggml-org/llama.cpp:server-b13043`) serving Qwen4-35B-A3B from `data/models/` (read-only). Compose profile `cpu`, so it starts only when the hardware check picks the CPU path. Reached inside the stack as `http://krull-llm:8090/v1`. Only on the `engine-internal` network (no route out, no external DNS, no host reach); the loopback-only host port is published by the `krull-llm-relay` socat container, for `scripts/krull-codex` and the `./krull update` health probe |
-| **Halogen engine** | `krull-halogen` | none | GPU inference for an imported Halogen (`.hgn`) model on AMD Strix Halo (`gfx1151`), e.g. the ROG Z13: `ghcr.io/peonist-ai/halogen-flash-server:0.23.4` (`KRULL_HALOGEN_TAG`), engine and API in one container. Compose profile `halogen`; mounts only `data/models/<KRULL_ACTIVE_MODEL>/`, read-only. Reached as `http://krull-halogen:8731/v1`, only on the `engine-internal` network (no route out, no external DNS, no host reach); nothing is published on the host. See [Running on a ROG Z13 (Halogen)](#running-on-a-rog-z13-halogen) |
+| **Halogen engine** | `krull-halogen` | none | GPU inference on AMD Strix Halo (`gfx1151`), e.g. the ROG Z13: the published Halogen pack on a box with 48 GiB+ unified memory, or an imported Halogen (`.hgn`) model. `ghcr.io/peonist-ai/halogen-flash-server:0.23.4` (`KRULL_HALOGEN_TAG`), engine and API in one container. Compose profile `halogen`; mounts only `data/models/<KRULL_HALOGEN_DIR>/` (the shipped pack's folder or the imported model's), read-only. Reached as `http://krull-halogen:8731/v1`, only on the `engine-internal` network (no route out, no external DNS, no host reach); nothing is published on the host. See [Running on a ROG Z13 (Halogen)](#running-on-a-rog-z13-halogen) |
+| **Website crawler** | `krull-crawl-<key>` (on demand, from the Library) | none | Builds a ZIM from a website for a Library crawl entry: zimit (`krull-zimit:3.2.0`) or the e2e crawler (the web broker's image). Started and removed by Krull Home; see [Building a ZIM from a website](#building-a-zim-from-a-website) |
 | **Heretic tool** | (on demand, `docker compose run --rm`) | none | `./krull heretic`: a Heretic-modified BF16 Qwen4-35B-A3B turned into an imported `.hgn` model by `halogen quant`. Compose profile `heretic` (`heretic`, `heretic-gpu`, `halogen-quant`), never started by `./krull start` or `./krull update`. See [Making a Heretic model for Halogen](#making-a-heretic-model-for-halogen) |
 | **Strata** | (host process, not a container) | 8080 (`KRULL_STRATA_PORT`) | GPU inference on supported hardware, launched by `./krull install-model`. The stack reaches it at `host.docker.internal` |
 | **Ollama** (legacy) | `krull-ollama` | internal | Deprecated. Compose profile `legacy-ollama`; no longer starts by default |
 | **LiteLLM** | `krull-litellm` | 4000 | API gateway for Claude Code |
 | **SSE Proxy** | `krull-sse-proxy` | 127.0.0.1:4001 | Anthropic-format streaming + filter pipeline for Claude Code traffic |
 | **SearXNG** | `krull-searxng` | internal | Web search aggregator (Google, DuckDuckGo, Brave) |
-| **Web broker** | `krull-web-broker` | internal (8130) | Web access for the Open WebUI chat path: SearXNG search plus full-page reads through e2e-proof-mcp, run inside the container. Only on the `web-internal` network (`internal: true`, bridge without a host-side IPv4 address), shared with the egress proxy, SearXNG and Open WebUI |
+| **Web broker** | `krull-web-broker` | internal (8130) | Web access for the Open WebUI chat path: SearXNG search plus full-page reads through e2e-proof-mcp, run inside the container. Also reads pages for the Library's e2e website crawls (`POST /crawl/page`, see [Building a ZIM from a website](#building-a-zim-from-a-website)). Only on the `web-internal` network (`internal: true`, bridge without a host-side IPv4 address), shared with the egress proxy, SearXNG and Open WebUI |
 | **Egress proxy** | `krull-egress-proxy` | internal (4750) | stripe/smokescreen, the web broker's only route to the internet. Checks the resolved address of every connection and refuses loopback, private (RFC1918, fc00::/7), link-local and cloud metadata (169.254/16), CGNAT (100.64/10), 0/8 and the Docker ranges, so a redirect or DNS rebind cannot reach the host or the stack. Config: `egress-proxy/smokescreen.yaml` (read-only, no state) |
 | **Martin tile server** | `krull-tileserver` | internal | Serves PMTiles + MBTiles to the map viewer |
 | **Map viewer** | `krull-map-viewer` | 8070 | Offline map UI built on MapLibre GL |
@@ -68,6 +70,7 @@ Every administrative action is wrapped by `./krull` at the project root.
 |---|---|
 | `./krull start` | Checks dependencies (with OS-specific install hints), picks the inference engine from the hardware (`scripts/detect-backend.sh --write`), pulls images, starts everything. It does not download the model: it warns if the model files are missing or Strata is not running, and names `./krull install-model` |
 | `./krull stop` | Stops all services. Your data stays. |
+| `./krull engine stop\|start\|status` | Stops or starts only the model engine (krull-halogen, or krull-llm on the CPU), so its memory is free for other work while Open WebUI, the Library, maps and search keep running. Nothing in Krull starts at boot: every container is `restart: "no"`, so after a reboot you run `./krull start`. |
 | `./krull setup` | Installs filters into Open WebUI, installs `krull-claude` and `krull-opencode` to `~/.local/bin/`. Clones `../e2e-proof-mcp` (the `krull-web-broker` image's build input; `./krull start` and `./krull update` run the same check before compose builds) when that folder is absent, whether or not Claude already has an e2e-proof-mcp MCP server registered elsewhere; an existing folder is never touched. Run once after first install. |
 | `./krull update` | Pulls latest images and recreates containers. Your data stays. |
 | Update button (UI) | Same effect as `./krull update`, but also `git pull`s the repo first. Lives in the top-right of the Krull Home nav. Driven by the `krull-updater` sidecar container; see [Update mechanism](#update-mechanism) below. |
@@ -94,15 +97,18 @@ Krull ships one model, **Qwen4-35B-A3B**: 35B parameters in total, about 3B acti
 |---|---|
 | NVIDIA RTX 20 series or newer (compute capability 7.5+) with a working driver and 6 GiB+ VRAM | Strata |
 | AMD Radeon RX 6000 / 7000 / 9000 and AI PRO R9700 (RDNA2+ device IDs) with the `amdgpu` driver loaded, 6 GiB+ VRAM | Strata |
-| AMD Ryzen AI Max / Strix Halo (Radeon 8060S, PCI `1002:1586`); memory counted as system RAM plus the BIOS VRAM carve-out | Strata |
+| AMD Ryzen AI Max / Strix Halo (Radeon 8060S, PCI `1002:1586`) with a KFD topology node reporting `gfx_target_version 110501` (gfx1151, so `/dev/kfd` is up) and 48 GiB+ memory, counted as system RAM plus the BIOS VRAM carve-out (`KRULL_HGN_MIN_GIB` in `scripts/lib/krull-backend.sh`) | Halogen, the published pack |
+| AMD Strix Halo below 48 GiB, or with no gfx1151 KFD node (a note says so) | Strata, by the memory table below |
 | Apple silicon (Darwin arm64); unified memory | Strata |
 | Everything else: Intel integrated graphics (UHD 620 and the rest), Intel Arc (Strata needs a container model prep for it), NVIDIA cards older than RTX 20 such as the MX250 and GT-class 2 GB cards, any GPU under 6 GiB, or no GPU | llama.cpp on the CPU |
+
+**Why 48 GiB for Halogen.** Resident on the GPU: the ht4 checkpoint (18.4 GB, 17.1 GiB), the draft head (0.5 GiB) and Halogen's default KV pool, 524,288 positions (4 slots x 131072), about 10 GiB at Qwen4's ~20 KB per position (KV in 10 of 40 layers): about 28 GiB. The 20.5 GB n-gram table is read through the page cache and not kept resident (the pack's README), and the rest of the stack plus the OS want about 8 GiB. 48 GiB lets a 64 GB machine in with about 12 GiB left for the n-gram cache, and keeps a 32 GB one on Strata's `balanced` pack. None of this has been measured on the hardware yet. On Halogen the detector writes `KRULL_BACKEND=halogen`, `KRULL_MODEL_VARIANT=hgn`, context 131072, `UPSTREAM_URL=http://krull-halogen:8731/v1`, `COMPOSE_PROFILES` with `halogen` (never `cpu`), `KRULL_MODEL_FILE=halogen-qwen4-35b-a3b-ht4/qwen4-35b-a3b-ht4.hgn` and `KRULL_HALOGEN_DIR=halogen-qwen4-35b-a3b-ht4`.
 
 On Strata the pack and context window follow the memory found:
 
 | Memory | Pack | Download | Context (`KRULL_CONTEXT`) |
 |---|---|---|---|
-| 96 GiB+ unified (Apple silicon, Strix Halo) | `ultra` | 28.08 GB + 11.52 GB lookup table | 131072 |
+| 96 GiB+ unified (Apple silicon; a Strix Halo this size gets Halogen) | `ultra` | 28.08 GB + 11.52 GB lookup table | 131072 |
 | 24 GiB+ | `balanced` | 22.64 GB + 11.52 GB lookup table | 65536 |
 | 12 GiB+ | `compact` | 11.49 GB + 11.52 GB lookup table | 65536 |
 | 6 to 11 GiB | `compact` | 11.49 GB + 11.52 GB lookup table | 32768 |
@@ -116,7 +122,7 @@ The detector writes these keys to `.env` (each one delete-then-append; every oth
 | `KRULL_BACKEND` | `llamacpp` | `strata` |
 | `KRULL_MODEL` | `qwen4-35b-a3b` | `qwen4-35b-a3b` |
 | `KRULL_MODEL_VARIANT` | `UD-IQ3_XXS` | `compact`, `balanced` or `ultra` |
-| `KRULL_CONTEXT` / `KRULL_COMPACT_LIMIT` | `65536` / `49152` | from the pack table / 75% of it |
+| `KRULL_CONTEXT` | `65536` | from the pack table (Halogen: model limit and memory) |
 | `UPSTREAM_API` / `UPSTREAM_URL` | `openai` / `http://krull-llm:8090/v1` | `openai` / `http://host.docker.internal:<KRULL_STRATA_PORT>/v1` |
 | `UPSTREAM_TIMEOUT_SECONDS` | `3600` | removed, so the proxy keeps its own defaults |
 | `COMPOSE_PROFILES` | adds `cpu` (starts `krull-llm`) | drops `cpu`; any other profile, such as `legacy-ollama`, is kept |
@@ -128,11 +134,11 @@ Run `scripts/detect-backend.sh` without `--write` to see what it would pick; its
 | Manifest | Hardware | Result |
 |---|---|---|
 | `gguf` | any | `llamacpp` on the CPU, `KRULL_MODEL_FILE=<name>/<main>`, context 65536. `krull-llm` loads `/models/$KRULL_MODEL_FILE` instead of the shipped GGUF. When `files` lists an `mmproj*.gguf` that exists, `KRULL_MMPROJ_FILE=<name>/<that path>` and `krull-llm` gets `--mmproj` |
-| `hgn` | AMD Strix Halo (PCI `1002:1586`, or a KFD topology node with `gfx_target_version 110501`) | `halogen`: `COMPOSE_PROFILES` gets `halogen` (never `cpu`), `UPSTREAM_URL=http://krull-halogen:8731/v1`, `KRULL_MODEL_FILE=<name>/<main>`, `KRULL_MODEL_VARIANT=hgn`, context 131072, proxy timeouts at their defaults |
+| `hgn` | AMD Strix Halo (PCI `1002:1586`, or a KFD topology node with `gfx_target_version 110501`), any memory | `halogen`: `COMPOSE_PROFILES` gets `halogen` (never `cpu`), `UPSTREAM_URL=http://krull-halogen:8731/v1`, `KRULL_MODEL_FILE=<name>/<main>`, `KRULL_HALOGEN_DIR=<name>`, `KRULL_MODEL_VARIANT=hgn`, context 131072, proxy timeouts at their defaults |
 | `hgn` | anything else | a warning, then the normal pick; the model stays imported |
 | missing or invalid manifest | any | a warning, then the normal pick |
 
-The name and `main` must be plain names (letters, digits, `.`, `_`, `-`; `main` may hold `/` but no `.` or `..` part), because both end up in `.env`, which the scripts `source` as bash. The detector never writes `KRULL_ACTIVE_MODEL`, and it removes `KRULL_MODEL_FILE` and `KRULL_MMPROJ_FILE` whenever no imported model is in use. `./krull install-model` downloads nothing while an imported model is active (it says so and exits 0). `KRULL_MODEL` stays `qwen4-35b-a3b` for imported models: `./krull start` writes it into the tracked `litellm/config.yaml`, where any other value would dirty the tree and block `./krull update`, and `./krull install-model` and the Settings page read it as the shipped model's folder. llama.cpp ignores the model id a request names; whether Halogen accepts it is checked on the Z13.
+The name and `main` must be plain names (letters, digits, `.`, `_`, `-`; `main` may hold `/` but no `.` or `..` part), because both end up in `.env`, which the scripts `source` as bash. The detector never writes `KRULL_ACTIVE_MODEL`, and it removes `KRULL_MODEL_FILE`, `KRULL_MMPROJ_FILE` and `KRULL_HALOGEN_DIR` whenever neither an imported model nor the shipped Halogen pack is in use. Shipped and imported Halogen are told apart by the folder: `KRULL_HALOGEN_DIR` is `halogen-qwen4-35b-a3b-ht4` (no `krull-model.json`) for the shipped pack and `<name>` for an import; that name is reserved, so the Settings page refuses it for an import. `./krull install-model` downloads nothing while an imported model is active (it says so and exits 0). `KRULL_MODEL` stays `qwen4-35b-a3b` for imported models: `./krull start` writes it into the tracked `litellm/config.yaml`, where any other value would dirty the tree and block `./krull update`, and `./krull install-model` and the Settings page read it as the shipped model's folder. llama.cpp ignores the model id a request names; whether Halogen accepts it is checked on the Z13.
 
 ### `./krull install-model`
 
@@ -142,6 +148,7 @@ The name and `main` must be plain names (letters, digits, `.`, `_`, `-`; `main` 
 ```
 
 - **llama.cpp:** downloads both GGUF files from Hugging Face into `data/models/qwen4-35b-a3b/`. A file whose size already matches the Hugging Face listing is skipped, a partial file resumes, and a file larger than listed is left alone with an error. When it finishes, run `./krull start` so `krull-llm` comes up. The Settings page's **Install** button runs the same script.
+- **Halogen:** downloads the published pack `peonist-ai/halogen-qwen4-35b-a3b-ht4`, pinned to commit `42183c63`, into `data/models/halogen-qwen4-35b-a3b-ht4/`: `qwen4-35b-a3b-ht4.hgn`, its `-ngram.hgn`, `-drafter-v2.hgn`, `-vision.hgn`, `tokenizer/` and `LICENSE` (about 40 GB; the repo's drafter v1, README and image are left out). Sizes are checked against the Hugging Face listing at that commit and partial files resume as for llama.cpp; each newly downloaded `.hgn` is also checked against its listed sha256. A folder of that name holding a `krull-model.json` is an import and is refused. `./krull heretic` keeps its own copy in `data/heretic/halogen-models/`; both read the repo and revision from `scripts/lib/krull-backend.sh`. When it finishes, run `./krull start`. The Settings page shows the host command; the download is not run from the container.
 - **Strata:** runs `strata launch` for the detected pack and context, serving on `KRULL_STRATA_PORT` (default 8080) with its data in `data/strata/`. The API key is `KRULL_STRATA_KEY` in `.env`, generated on first run and passed by environment variable name, never on the command line. Strata must already be installed on the host. Download its installer, read it, then run it:
 
   ```bash
@@ -233,6 +240,23 @@ docker restart krull-kiwix
 ```
 
 18 categories available by Library of Congress classification.
+
+### Building a ZIM from a website
+
+Kiwix publishes no ZIM for some sites (ComfyUI's docs, for one). For those the Library builds the ZIM on this machine: the **Built from websites** group on the Knowledge tab lists them with a **Build** button, and an installed one gets **Rebuild**, which crawls the site again for updates. The finished file lands in `zim/<key>_<YYYY-MM-DD>.zim` and kiwix is restarted, like any download. A rebuild replaces the old edition only after the new file is complete, so a failed or stopped crawl leaves the installed copy as it was. Builds go through the same queue as downloads (✕ removes a waiting one), progress shows pages crawled and the stage (crawling, writing the ZIM, installing), **Restart crawl** starts a running crawl over, and failures go to `data/.install-log` and `data/downloads/errors.jsonl`. Each crawl's full log is `data/crawl/<key>.log`.
+
+| Key | Site | Crawler |
+|---|---|---|
+| `comfyui-docs` | https://docs.comfy.org/ (English pages; the translations are excluded) | zimit |
+
+Entries are the `CRAWL` list in `scripts/download-knowledge.sh`, one line each: `KEY|SEED_URL|DESCRIPTION|SIZE|CRAWLER|OPTIONS`. The comment above the list documents the fields and options (`name=`, `scope=`, `limit=`, `exclude=`, `sitemap=`, `session=`); add a line there and the Library shows it on its next load. A crawl never leaves its scope: same scheme, host and path prefix, the seed's folder unless `scope=` says otherwise. `./krull download-knowledge <key>` from a terminal asks the running Krull Home to queue the build (`POST /api/library/install`).
+
+Two crawlers, chosen per entry:
+
+- **zimit** (default): Kiwix's own crawler, [`ghcr.io/openzim/zimit`](https://github.com/openzim/zimit) 3.2.0. A full browser copy of each page with its styles and images. Krull Home builds a derived image, `krull-zimit:3.2.0`, the first time (zimit is about 4 GB); it only lets zimit run as a non-root uid. The container is on Docker's default bridge network, with no access to any Krull network.
+- **e2e**: for sites zimit cannot get through (CAPTCHA, bot walls, logins). Each page is read by e2e-proof-mcp inside `krull-web-broker` (its `POST /crawl/page`: the same URL guard as `/load`, the egress proxy, the saved `wall-<host>` clearances, and the headed solve window when `BROKER_SOLVE_ENABLED` is on), and `broker/crawl_e2e.py` writes a text-only ZIM: one page per URL (title, readable text, a link to the source, links to the other crawled pages it links to) and an index page as the main page. It runs in a one-shot container of the broker's own image on `web-internal` only, so it has no route out except through the broker. `session=crawl-<name>` reads through a login session you saved yourself with e2e-proof-mcp's `session_login` (a headed window; Krull never sees credentials). Only sessions named `crawl-…` are accepted, so your other saved sessions stay out of reach; any member of `web-internal` (Open WebUI) can read through a `crawl-…` session too.
+
+How Docker is used safely: the download scripts run as the repo owner without the Docker socket, so the crawl is run by Krull Home's server process (root, which already restarts kiwix through the Docker API), in `krull-home/server/lib/crawler.ts`. The crawler container runs as the repo owner's uid with every capability dropped and `no-new-privileges`, and has exactly one bind mount, `data/crawl/<key>/`. Docker follows symlinks in a bind source, and the crawler can write links into its folder, so (as `./krull heretic` does) right before every container create Krull Home checks that `data`, `data/crawl` and `data/crawl/<key>` are real folders owned by the owner and resolve to that exact path; the folder is deleted and made new (by the owner, never following a link) for every run; root reads the crawler's progress files only with `O_NOFOLLOW`; and the owner moves the finished ZIM into `zim/` only after checking it is a plain file with one link and a complete ZIM.
 
 ---
 
@@ -343,13 +367,13 @@ The `krull-claude` command is installed to `~/.local/bin/` when you run `./krull
 
 **Auto-accept in `--print` / `-p` mode.** When the wrapper detects `-p` or `--print` in its arguments, it injects `--permission-mode acceptEdits` so tool prompts don't deadlock the non-interactive run. This is necessary because the SSE proxy's `inject_lang_docs` filter teaches the model to query offline Kiwix devdocs via `curl http://localhost:8090/...`, and Claude Code's Bash permission gate would otherwise silently block every curl in print mode and the model would never reach the offline docs. **Interactive sessions are unaffected** — when you run `krull-claude` without `-p`, prompts still appear and you click through them as normal. To override per call, pass an explicit `--permission-mode` flag and it takes precedence.
 
-**Timeouts and compaction.** `krull-claude` reads `UPSTREAM_TIMEOUT_SECONDS` (3600 on the CPU engine), `KRULL_CONTEXT` and `KRULL_COMPACT_LIMIT` from the repo `.env` and sets these for Claude Code. Each can be overridden from the environment. See [CPU performance](#cpu-performance-measured).
+**Timeouts and compaction.** `krull-claude` reads `UPSTREAM_TIMEOUT_SECONDS` (3600 on the CPU engine), `KRULL_CONTEXT` from the repo `.env` and sets these for Claude Code. Each can be overridden from the environment. See [CPU performance](#cpu-performance-measured).
 
 - `API_TIMEOUT_MS`: the whole-request timeout, from `UPSTREAM_TIMEOUT_SECONDS`, so Claude Code waits out a first turn of 20+ minutes instead of giving up at its 10-minute default.
 - `CLAUDE_STREAM_IDLE_TIMEOUT_MS`: the same value. Claude Code drops a stream that delivers no content for this long, and a CPU first turn sends none for 20+ minutes while the prompt is read.
 - `API_FORCE_IDLE_TIMEOUT=0`: Claude Code 2.1.340 caps the stream-idle setting at its 600000 ms default unless this is 0.
 - `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1`: if a stream still fails, Claude Code retries it as a stream instead of re-sending it non-streaming. The non-streaming retry is capped per attempt and re-reads the whole prompt each time; on the CPU, Claude Code re-sent it about every 6 minutes in testing.
-- `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`: Claude Code 2.1.340 floors the window at 100k, so a 64K window alone no longer moves its compaction point. `krull-claude` keeps the window at the floor (or the real window, if larger) and sets the percentage so Claude Code compacts at or just below `KRULL_COMPACT_LIMIT`: about 48.8K tokens on the 64K CPU window, against the proxy's 49,152.
+- `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`: Claude Code 2.1.340 floors the window at 100k, so a 64K window alone no longer moves its compaction point. `krull-claude` passes the real window (or the floor, if the window is smaller) and, only under the floor, a percentage that puts Claude Code's own threshold (window minus 33K) back on the real window: about 32K tokens on the 64K CPU window. At 100K and up the percentage is 100, Claude Code's default.
 
 The three stream variables (`CLAUDE_STREAM_IDLE_TIMEOUT_MS`, `API_FORCE_IDLE_TIMEOUT`, `CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK`) come from the Claude Code 2.1.340 binary's own messages, not from published documentation, so a later Claude Code release may rename or drop them.
 
@@ -414,17 +438,16 @@ Copy `.env.sample` to `.env` to customize settings, or just use the **Settings**
 |---|---|---|
 | `KRULL_BACKEND`, `KRULL_MODEL`, `KRULL_MODEL_VARIANT` | (detected) | Engine, model and pack, written by the hardware check ([details](#how-the-engine-is-picked)) |
 | `KRULL_CONTEXT` | `65536` on CPU | Context window size (tokens), detected |
-| `KRULL_COMPACT_LIMIT` | `49152` on CPU | Proxy auto-compact threshold (75% of context), detected |
 | `UPSTREAM_API`, `UPSTREAM_URL` | `openai`, `http://krull-llm:8090/v1` | Where the SSE proxy and Open WebUI reach the engine, detected |
 | `UPSTREAM_TIMEOUT_SECONDS` | `3600` on CPU, unset on Strata | Proxy read timeout for the engine, detected |
 | `COMPOSE_PROFILES` | `cpu` on CPU | `cpu` starts `krull-llm`; `legacy-ollama` starts the old Ollama container |
 | `KRULL_LLM_IMAGE`, `KRULL_LLM_FLAGS` | pinned image, tuned flags | llama.cpp server image and tuning flags |
 | `KRULL_LLM_HOST_PORT` | `8091` | Loopback host port for `krull-llm` (used by `krull-codex`) |
 | `KRULL_STRATA_PORT`, `KRULL_STRATA_KEY` | `8080`, generated | Strata's host port and API key |
-| `OLLAMA_*`, `CONTEXT_COMPACT_LIMIT` | — | Legacy Ollama path only |
+| `OLLAMA_*` | — | Legacy Ollama path only |
 | `WEBUI_SECRET_KEY` | `changeme...` | Open WebUI session key |
 | `LITELLM_MASTER_KEY` | `sk-local-dev-key` | API key for Claude Code |
-| `PHOTON_COUNTRY_CODE` | (empty) | Restrict geocoding to a country (e.g., `US`) |
+| `PHOTON_COUNTRY_CODE` | (empty) | Restrict geocoding to one region, passed to Photon as `REGION`: a country code or name (`us`, `germany`) or a continent (`europe`). Only regions with a prebuilt index work. Empty means the planet (~60 GB download, ~92 GB unpacked in `data/photon/`) |
 | `FAA_EDITION` | `03-19-2026` | FAA chart edition date (updates every 56 days) |
 
 ### Feature compatibility matrix
@@ -561,7 +584,7 @@ Everything lives in local directories. Not Docker volumes. Not ephemeral storage
 
 | Directory | What's there |
 |---|---|
-| `data/models/` | Qwen4 GGUF files for the llama.cpp engine (`./krull install-model`), and imported models, one folder each with a `krull-model.json`. Mounted read-only into `krull-llm`; `krull-halogen` mounts only the active model's folder, read-only |
+| `data/models/` | Qwen4 GGUF files for the llama.cpp engine and the published Halogen pack (`halogen-qwen4-35b-a3b-ht4/`), both from `./krull install-model`, and imported models, one folder each with a `krull-model.json`. Mounted read-only into `krull-llm`; `krull-halogen` mounts only the folder `KRULL_HALOGEN_DIR` names (the pack's or the active import's), read-only |
 | `data/strata/` | Strata's data directory (`strata launch --data-dir`) |
 | `data/heretic/` | `./krull heretic` work: downloaded BF16 sources and Heretic results (`work/`), Heretic checkpoints (`runs/`), the published Halogen pack `halogen quant` needs (`halogen-models/`), calibration copies, caches. Intermediates only; finished models go to `data/models/<name>/`. `./krull heretic clean` deletes them on request |
 | `data/ollama/` | Legacy: models from the old Ollama setup. No longer used, never touched |
@@ -574,7 +597,8 @@ Everything lives in local directories. Not Docker volumes. Not ephemeral storage
 | `functions/` | Inlet filter source code (Python) |
 | `sample_prompts/` | Example system prompts for Open WebUI |
 | `litellm/` | LiteLLM model mapping config |
-| `zim/` | Kiwix ZIM files (Wikipedia, dev docs, etc.) |
+| `zim/` | Kiwix ZIM files (Wikipedia, dev docs, etc.), including the ones built from websites (`<key>_<YYYY-MM-DD>.zim`) |
+| `data/crawl/` | Website crawls for the Library: `<key>/` is the crawler's work folder (removed when a build succeeds, kept after a failure), `<key>.log` the last crawl's log |
 | `krull-home/` | Source for the Krull Home service (frontend + Express backend) |
 
 ---
@@ -587,7 +611,7 @@ Without a supported GPU, llama.cpp runs the model on the CPU. It works, but the 
 
 ### Running on a ROG Z13 (Halogen)
 
-The ROG Flow Z13 with a Ryzen AI Max+ 395 is AMD Strix Halo (`gfx1151`), with up to 128 GB of memory shared by CPU and GPU. Without an imported model it runs the shipped model on Strata. With an imported Halogen (`.hgn`) model active, it runs `krull-halogen`. Nothing below has been run on the hardware yet; it was set up on a machine without the GPU.
+The ROG Flow Z13 with a Ryzen AI Max+ 395 is AMD Strix Halo (`gfx1151`), with up to 128 GB of memory shared by CPU and GPU. With 48 GiB+ of it and `/dev/kfd` up, the hardware check picks `krull-halogen` and `./krull install-model` downloads the published Halogen pack; with less it runs the shipped model on Strata. An imported Halogen (`.hgn`) model, when active, runs in `krull-halogen` in place of the pack, at any memory size. Nothing below has been run on the hardware yet; it was set up on a machine without the GPU.
 
 **Host setup, once:**
 
@@ -595,7 +619,9 @@ The ROG Flow Z13 with a Ryzen AI Max+ 395 is AMD Strix Halo (`gfx1151`), with up
 2. **GPU devices:** `/dev/kfd` and `/dev/dri/renderD*` must exist (the `amdgpu` driver with KFD). The container joins the `video` and `render` groups by name. If it cannot open the GPU, set `KRULL_VIDEO_GID` and `KRULL_RENDER_GID` in `.env` to the host's numbers from `getent group video render`.
 3. **Memory lock:** compose sets `memlock` unlimited for the container. Docker can only grant that if the daemon allows it; if the container fails with a memlock error, raise the daemon's limit (`LimitMEMLOCK=infinity` in a systemd drop-in for `docker.service`). `HALOGEN_WEIGHTS_LOCK=1` is opt-in and needs the same.
 
-**Import and switch:**
+**Shipped pack:** `./krull install-model` downloads it into `data/models/halogen-qwen4-35b-a3b-ht4/` (about 40 GB), then `./krull start`. Until it is there, `./krull start` says so and `krull-halogen` cannot start.
+
+**Import and switch** (another `.hgn` model in place of the pack):
 
 1. Copy the model folder (for example `halogen-models-thinkingcap-qwen4-heretic`: four `.hgn` files, `tokenizer/`, `sha256.txt`) to the Z13 or a drive it can read.
 2. Krull Home > Settings > **Import a model**, choose the folder. It is copied to `data/models/<name>/`, checked against `sha256.txt`, and gets a `krull-model.json` saying `hgn` / `halogen`.

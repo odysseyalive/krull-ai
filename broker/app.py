@@ -25,6 +25,7 @@ to infer "I can't browse" from silence.
 import hmac
 import logging
 import os
+import re
 
 from aiohttp import web
 
@@ -289,6 +290,57 @@ def _page_reason(status: str, solve_attempted: bool) -> str:
     }.get(status, markers.REASON_PAGE_UNREADABLE)
 
 
+# Login sessions a crawl may read through. Only names made for crawling, so
+# the user's other saved sessions are never reachable from this endpoint.
+_CRAWL_SESSION = re.compile(r"^crawl-[A-Za-z0-9_-]{1,60}$")
+# A docs page can carry a long nav; the crawler needs no more than this.
+_CRAWL_MAX_LINKS = 500
+
+
+async def handle_crawl_page(request: web.Request) -> web.Response:
+    """One page for the Library's e2e crawler (broker/crawl_e2e.py, run by
+    krull-home's lib/crawler.ts in a one-shot container on this network):
+    the page's readable text, title and same-origin links, read through
+    e2e-proof-mcp. Same URL guard as /load. A solvable wall opens the headed
+    solve window when solving is enabled. Body {url, session?}; answers
+    {fetch_status, reason?, title, text, links}. The crawler keeps to its
+    scope; this endpoint only reads the one URL it is given."""
+    cfg = _cfg()
+    if not _authorized(request, cfg):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    url = body.get("url")
+    session = body.get("session") or None
+    if session is not None and (not isinstance(session, str) or not _CRAWL_SESSION.match(session)):
+        return web.json_response({"error": "session must be named crawl-<letters, digits, _ ->"}, status=400)
+    refused = await urlguard.refusal(url)
+    if refused:
+        log.warning("crawl: refused %r (%s)", _shown(url), refused)
+        return web.json_response({"fetch_status": "refused", "reason": refused, "title": "", "text": "", "links": []})
+    try:
+        page = await _mcp(request).fetch_page(url, links=True, login_session=session)
+    except McpUnavailable as e:
+        log.warning("crawl: mcp unavailable for %s: %s", url, e)
+        return web.json_response({"error": f"page reader unavailable: {e}"[:300]}, status=503)
+    status = page["fetch_status"]
+    links = [u for u in page.get("links", []) if u.startswith(("http://", "https://"))][:_CRAWL_MAX_LINKS]
+    out = {
+        "fetch_status": status,
+        "title": (page["citation"] or {}).get("title", "") or "",
+        "text": page["text"] or "",
+        "links": links,
+    }
+    if status != "ok":
+        out["reason"] = _load_reason(status, page.get("solve_attempted", False))
+    log.info("crawl: %s -> %s (%d chars, %d links)", url, status, len(out["text"]), len(links))
+    return web.json_response(out)
+
+
 async def handle_health(request: web.Request) -> web.Response:
     cfg = _cfg()
     mcp_status = await _mcp(request).probe()
@@ -322,6 +374,7 @@ def make_app() -> web.Application:
     app.cleanup_ctx.append(_mcp_lifecycle)
     app.router.add_post("/search", handle_search)
     app.router.add_post("/load", handle_load)
+    app.router.add_post("/crawl/page", handle_crawl_page)
     app.router.add_get("/health", handle_health)
     return app
 

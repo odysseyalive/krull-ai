@@ -368,7 +368,9 @@ class E2EProofMcp:
             "tool_count": len(names),
         }
 
-    async def fetch_page(self, url: str, allow_solve: bool = True) -> dict:
+    async def fetch_page(
+        self, url: str, allow_solve: bool = True, *, links: bool = False, login_session: str | None = None
+    ) -> dict:
         """Return {fetch_status, text, citation, solved, solve_attempted}. On a
         solvable wall, when `allow_solve` (and instance solving) is on, opens a
         headed solve window and retries once. `solve_attempted` lets the caller
@@ -379,12 +381,22 @@ class E2EProofMcp:
 
         `allow_solve=False` is used by bulk enrichment (exhaustive deepening),
         which must not block on headed human interaction — a chat turn cannot
-        wait on N sequential 90s solve windows."""
+        wait on N sequential 90s solve windows.
+        `links=True` (the Library's e2e crawler, app.handle_crawl_page) also
+        asks for the page's same-origin links, returned as `links`.
+        `login_session` reads through a saved session_login artifact; no solve
+        window is opened then (the solve would save under another name)."""
         child = await self._acquire()
+        args = {"url": url}
+        if links:
+            args.update({"links": True, "linkScope": "same-origin"})
+        if login_session:
+            args["session"] = login_session
+            allow_solve = False
         try:
             session = await self._ready(child, self._start_timeout)
             data = _parse_web_fetch(
-                await self._call(child, session, "call_tool", "web_fetch", {"url": url}, timeout=self._call_timeout)
+                await self._call(child, session, "call_tool", "web_fetch", args, timeout=self._call_timeout)
             )
             status = data.get("fetchStatus", "ok")
             solved = False
@@ -402,7 +414,7 @@ class E2EProofMcp:
                     )
                     data = _parse_web_fetch(
                         await self._call(
-                            child, session, "call_tool", "web_fetch", {"url": url, "session": name},
+                            child, session, "call_tool", "web_fetch", {**args, "session": name},
                             timeout=self._call_timeout,
                         )
                     )
@@ -411,13 +423,17 @@ class E2EProofMcp:
                 except McpUnavailable as e:  # solve is best-effort; a lost child is not
                     log.warning("fetch_page: solve_challenge failed for %s: %r", url, e)
 
-            return {
+            out = {
                 "fetch_status": status,
                 "text": _clean_text(data.get("text", "")),
                 "citation": data.get("citation") or {},
                 "solved": solved,
                 "solve_attempted": solve_attempted,
             }
+            if links:
+                raw = data.get("links")
+                out["links"] = [u for u in raw if isinstance(u, str)] if isinstance(raw, list) else []
+            return out
         except _ChildLost as e:
             await self._reset(child, str(e))
             raise McpUnavailable(f"e2e-proof-mcp child lost and restarted: {e}"[:200]) from e

@@ -1,17 +1,22 @@
 import { Router } from "express";
 import { loadCatalog, type CatalogPackage, type CatalogBundle } from "../lib/catalog.js";
-import { createJob, getJob, pushEvent } from "../lib/jobs.js";
+import { createJob, getJob, pushEvent, type Job } from "../lib/jobs.js";
 import {
   deletePackage,
   startInstall,
   startBundleInstall,
   affectedContainer,
+  stopScriptForRestart,
 } from "../lib/installer.js";
 import { restartContainer, isRestartable } from "../lib/docker.js";
+import { startCrawl, stopCrawlForRestart } from "../lib/crawler.js";
 import { installQueue } from "../lib/installQueue.js";
 import {
   readStateWithProgress,
   readErrors,
+  readStateSync,
+  clearActive,
+  stateWritesSettled,
 } from "../lib/downloadState.js";
 
 const router = Router();
@@ -54,10 +59,51 @@ router.post("/library/install", async (req, res) => {
     res.status(404).json({ error: `unknown package: ${body.kind}/${body.key}` });
     return;
   }
-  const job = createJob(pkg.kind, pkg.key);
-  const position = installQueue.enqueue(job, pkg.name, () => startInstall(job, pkg));
+  const { job, position } = enqueueInstall(pkg);
   res.json({ jobId: job.id, kind: pkg.kind, key: pkg.key, position });
 });
+
+/**
+ * The job already waiting (or running) for this kind/key, so a second
+ * click, or a restore on top of a click, does not queue the same work
+ * twice (the queue once held "Delete Wikipedia Mini" two times).
+ */
+function existingJob(kind: string, key: string): { job: Job; position: number } | null {
+  const ids = [installQueue.runningJobId(), installQueue.pendingJobId(kind, key)];
+  for (const id of ids) {
+    const job = id ? getJob(id) : undefined;
+    if (job && job.kind === kind && job.key === key && job.phase !== "done" && job.phase !== "failed") {
+      return { job, position: installQueue.positionOf(job.id) };
+    }
+  }
+  return null;
+}
+
+/** front: queue ahead of everything waiting, and never reuse a job (restart). */
+function enqueueInstall(pkg: CatalogPackage, front = false): { job: Job; position: number } {
+  const existing = front ? null : existingJob(pkg.kind, pkg.key);
+  if (existing) return existing;
+  const job = createJob(pkg.kind, pkg.key);
+  // A crawl entry is built from its website (lib/crawler.ts); installing
+  // one that is built already crawls it again (Rebuild).
+  const runner = pkg.crawl ? () => startCrawl(job, pkg) : () => startInstall(job, pkg);
+  const label = pkg.crawl ? `${pkg.installed ? "Rebuild" : "Build"} ${pkg.name}` : pkg.name;
+  const position = installQueue.enqueue(job, label, runner, { front });
+  return { job, position };
+}
+
+function enqueueBundle(bundle: CatalogBundle, front = false): { job: Job; position: number } {
+  const existing = front ? null : existingJob(`${bundle.kind}-bundle`, bundle.key);
+  if (existing) return existing;
+  const job = createJob(`${bundle.kind}-bundle`, bundle.key);
+  const position = installQueue.enqueue(
+    job,
+    `${bundle.name} (bundle)`,
+    () => startBundleInstall(job, bundle.key, bundle.members.length, bundle.members),
+    { front },
+  );
+  return { job, position };
+}
 
 router.post("/library/install-bundle", async (req, res) => {
   const body = req.body as { kind?: string; key?: string } | undefined;
@@ -70,11 +116,104 @@ router.post("/library/install-bundle", async (req, res) => {
     res.status(404).json({ error: `unknown bundle: ${body.kind}/${body.key}` });
     return;
   }
-  const job = createJob(`${bundle.kind}-bundle`, bundle.key);
-  const position = installQueue.enqueue(job, `${bundle.name} (bundle)`, () =>
-    startBundleInstall(job, bundle.key, bundle.members.length, bundle.members),
-  );
+  const { job, position } = enqueueBundle(bundle);
   res.json({ jobId: job.id, kind: bundle.kind, key: bundle.key, position });
+});
+
+/**
+ * Restart the running download: kill its script (the whole process group,
+ * so curl stops too and the partial file stays), fail its job with
+ * `restarted` (logged to data/.install-log), and queue the same package
+ * again at the front, so it resumes from the partial at once with a fresh
+ * mirror pick. The HEAD/ETag probe still wipes the partial if upstream
+ * changed. Body: { jobId } or { kind, key }, naming the running job; an
+ * empty body means whatever is running.
+ */
+router.post("/library/restart", async (req, res) => {
+  const body = (req.body ?? {}) as { jobId?: unknown; kind?: unknown; key?: unknown };
+  const runningId = installQueue.runningJobId();
+  const job = runningId ? getJob(runningId) : undefined;
+  if (!job) {
+    const { active } = readStateSync();
+    res.status(409).json({
+      error: active?.jobId.startsWith("cli-")
+        ? "This download was started from a terminal; stop and rerun it there."
+        : "No download is running right now.",
+    });
+    return;
+  }
+  if (
+    (typeof body.jobId === "string" && body.jobId !== job.id) ||
+    (typeof body.kind === "string" && body.kind !== job.kind) ||
+    (typeof body.key === "string" && body.key !== job.key)
+  ) {
+    res.status(409).json({ error: "That download is no longer the one running." });
+    return;
+  }
+  if (job.phase !== "downloading") {
+    res.status(409).json({ error: `The running job is ${job.phase}, not downloading.` });
+    return;
+  }
+
+  let requeue: (() => { job: Job; position: number }) | null = null;
+  if (job.kind.endsWith("-bundle")) {
+    const bundle = await findBundle(job.kind.slice(0, -"-bundle".length), job.key);
+    if (bundle) requeue = () => enqueueBundle(bundle, true);
+  } else if (!job.kind.endsWith("-delete")) {
+    const pkg = await findPackage(job.kind, job.key);
+    if (pkg) requeue = () => enqueueInstall(pkg, true);
+  }
+  if (!requeue) {
+    res.status(409).json({ error: `${job.kind}/${job.key} is not a download that can be restarted.` });
+    return;
+  }
+  // Nothing awaited from here on: the kill and the requeue happen in this
+  // tick, so the new job is at the front before the old one's close
+  // handler fails it and the queue worker moves on.
+  // A crawl restarts from the beginning: its container is killed, the
+  // previous edition stays installed until the new crawl completes.
+  if (installQueue.runningJobId() !== job.id || !(stopScriptForRestart(job.id) || stopCrawlForRestart(job.id))) {
+    res.status(409).json({ error: "The download script is not running yet; try again in a moment." });
+    return;
+  }
+  const next = requeue();
+  console.log(`[krull-home] download restarted: ${job.kind}/${job.key} (${job.id} -> ${next.job.id})`);
+  res.json({ jobId: next.job.id, previousJobId: job.id, kind: job.kind, key: job.key, position: next.position });
+});
+
+/**
+ * Take one waiting job out of the queue. Body: { jobId }. Only pending
+ * jobs can be removed; the running download is left alone (Restart
+ * download is the control for that one).
+ */
+router.post("/library/unqueue", async (req, res) => {
+  const body = (req.body ?? {}) as { jobId?: unknown };
+  if (typeof body.jobId !== "string") {
+    res.status(400).json({ error: "expected { jobId }" });
+    return;
+  }
+  if (installQueue.runningJobId() === body.jobId) {
+    res.status(409).json({ error: "That job is running now, not waiting in the queue." });
+    return;
+  }
+  const removed = installQueue.removePending(body.jobId);
+  if (removed.length === 0) {
+    res.status(404).json({ error: "That job is not in the queue any more." });
+    return;
+  }
+  console.log(`[krull-home] download queue: removed ${body.jobId}`);
+  // Reply once state.json has the shorter queue, so the page's next read
+  // does not bring the removed item back.
+  await stateWritesSettled();
+  res.json({ removed });
+});
+
+/** Empty the queue of waiting jobs. The running download keeps going. */
+router.post("/library/queue/clear", async (_req, res) => {
+  const removed = installQueue.removePending();
+  console.log(`[krull-home] download queue: cleared ${removed.length} waiting job(s)`);
+  await stateWritesSettled();
+  res.json({ removed, running: installQueue.runningJobId() });
 });
 
 router.get("/library/queue", (_req, res) => {
@@ -152,50 +291,7 @@ router.post("/library/delete", async (req, res) => {
     return;
   }
 
-  // Run deletes through the same queue as installs so a delete that
-  // races against an in-progress install doesn't restart kiwix in the
-  // middle of the install.
-  const job = createJob(`${pkg.kind}-delete`, pkg.key);
-  const position = installQueue.enqueue(job, `Delete ${pkg.name}`, async () => {
-    pushEvent(job, {
-      phase: "downloading",
-      message: `Deleting ${pkg.name}…`,
-      timestamp: Date.now(),
-    });
-    try {
-      await deletePackage(pkg);
-    } catch (err) {
-      pushEvent(job, {
-        phase: "failed",
-        error: (err as Error).message,
-        timestamp: Date.now(),
-      });
-      return;
-    }
-    const container = affectedContainer(pkg.kind);
-    if (container && isRestartable(container)) {
-      pushEvent(job, {
-        phase: "restarting",
-        message: `Restarting ${container}`,
-        timestamp: Date.now(),
-      });
-      try {
-        await restartContainer(container);
-      } catch (err) {
-        pushEvent(job, {
-          phase: "failed",
-          error: `deleted ${pkg.file} but failed to restart ${container}: ${(err as Error).message}`,
-          timestamp: Date.now(),
-        });
-        return;
-      }
-    }
-    pushEvent(job, {
-      phase: "done",
-      message: `Deleted ${pkg.name}`,
-      timestamp: Date.now(),
-    });
-  });
+  const { job, position } = enqueueDelete(pkg);
   res.json({ jobId: job.id, kind: pkg.kind, key: pkg.key, position });
 });
 
@@ -248,3 +344,99 @@ router.get("/jobs/:id/stream", (req, res) => {
 });
 
 export default router;
+
+function enqueueDelete(pkg: CatalogPackage): { job: Job; position: number } {
+  // Run deletes through the same queue as installs so a delete that
+  // races against an in-progress install doesn't restart kiwix in the
+  // middle of the install.
+  const job = createJob(`${pkg.kind}-delete`, pkg.key);
+  const position = installQueue.enqueue(job, `Delete ${pkg.name}`, async () => {
+    pushEvent(job, {
+      phase: "downloading",
+      message: `Deleting ${pkg.name}…`,
+      timestamp: Date.now(),
+    });
+    try {
+      await deletePackage(pkg);
+    } catch (err) {
+      pushEvent(job, {
+        phase: "failed",
+        error: (err as Error).message,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+    const container = affectedContainer(pkg.kind);
+    if (container && isRestartable(container)) {
+      pushEvent(job, {
+        phase: "restarting",
+        message: `Restarting ${container}`,
+        timestamp: Date.now(),
+      });
+      try {
+        await restartContainer(container);
+      } catch (err) {
+        pushEvent(job, {
+          phase: "failed",
+          error: `deleted ${pkg.file} but failed to restart ${container}: ${(err as Error).message}`,
+          timestamp: Date.now(),
+        });
+        return;
+      }
+    }
+    pushEvent(job, {
+      phase: "done",
+      message: `Deleted ${pkg.name}`,
+      timestamp: Date.now(),
+    });
+  });
+  return { job, position };
+}
+
+/**
+ * Put back the downloads a krull-home restart (a reboot, ./krull start,
+ * an update) interrupted. The queue lives in memory, but every change to
+ * it is mirrored to data/downloads/state.json (active job + pending
+ * list), so on startup the interrupted job is queued first and the
+ * pending ones follow in their old order. The scripts resume partial
+ * files with curl -C -, so a 119 GB Wikipedia picks up where it stopped.
+ * A delete runs only if the package is still installed; an entry the
+ * catalog no longer knows is dropped with a log line.
+ */
+export async function restoreLibraryQueue(): Promise<void> {
+  const saved = readStateSync();
+  const entries = [
+    ...(saved.active && saved.active.phase !== "done" && saved.active.phase !== "failed"
+      ? [{ kind: saved.active.kind, key: saved.active.key }]
+      : []),
+    ...saved.queue.map((q) => ({ kind: q.kind, key: q.key })),
+  ];
+  // The saved active job is not running any more (this process just
+  // started), so clear it rather than show a download that is not moving.
+  await clearActive().catch(() => {});
+  if (entries.length === 0) return;
+  const seen = new Set<string>();
+  let restored = 0;
+  for (const { kind, key } of entries) {
+    const id = `${kind}/${key}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    try {
+      if (kind.endsWith("-bundle")) {
+        const bundle = await findBundle(kind.slice(0, -"-bundle".length), key);
+        if (bundle) { enqueueBundle(bundle); restored++; continue; }
+      } else if (kind.endsWith("-delete")) {
+        const pkg = await findPackage(kind.slice(0, -"-delete".length), key);
+        if (pkg?.installed) { enqueueDelete(pkg); restored++; }
+        continue;
+      } else {
+        const pkg = await findPackage(kind, key);
+        if (pkg) { enqueueInstall(pkg); restored++; continue; }
+      }
+      console.log(`[krull-home] download queue: dropped ${id} (not in the catalog any more)`);
+    } catch (err) {
+      console.log(`[krull-home] download queue: could not restore ${id}: ${(err as Error).message}`);
+    }
+  }
+  console.log(`[krull-home] download queue: restored ${restored} job(s) interrupted by the last restart`);
+}

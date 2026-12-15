@@ -86,6 +86,14 @@ export interface CatalogPackage {
   corrupt?: string;
   /** Bytes on disk for a corrupt/partial file, used to render Resume %. */
   partialBytes?: number;
+  /** Built on this machine by crawling a website (server lib/crawler.ts). */
+  crawl?: {
+    crawler: "zimit" | "e2e";
+    seed: string;
+    scope: string;
+    limit: number;
+    session?: string;
+  };
 }
 export interface CatalogBundle {
   kind: PackageKind;
@@ -119,6 +127,10 @@ export interface JobEvent {
   memberKey?: string;
   /** Bundle-only: lifecycle state of the single member identified by memberKey. */
   memberStatus?: "downloading" | "installed" | "failed";
+  /** On "failed": stopped by Restart download; the package is queued again. */
+  restarted?: boolean;
+  /** On "failed": taken out of the queue before it ran. */
+  cancelled?: boolean;
 }
 
 export async function startInstall(
@@ -435,6 +447,26 @@ export interface ActiveDownload {
   total: number;
   percent: number | null;
   message?: string;
+  /** Bytes per second over the last ~20 s; null until known. */
+  speed: number | null;
+  /** Seconds left at that speed; null when unknown. */
+  eta: number | null;
+  /** Downloading, but no new bytes for a minute or more. */
+  stalled: boolean;
+  /** When the byte count last grew (ms epoch). */
+  lastProgressAt: number;
+  /** Host the file is coming from. */
+  mirror?: string;
+  attempt?: number;
+  maxAttempts?: number;
+  /** A website crawl: bytes/total then count pages, not bytes. */
+  crawl?: {
+    crawler: "zimit" | "e2e";
+    stage: "preparing" | "crawling" | "writing" | "installing";
+    pages: number;
+    total: number;
+    failed: number;
+  };
 }
 export interface QueuedDownload {
   jobId: string;
@@ -464,6 +496,58 @@ export interface DownloadErrorEntry {
   curlExit: number | null;
   reason: string;
   source: string;
+}
+
+/**
+ * Stop the running download and queue it again at the front; it resumes
+ * from the partial file, picking the fastest mirror again.
+ */
+export async function restartDownload(
+  jobId: string,
+): Promise<{ jobId: string; previousJobId: string; position: number }> {
+  const res = await fetch("/api/library/restart", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jobId }),
+  });
+  if (!res.ok) {
+    let msg = `restart failed (${res.status})`;
+    try {
+      msg = ((await res.json()) as { error?: string }).error ?? msg;
+    } catch {
+      /* keep the status line */
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as { jobId: string; previousJobId: string; position: number };
+}
+
+async function postQueue<T>(path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body ?? {}),
+  });
+  if (!res.ok) {
+    let msg = `${path} failed (${res.status})`;
+    try {
+      msg = ((await res.json()) as { error?: string }).error ?? msg;
+    } catch {
+      /* keep the status line */
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
+}
+
+/** Take one waiting job out of the download queue. */
+export function unqueueJob(jobId: string): Promise<{ removed: string[] }> {
+  return postQueue("/api/library/unqueue", { jobId });
+}
+
+/** Remove every waiting job; the running download keeps going. */
+export function clearQueue(): Promise<{ removed: string[]; running: string | null }> {
+  return postQueue("/api/library/queue/clear");
 }
 
 export async function fetchDownloadErrors(

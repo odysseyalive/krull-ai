@@ -6,6 +6,7 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
+import { readAria2Done } from "./downloadState.js";
 
 export type PackageKind = "knowledge" | "wikipedia" | "maps";
 
@@ -29,6 +30,27 @@ export interface CatalogPackage {
    *  so the UI can compute a "Resume (X%)" label against the expected
    *  catalog size without having to stat the file itself. */
   partialBytes?: number;
+  /** Set for an entry Krull builds by crawling a website (the CRAWL list in
+   *  scripts/download-knowledge.sh) instead of downloading a Kiwix file. */
+  crawl?: CrawlSpec;
+}
+
+export type Crawler = "zimit" | "e2e";
+
+export interface CrawlSpec {
+  crawler: Crawler;
+  /** Where the crawl starts; also the ZIM's main page. */
+  seed: string;
+  /** URL prefix the crawl never leaves (same scheme, host and path prefix). */
+  scope: string;
+  /** Page limit. */
+  limit: number;
+  /** zimit only: page URLs matching this regex are skipped. */
+  exclude?: string;
+  /** zimit only: a sitemap whose pages are queued too. */
+  sitemap?: string;
+  /** e2e only: a saved e2e-proof-mcp login session, named crawl-<...>. */
+  session?: string;
 }
 
 export interface CatalogBundle {
@@ -106,6 +128,8 @@ function parseKnowledge(text: string): {
       category: category || undefined,
     });
   }
+
+  packages.push(...parseCrawl(text));
 
   const bundles: CatalogBundle[] = [];
   const bundleSizes: Record<string, string> = {
@@ -280,6 +304,115 @@ function parseKnowledge(text: string): {
   }
 
   return { packages, bundles };
+}
+
+/** Default page limits per crawler (see the CRAWL comment in the script). */
+const CRAWL_LIMITS: Record<Crawler, number> = { zimit: 5000, e2e: 200 };
+const CRAWL_KEY = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+/**
+ * The scope a crawl stays in when an entry names none: the seed's folder
+ * (https://site/docs/ for https://site/docs/intro, the whole host for
+ * https://site/).
+ */
+export function defaultScope(seed: URL): string {
+  const dir = seed.pathname.endsWith("/") ? seed.pathname : seed.pathname.replace(/[^/]*$/, "");
+  return `${seed.protocol}//${seed.host}${dir || "/"}`;
+}
+
+/**
+ * Parse the CRAWL list: KEY|SEED_URL|DESCRIPTION|SIZE|CRAWLER|OPTIONS. A
+ * malformed entry (bad key, non-http seed, a scope that is not under the
+ * seed's host, an unknown crawler or session name) is skipped with a log
+ * line rather than offered: these values end up as a container's arguments.
+ */
+function parseCrawl(text: string): CatalogPackage[] {
+  const out: CatalogPackage[] = [];
+  let category = "";
+  for (const line of extractArray(text, "CRAWL")) {
+    if (line.startsWith("#")) {
+      category = line.replace(/^#+\s*/, "").trim();
+      continue;
+    }
+    const parts = unquote(line).split("|");
+    if (parts.length < 4) continue;
+    const [key, seedStr, description, size, crawlerStr = ""] = parts;
+    // OPTIONS is the last field and may hold "|" itself (a regex alternation).
+    const optStr = parts.slice(5).join("|");
+    const skip = (why: string) => console.log(`[krull-home] catalog: skipped crawl entry ${key}: ${why}`);
+    if (!CRAWL_KEY.test(key)) { skip("the key must be lowercase letters, digits and dashes"); continue; }
+    let seed: URL;
+    try {
+      seed = new URL(seedStr);
+    } catch {
+      skip("the seed is not a URL"); continue;
+    }
+    if (seed.protocol !== "http:" && seed.protocol !== "https:") { skip("the seed must be http(s)"); continue; }
+    const crawler = (crawlerStr.trim() || "zimit") as Crawler;
+    if (crawler !== "zimit" && crawler !== "e2e") { skip(`unknown crawler ${crawlerStr}`); continue; }
+    const opts: Record<string, string> = {};
+    for (const tok of optStr.trim().split(/\s+/).filter(Boolean)) {
+      const eq = tok.indexOf("=");
+      if (eq > 0) opts[tok.slice(0, eq)] = tok.slice(eq + 1);
+    }
+    let scope = defaultScope(seed);
+    if (opts.scope) {
+      let s: URL;
+      try {
+        s = new URL(opts.scope);
+      } catch {
+        skip("scope is not a URL"); continue;
+      }
+      if (s.protocol !== seed.protocol || s.host !== seed.host) { skip("scope must be on the seed's host"); continue; }
+      scope = s.toString();
+    }
+    if (!seed.toString().startsWith(scope)) { skip("the seed is outside its scope"); continue; }
+    const limit = opts.limit ? parseInt(opts.limit, 10) : CRAWL_LIMITS[crawler];
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100_000) { skip("limit must be 1..100000"); continue; }
+    const spec: CrawlSpec = { crawler, seed: seed.toString(), scope, limit };
+    if (opts.exclude) {
+      try {
+        new RegExp(opts.exclude);
+      } catch {
+        skip("exclude is not a regex"); continue;
+      }
+      spec.exclude = opts.exclude;
+    }
+    if (opts.sitemap) {
+      let sm: URL;
+      try {
+        sm = new URL(opts.sitemap);
+      } catch {
+        skip("sitemap is not a URL"); continue;
+      }
+      if (sm.host !== seed.host) { skip("sitemap must be on the seed's host"); continue; }
+      spec.sitemap = sm.toString();
+    }
+    if (opts.session) {
+      if (!/^crawl-[A-Za-z0-9_-]{1,60}$/.test(opts.session)) { skip("session must be named crawl-<letters, digits, _ ->"); continue; }
+      if (crawler !== "e2e") { skip("session is for the e2e crawler"); continue; }
+      spec.session = opts.session;
+    }
+    const name = opts.name ? opts.name.replace(/_/g, " ").slice(0, 60) : prettyName(key);
+    out.push({
+      kind: "knowledge",
+      key,
+      name,
+      description,
+      size,
+      // Replaced by the newest built edition on disk in loadCatalog.
+      file: `${key}.zim`,
+      targetDir: "zim",
+      category: category || "Built from websites",
+      crawl: spec,
+    });
+  }
+  return out;
+}
+
+/** zim/<key>_<YYYY-MM-DD>.zim: a crawl entry's built editions. */
+export function crawlEditionRe(key: string): RegExp {
+  return new RegExp(`^${key}_(\\d{4}-\\d{2}-\\d{2})\\.zim$`);
 }
 
 function parseWikipedia(text: string): CatalogPackage[] {
@@ -520,6 +653,13 @@ async function inspectPackageFile(
     return { ok: false, reason: "missing" };
   }
 
+  // aria2c is still on it (download-log.sh): the file may be full size
+  // with holes, so it is partial whatever its header says.
+  const aria2Done = await readAria2Done(filePath);
+  if (aria2Done !== null) {
+    return { ok: false, reason: "truncated", sizeBytes: aria2Done };
+  }
+
   let fh;
   try {
     fh = await fs.open(filePath, "r");
@@ -623,6 +763,13 @@ export async function loadCatalog(repo: string): Promise<Catalog> {
     .readdir(path.join(repo, "zim"))
     .catch(() => []);
   for (const pkg of packages) {
+    if (pkg.crawl) {
+      // A built site: the newest dated edition (a rebuild removes the rest).
+      const re = crawlEditionRe(pkg.key);
+      const built = zimFiles.filter((f) => re.test(f)).sort();
+      if (built.length > 0) pkg.file = built[built.length - 1];
+      continue;
+    }
     if (pkg.kind === "maps" || zimFiles.includes(pkg.file)) continue;
     const pin = /^(.+)_(\d{4}-\d{2})\.zim$/.exec(pkg.file);
     if (!pin) continue;

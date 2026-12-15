@@ -7,6 +7,10 @@ import {
   fetchCatalog,
   fetchDownloadErrors,
   fetchDownloadState,
+  formatBytes,
+  restartDownload,
+  clearQueue,
+  unqueueJob,
   startBundleInstall,
   startInstall,
   streamJob,
@@ -14,6 +18,7 @@ import {
   type CatalogBundle,
   type CatalogPackage,
   type DownloadErrorEntry,
+  type ActiveDownload,
   type DownloadStateSnapshot,
   type JobEvent,
   type PackageKind,
@@ -81,9 +86,30 @@ export async function LibraryPage(): Promise<HTMLElement> {
   banner.style.display = "none";
   section.append(banner);
 
+  // ----- Queue bar -----
+  // Shown while jobs wait behind the running one: how many, and a
+  // Clear queue button that empties the waiting list. The running
+  // download is never part of it and keeps going.
+  const queueBar = document.createElement("div");
+  queueBar.className = "library-queue-bar";
+  queueBar.style.display = "none";
+  const queueText = document.createElement("span");
+  queueText.className = "library-queue-bar__text";
+  const clearBtn = document.createElement("button");
+  clearBtn.type = "button";
+  clearBtn.className = "btn btn--ghost btn--sm library-queue-bar__clear";
+  clearBtn.textContent = "Clear queue";
+  queueBar.append(queueText, clearBtn);
+  section.append(queueBar);
+  let clearArmedUntil = 0;
+  clearBtn.addEventListener("click", () => void handleClearQueue());
+
   // Track SSE subscriptions so a single streamJob attaches to each job
   // exactly once, even if the user re-opens the same tab.
   const activeStreams = new Map<string, () => void>();
+  // Jobs this page has seen end (or has restarted). The state file can
+  // name one for a poll or two after it ended; never stream it again.
+  const endedJobIds = new Set<string>();
 
   // ----- Tab strip -----
   const tabStrip = document.createElement("div");
@@ -92,6 +118,22 @@ export async function LibraryPage(): Promise<HTMLElement> {
 
   const panel = document.createElement("div");
   panel.className = "tab-panel";
+  // A queued row or bundle card's button takes it out of the queue. This
+  // listens in the capture phase so the click never reaches the button's
+  // own Install handler.
+  panel.addEventListener(
+    "click",
+    (e) => {
+      const button = (e.target as HTMLElement).closest<HTMLButtonElement>(
+        "button[data-queued-job]",
+      );
+      if (!button || !panel.contains(button)) return;
+      e.stopPropagation();
+      e.preventDefault();
+      void handleUnqueue(button.dataset.queuedJob!, button);
+    },
+    true,
+  );
 
   const counts = countByKind(catalog);
   let current: PackageKind = "knowledge";
@@ -201,13 +243,43 @@ export async function LibraryPage(): Promise<HTMLElement> {
     const { active, queue } = downloadState;
     const bundleKind = `${current}-bundle`;
 
+    // A button stops offering "remove from queue" once its job left the
+    // queue (it started running, or was removed).
+    // One removed without running (here or in another tab) re-renders the
+    // panel, so its row shows Install again instead of a stale "Queued".
+    const queuedIds = new Set(queue.map((q) => q.jobId));
+    let removedElsewhere = false;
+    panel.querySelectorAll<HTMLButtonElement>("button[data-queued-job]").forEach((b) => {
+      const id = b.dataset.queuedJob!;
+      if (queuedIds.has(id)) return;
+      unmarkUnqueueable(b);
+      if (active?.jobId !== id) removedElsewhere = true;
+    });
+    if (removedElsewhere) {
+      void refreshCatalog();
+      return;
+    }
+
+    // Drop the live line and Restart button from rows no longer active.
+    panel.querySelectorAll<HTMLElement>(".pkg-row[data-live]").forEach((row) => {
+      if (
+        !active ||
+        endedJobIds.has(active.jobId) ||
+        row.dataset.live !== active.jobId ||
+        row.dataset.key !== active.key ||
+        row.dataset.kind !== active.kind
+      ) {
+        clearLiveStatus(row);
+      }
+    });
+
     // Active download on the current tab → hydrate the row and
     // resubscribe to its SSE stream.
     if (active && active.kind === current) {
       const row = panel.querySelector(
         `.pkg-row[data-key="${cssEscape(active.key)}"][data-kind="${active.kind}"]`,
       ) as HTMLElement | null;
-      if (row) {
+      if (row && !endedJobIds.has(active.jobId)) {
         row.classList.add("pkg-row--installing");
         const button = row.querySelector("button") as HTMLButtonElement | null;
         if (button) {
@@ -215,12 +287,14 @@ export async function LibraryPage(): Promise<HTMLElement> {
           button.textContent =
             active.percent != null ? `${active.percent}%` : "Downloading…";
         }
+        renderLiveStatus(row, active, handleRestart);
         // Resubscribe SSE if we're not already streaming this job.
         if (!activeStreams.has(active.jobId)) {
           jobStarted();
           const stop = streamJob(active.jobId, (ev) => {
             applyJobEvent(ev, row, button);
             if (ev.phase === "done" || ev.phase === "failed") {
+              endedJobIds.add(active.jobId);
               activeStreams.get(active.jobId)?.();
               activeStreams.delete(active.jobId);
               jobEnded();
@@ -258,8 +332,8 @@ export async function LibraryPage(): Promise<HTMLElement> {
           row.classList.add("pkg-row--installing");
           const button = row.querySelector("button") as HTMLButtonElement | null;
           if (button) {
-            button.disabled = true;
             button.textContent = label;
+            markUnqueueable(button, q.jobId, q.name);
           }
         }
         return;
@@ -270,6 +344,10 @@ export async function LibraryPage(): Promise<HTMLElement> {
           (b) => b.kind === current && b.key === q.key,
         );
         if (bundle) markMemberRowsQueued(bundle.members, current, label);
+        const cardBtn = panel.querySelector(
+          `.bundle-card[data-key="${cssEscape(q.key)}"] > button`,
+        ) as HTMLButtonElement | null;
+        if (cardBtn) markUnqueueable(cardBtn, q.jobId, q.name);
       }
     });
 
@@ -309,12 +387,14 @@ export async function LibraryPage(): Promise<HTMLElement> {
    * persistent hint that clicking Install on another tab will queue.
    */
   function updateBanner() {
+    updateQueueBar();
     const { active } = downloadState;
     if (active && active.kind !== current) {
       banner.style.display = "";
       const pct = active.percent != null ? `${active.percent}%` : "downloading…";
+      const live = liveSummary(active);
       banner.textContent =
-        `${capitalize(active.kind)} install in progress: ${active.name} (${pct}). ` +
+        `${capitalize(active.kind)} install in progress: ${active.name} (${pct}${live ? ` · ${live}` : ""}). ` +
         `New installs on this tab will be queued.`;
     } else {
       banner.style.display = "none";
@@ -349,6 +429,96 @@ export async function LibraryPage(): Promise<HTMLElement> {
     }
   });
   disconnectObserver.observe(document.body, { childList: true, subtree: true });
+
+  function updateQueueBar() {
+    const n = downloadState.queue.length;
+    if (n === 0) {
+      queueBar.style.display = "none";
+      return;
+    }
+    queueBar.style.display = "";
+    const running = downloadState.active
+      ? ` behind ${downloadState.active.name}, which keeps going if you clear the queue`
+      : "";
+    queueText.textContent = `${n} waiting in the queue${running}. Click a queued item to remove just that one.`;
+    if (Date.now() < clearArmedUntil) {
+      clearBtn.textContent = `Click again to remove all ${n}`;
+    } else if (!clearBtn.disabled) {
+      clearBtn.textContent = "Clear queue";
+    }
+  }
+
+  /** Two clicks within 4 s empty the waiting list. */
+  async function handleClearQueue() {
+    if (Date.now() >= clearArmedUntil) {
+      clearArmedUntil = Date.now() + 4000;
+      clearBtn.classList.add("library-queue-bar__clear--armed");
+      updateQueueBar();
+      window.setTimeout(() => {
+        clearBtn.classList.remove("library-queue-bar__clear--armed");
+        updateQueueBar();
+      }, 4000);
+      return;
+    }
+    clearArmedUntil = 0;
+    clearBtn.classList.remove("library-queue-bar__clear--armed");
+    clearBtn.disabled = true;
+    clearBtn.textContent = "Clearing…";
+    try {
+      const { removed } = await clearQueue();
+      for (const id of removed) endedJobIds.add(id);
+      toast(`Removed ${removed.length} waiting item${removed.length === 1 ? "" : "s"} from the queue.`, "info");
+      await afterQueueChange();
+    } catch (err) {
+      toast((err as Error).message, "error", 6000);
+    } finally {
+      clearBtn.disabled = false;
+      updateQueueBar();
+    }
+  }
+
+  async function handleUnqueue(jobId: string, button: HTMLButtonElement) {
+    const name = button.dataset.queuedName ?? "item";
+    unmarkUnqueueable(button);
+    button.textContent = "Removing…";
+    try {
+      await unqueueJob(jobId);
+      endedJobIds.add(jobId);
+      toast(`Removed ${name} from the queue.`, "info");
+      await afterQueueChange();
+    } catch (err) {
+      toast((err as Error).message, "error", 6000);
+      void refreshDownloadState();
+    }
+  }
+
+  /** Re-read the queue, then re-render so removed rows show Install again. */
+  async function afterQueueChange() {
+    await refreshDownloadState();
+    await refreshCatalog();
+  }
+
+  async function handleRestart(active: ActiveDownload, button: HTMLButtonElement) {
+    button.disabled = true;
+    button.textContent = "Restarting…";
+    try {
+      await restartDownload(active.jobId);
+      // The stopped job's stream ends with a `restarted` failure; the
+      // new job shows up on the next poll and is streamed from there.
+      endedJobIds.add(active.jobId);
+      toast(
+        active.crawl
+          ? `Restarting ${active.name}: crawling again from the beginning.`
+          : `Restarting ${active.name}: resuming from the downloaded part.`,
+        "info",
+      );
+      void refreshDownloadState();
+    } catch (err) {
+      toast((err as Error).message, "error", 6000);
+      button.disabled = false;
+      button.textContent = active.crawl ? "Restart crawl" : "Restart download";
+    }
+  }
 
   async function handleBundleInstall(bundle: CatalogBundle) {
     const card = panel.querySelector(
@@ -409,7 +579,9 @@ export async function LibraryPage(): Promise<HTMLElement> {
           jobEnded();
         } else if (ev.phase === "failed") {
           stop();
-          toast(`Bundle install failed: ${ev.error ?? "unknown error"}`, "error", 6000);
+          if (!ev.restarted && !ev.cancelled) {
+            toast(`Bundle install failed: ${ev.error ?? "unknown error"}`, "error", 6000);
+          }
           jobEnded();
         }
       });
@@ -437,15 +609,18 @@ export async function LibraryPage(): Promise<HTMLElement> {
         applyJobEvent(ev, row, button);
         if (ev.phase === "done") {
           stop();
+          endedJobIds.add(jobId);
           toast(`Installed ${pkg.name}.`, "success");
           jobEnded();
         } else if (ev.phase === "failed") {
           stop();
-          toast(`Install failed: ${ev.error ?? "unknown error"}`, "error", 6000);
+          endedJobIds.add(jobId);
+          // A restart fails the old job on purpose; the new one is queued.
+          if (!ev.restarted && !ev.cancelled) toast(`Install failed: ${ev.error ?? "unknown error"}`, "error", 6000);
           row.classList.remove("pkg-row--installing");
           if (button) {
             button.disabled = false;
-            button.textContent = "Install";
+            button.textContent = idleLabel(pkg);
           }
           jobEnded();
         }
@@ -455,7 +630,7 @@ export async function LibraryPage(): Promise<HTMLElement> {
       row.classList.remove("pkg-row--installing");
       if (button) {
         button.disabled = false;
-        button.textContent = "Install";
+        button.textContent = idleLabel(pkg);
       }
       jobEnded();
     }
@@ -486,7 +661,7 @@ export async function LibraryPage(): Promise<HTMLElement> {
           jobEnded();
         } else if (ev.phase === "failed") {
           stop();
-          toast(`Delete failed: ${ev.error ?? "unknown error"}`, "error", 6000);
+          if (!ev.cancelled) toast(`Delete failed: ${ev.error ?? "unknown error"}`, "error", 6000);
           if (button) {
             button.disabled = false;
             button.textContent = "Delete";
@@ -571,6 +746,151 @@ function renderErrorEntry(entry: DownloadErrorEntry): HTMLElement {
   return row;
 }
 
+const RESTART_TIP =
+  "Stops this download and starts it again. It resumes from the part already downloaded, and may switch to a faster mirror.";
+
+const RESTART_CRAWL_TIP =
+  "Stops this crawl and starts it again from the beginning. The installed copy, if any, stays until a crawl completes.";
+
+/** "12.3 MB/s · ~1h 20m left · via host", or the stalled form. */
+function liveSummary(active: ActiveDownload): string {
+  const parts: string[] = [];
+  if (active.crawl) {
+    // A website crawl counts pages; the script-style note carries the detail.
+    const c = active.crawl;
+    const stage =
+      c.stage === "preparing" ? "preparing" :
+      c.stage === "writing" ? "writing the ZIM" :
+      c.stage === "installing" ? "installing" : "crawling";
+    parts.push(`${c.crawler === "e2e" ? "e2e crawl" : "zimit crawl"}: ${stage}`);
+    if (active.stalled) {
+      parts.push(`no new page for ${formatDuration((Date.now() - active.lastProgressAt) / 1000)}`);
+    }
+    return parts.join(" · ");
+  }
+  if (active.stalled) {
+    parts.push(`Stalled: no data for ${formatDuration((Date.now() - active.lastProgressAt) / 1000)}`);
+  } else if (active.speed === 0 && !active.mirror) {
+    // Probing the upstream and the mirrors; no bytes yet is expected.
+    parts.push("connecting…");
+  } else if (active.speed != null) {
+    parts.push(`${formatBytes(active.speed)}/s`);
+    if (active.eta != null) parts.push(`~${formatDuration(active.eta)} left`);
+  } else if (active.phase === "downloading") {
+    parts.push("measuring speed…");
+  }
+  if (active.mirror) parts.push(`via ${active.mirror}`);
+  return parts.join(" · ");
+}
+
+/**
+ * Live line under an active row: size so far (the catalog's partialBytes
+ * dates from page load, which is why a row once read "2.3 GB / ~119 GB"
+ * at 11% of a 13.9 GB partial), speed, time left, mirror, a Stalled flag
+ * with the script's retry note, and a Restart download button.
+ */
+function renderLiveStatus(
+  row: HTMLElement,
+  active: ActiveDownload,
+  onRestart: (active: ActiveDownload, button: HTMLButtonElement) => void,
+) {
+  row.dataset.live = active.jobId;
+
+  const size = row.querySelector(".pkg-row__size") as HTMLElement | null;
+  if (size && active.crawl) {
+    size.textContent = `${active.crawl.pages} / ${active.crawl.total || "?"} pages`;
+  } else if (size && (active.bytes > 0 || active.total > 0)) {
+    size.textContent =
+      active.total > 0
+        ? `${formatBytes(active.bytes)} / ${formatBytes(active.total)}`
+        : formatBytes(active.bytes);
+  }
+
+  const info = row.querySelector(".pkg-row__info") as HTMLElement | null;
+  let live = row.querySelector(".pkg-row__live") as HTMLElement | null;
+  if (!live && info) {
+    live = document.createElement("p");
+    live.className = "pkg-row__live";
+    live.setAttribute("aria-live", "polite");
+    info.append(live);
+  }
+  if (live) {
+    live.classList.toggle("pkg-row__live--stalled", active.stalled);
+    const stats = document.createElement("span");
+    stats.className = "pkg-row__live-stats";
+    stats.textContent = liveSummary(active);
+    const children: HTMLElement[] = [stats];
+    if (active.message) {
+      const note = document.createElement("span");
+      note.className = "pkg-row__live-note";
+      note.textContent = active.message;
+      children.push(note);
+    }
+    live.replaceChildren(...children);
+  }
+
+  // A terminal-started download has no krull-home process to restart.
+  const canRestart = active.phase === "downloading" && !active.jobId.startsWith("cli-");
+  const actions = row.querySelector(".pkg-row__actions") as HTMLElement | null;
+  let restart = row.querySelector(".pkg-row__restart") as HTMLButtonElement | null;
+  if (!canRestart) {
+    restart?.remove();
+    return;
+  }
+  if (!restart && actions) {
+    restart = document.createElement("button");
+    restart.type = "button";
+    restart.className = "btn btn--ghost btn--sm pkg-row__restart";
+    const tip = active.crawl ? RESTART_CRAWL_TIP : RESTART_TIP;
+    restart.textContent = active.crawl ? "Restart crawl" : "Restart download";
+    restart.title = tip;
+    restart.setAttribute("aria-label", `${restart.textContent}. ${tip}`);
+    // Appended after the main button, which stays the row's first button.
+    actions.append(restart);
+  }
+  if (restart) {
+    restart.classList.toggle("pkg-row__restart--urgent", active.stalled);
+    // Read the job id at click time: the row is re-hydrated every poll.
+    restart.onclick = () => onRestart(active, restart!);
+  }
+}
+
+/** Let a queued item's button take it out of the queue on click. */
+function markUnqueueable(button: HTMLButtonElement, jobId: string, name: string) {
+  button.disabled = false;
+  button.dataset.queuedJob = jobId;
+  button.dataset.queuedName = name;
+  button.classList.add("btn--unqueue");
+  button.title = `Click to remove ${name} from the queue`;
+  button.setAttribute("aria-label", `${button.textContent ?? "Queued"}. Click to remove ${name} from the queue.`);
+}
+
+function unmarkUnqueueable(button: HTMLButtonElement) {
+  delete button.dataset.queuedJob;
+  delete button.dataset.queuedName;
+  button.classList.remove("btn--unqueue");
+  button.removeAttribute("title");
+  button.removeAttribute("aria-label");
+  button.disabled = true;
+}
+
+function clearLiveStatus(row: HTMLElement) {
+  delete row.dataset.live;
+  row.querySelector(".pkg-row__live")?.remove();
+  row.querySelector(".pkg-row__restart")?.remove();
+}
+
+/** 4800 -> "1h 20m"; 90 -> "2m"; 30 -> "<1m"; 3 days -> "3d 0h". */
+function formatDuration(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return "<1m";
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return `${h}h ${m % 60}m`;
+  return `${Math.floor(h / 24)}d ${h % 24}h`;
+}
+
 function applyJobEvent(
   ev: JobEvent,
   _row: HTMLElement,
@@ -594,9 +914,15 @@ function applyJobEvent(
       button.textContent = "Installed";
       break;
     case "failed":
-      button.textContent = "Failed";
+      button.textContent = ev.restarted ? "Restarting…" : ev.cancelled ? "Install" : "Failed";
       break;
   }
+}
+
+/** A row's button text when nothing is running for it. */
+function idleLabel(pkg: CatalogPackage): string {
+  if (!pkg.crawl) return "Install";
+  return pkg.installed ? "Rebuild" : "Build";
 }
 
 function confirmInline(pkg: CatalogPackage): boolean {

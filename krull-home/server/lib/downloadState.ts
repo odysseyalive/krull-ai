@@ -52,6 +52,31 @@ export interface ActiveDownload {
   updatedAt: number;
   manifest: ManifestEntry[];
   message?: string;
+  /** Host curl is fetching from, written by dl_state_note in download-log.sh. */
+  mirror?: string;
+  /** Current curl attempt and the retry limit (dl_run_curl). */
+  attempt?: number;
+  maxAttempts?: number;
+  /** 1 while the script checks the finished file's SHA-256 (no bytes move then). */
+  verifying?: number;
+  /** A website crawl (lib/crawler.ts): pages, not bytes, measure progress. */
+  crawl?: CrawlProgress;
+}
+
+export interface CrawlProgress {
+  crawler: "zimit" | "e2e";
+  /** preparing: image or folder set-up; crawling; writing: the ZIM is being
+   *  written; installing: moving it into zim/. */
+  stage: "preparing" | "crawling" | "writing" | "installing";
+  /** Pages crawled so far, and pages known (found so far, up to the limit). */
+  pages: number;
+  total: number;
+  failed: number;
+  /** Writing stage: entries written of total (zimit's warc2zim). */
+  written?: number;
+  writeTotal?: number;
+  /** When the page count last grew (ms epoch). */
+  lastPageAt: number;
 }
 
 export interface QueuedDownload {
@@ -73,6 +98,14 @@ export interface DownloadStateWithProgress {
         bytes: number;
         total: number;
         percent: number | null;
+        /** Bytes per second over the last SPEED_WINDOW_MS; null until known. */
+        speed: number | null;
+        /** Seconds left at that speed; null when unknown. */
+        eta: number | null;
+        /** Downloading, but no new bytes for STALL_MS. */
+        stalled: boolean;
+        /** When the byte count last grew (ms epoch); first sighting until then. */
+        lastProgressAt: number;
       })
     | null;
   queue: QueuedDownload[];
@@ -107,6 +140,18 @@ function withLock<T>(fn: () => Promise<T>): Promise<T> {
     () => undefined,
   );
   return next;
+}
+
+/**
+ * Resolves once every state write queued so far has landed. Each write
+ * reads the file, then replaces it a few hundred ms later from a child
+ * process, so one still in flight when a script starts would overwrite
+ * the script's first entries (dl_state_begin/dl_state_add) with the older
+ * copy it read: the manifest vanished and progress read 0 bytes. The
+ * installer waits on this before it spawns a script.
+ */
+export function stateWritesSettled(): Promise<void> {
+  return writeChain;
 }
 
 /** Temp file + rename, as the repo owner (it creates data/downloads too). */
@@ -193,8 +238,115 @@ async function readMetaContentLength(filePath: string): Promise<number | null> {
 }
 
 /**
+ * Bytes aria2c has finished of <file>, from its <file>.aria2 control file,
+ * or null when there is none (or it cannot be parsed). scripts/lib/
+ * download-log.sh downloads big Kiwix files with aria2c from several
+ * mirrors at once: it writes ranges all over the file, so the size on disk
+ * runs far ahead of the data, and only the control file knows what is done.
+ * aria2c saves it every 2 s (--auto-save-interval) and deletes it when the
+ * file is complete.
+ *
+ * Control file format (version 1, big-endian; aria2 manual, "Control
+ * File"): version u16, extension u32, info hash length u32 + hash, piece
+ * length u32, total length u64, upload length u64, bitfield length u32 +
+ * bitfield (one bit per finished piece, high bit first), in-flight piece
+ * count u32, then per piece: index u32, length u32, bitfield length u32 +
+ * bitfield of finished 16 KiB blocks.
+ */
+export async function readAria2Done(filePath: string): Promise<number | null> {
+  let buf: Buffer;
+  try {
+    const fh = await fs.open(filePath + ".aria2", READ_FLAGS);
+    try {
+      if (!(await fh.stat()).isFile()) return null;
+      buf = await fh.readFile();
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return null;
+  }
+  try {
+    if (buf.readUInt16BE(0) !== 1) return null;
+    let o = 6;
+    o += 4 + buf.readUInt32BE(o);
+    const pieceLength = buf.readUInt32BE(o);
+    const totalLength = Number(buf.readBigUInt64BE(o + 4));
+    o += 4 + 8 + 8;
+    const bitfieldLength = buf.readUInt32BE(o);
+    o += 4;
+    if (pieceLength <= 0 || o + bitfieldLength > buf.length) return null;
+    const pieces = Math.ceil(totalLength / pieceLength);
+    let done = 0;
+    for (let i = 0; i < pieces; i++) {
+      if (buf[o + (i >> 3)] & (0x80 >> (i & 7))) {
+        done += i === pieces - 1 ? totalLength - i * pieceLength : pieceLength;
+      }
+    }
+    o += bitfieldLength;
+    const inFlight = buf.readUInt32BE(o);
+    o += 4;
+    for (let k = 0; k < inFlight; k++) {
+      const length = buf.readUInt32BE(o + 4);
+      const blockBytes = buf.readUInt32BE(o + 8);
+      o += 12;
+      let blocks = 0;
+      for (let j = 0; j < blockBytes; j++) {
+        for (let v = buf[o + j]; v; v &= v - 1) blocks++;
+      }
+      o += blockBytes;
+      done += Math.min(length, blocks * 16384);
+    }
+    return Math.min(done, totalLength);
+  } catch {
+    return null;
+  }
+}
+
+// ---- speed / stall sampler -----------------------------------------------
+// The scripts only declare files; speed is how fast those files grow. Every
+// read (the installer polls every 600 ms, the page every 2 s) records one
+// sample for the active job, so speed and stall need no extra timer and
+// work for terminal-started downloads too, while the page is open.
+
+const SPEED_WINDOW_MS = 20_000;
+const STALL_MS = 60_000;
+
+interface Sampler {
+  jobId: string;
+  samples: Array<{ t: number; bytes: number }>;
+  lastProgressAt: number;
+  lastBytes: number;
+}
+let sampler: Sampler | null = null;
+
+function sample(
+  jobId: string,
+  bytes: number,
+  now: number,
+): { speed: number | null; lastProgressAt: number } {
+  if (!sampler || sampler.jobId !== jobId) {
+    sampler = { jobId, samples: [], lastProgressAt: now, lastBytes: bytes };
+  }
+  if (bytes > sampler.lastBytes) sampler.lastProgressAt = now;
+  // A shrink is the probe wiping a stale partial: start the window over.
+  if (bytes < sampler.lastBytes) sampler.samples = [];
+  sampler.lastBytes = bytes;
+  sampler.samples.push({ t: now, bytes });
+  while (sampler.samples.length > 2 && now - sampler.samples[0].t > SPEED_WINDOW_MS) {
+    sampler.samples.shift();
+  }
+  const first = sampler.samples[0];
+  const span = now - first.t;
+  // Under 3 s of history the rate is mostly noise.
+  const speed = span >= 3_000 ? Math.max(0, ((bytes - first.bytes) * 1000) / span) : null;
+  return { speed, lastProgressAt: sampler.lastProgressAt };
+}
+
+/**
  * Read the state and augment the active entry with computed progress
- * by stat-ing each manifest file. This is what the HTTP endpoint
+ * by stat-ing each manifest file (or reading its aria2 control file, see
+ * readAria2Done). This is what the HTTP endpoint
  * returns on each poll.
  */
 export async function readStateWithProgress(): Promise<DownloadStateWithProgress> {
@@ -202,20 +354,26 @@ export async function readStateWithProgress(): Promise<DownloadStateWithProgress
   if (!state.active) {
     return { active: null, queue: state.queue };
   }
+  if (state.active.crawl) return { active: crawlProgress(state.active, state.active.crawl), queue: state.queue };
   let bytes = 0;
   let total = 0;
-  for (const entry of state.active.manifest) {
+  for (const entry of state.active.manifest ?? []) {
     // Prefer the captured Content-Length from the .meta sidecar over
     // the catalog estimate. The sidecar is the upstream's own answer
     // to "how big is this file"; the catalog string is a hand-typed
     // approximation that goes stale when upstream files grow.
     const metaLength = await readMetaContentLength(entry.path);
     total += metaLength ?? entry.expectedBytes ?? 0;
-    try {
-      const st = await fs.stat(entry.path);
-      bytes += st.size;
-    } catch {
-      // file not yet created — counts as 0 bytes
+    const aria2Done = await readAria2Done(entry.path);
+    if (aria2Done !== null) {
+      bytes += aria2Done;
+    } else {
+      try {
+        const st = await fs.stat(entry.path);
+        bytes += st.size;
+      } catch {
+        // file not yet created — counts as 0 bytes
+      }
     }
   }
   let percent: number | null = null;
@@ -228,9 +386,54 @@ export async function readStateWithProgress(): Promise<DownloadStateWithProgress
       percent = Math.min(99, Math.round((bytes / total) * 100));
     }
   }
+  const now = Date.now();
+  const { speed, lastProgressAt } = sample(state.active.jobId, bytes, now);
+  const downloading = state.active.phase === "downloading";
+  const stalled = downloading && !state.active.verifying && now - lastProgressAt >= STALL_MS;
+  const eta =
+    downloading && !stalled && speed && speed > 0 && total > bytes
+      ? Math.round((total - bytes) / speed)
+      : null;
   return {
-    active: { ...state.active, bytes, total, percent },
+    active: {
+      ...state.active,
+      bytes,
+      total,
+      percent,
+      speed: speed === null ? null : Math.round(speed),
+      eta,
+      stalled,
+      lastProgressAt,
+    },
     queue: state.queue,
+  };
+}
+
+/** A crawl stalls when no page lands for this long while it is crawling. */
+const CRAWL_STALL_MS = 10 * 60_000;
+
+/**
+ * Progress for a crawl: bytes/total carry pages crawled / pages known (the
+ * page reads them as pages when `crawl` is set), and percent follows zimit's
+ * own split: crawling is 90% of the work, writing the ZIM the last 10%.
+ */
+function crawlProgress(active: ActiveDownload, c: CrawlProgress): NonNullable<DownloadStateWithProgress["active"]> {
+  const now = Date.now();
+  let percent: number | null = null;
+  if (c.stage === "crawling" && c.total > 0) percent = Math.min(89, Math.round((c.pages / c.total) * 90));
+  else if (c.stage === "writing") {
+    percent = 90 + (c.writeTotal ? Math.round((9 * (c.written ?? 0)) / c.writeTotal) : 0);
+  } else if (c.stage === "installing") percent = 99;
+  return {
+    ...active,
+    manifest: active.manifest ?? [],
+    bytes: c.pages,
+    total: c.total,
+    percent,
+    speed: null,
+    eta: null,
+    stalled: active.phase === "downloading" && c.stage === "crawling" && now - c.lastPageAt >= CRAWL_STALL_MS,
+    lastProgressAt: c.lastPageAt,
   };
 }
 
@@ -244,9 +447,18 @@ export async function setActive(active: ActiveDownload | null): Promise<void> {
   });
 }
 
-/** Clear the active slot. */
-export async function clearActive(): Promise<void> {
-  await setActive(null);
+/**
+ * Clear the active slot. With `keep`, an entry whose jobId it accepts is
+ * left alone: a job's terminal event must not wipe the entry the next job's
+ * script has already written (a restarted download starts straight away).
+ */
+export async function clearActive(keep?: (jobId: string) => boolean): Promise<void> {
+  await withLock(async () => {
+    const current = await readState();
+    if (!current.active) return;
+    if (keep && keep(current.active.jobId)) return;
+    await atomicWriteJSON(STATE_FILE, { ...current, active: null });
+  });
 }
 
 /** Replace the queue list atomically. */
@@ -269,10 +481,13 @@ const PATCH_REFRESH_MS = 10_000;
  */
 export async function patchActive(
   patch: Partial<Pick<ActiveDownload, "phase" | "message" | "updatedAt">>,
+  jobId?: string,
 ): Promise<void> {
   await withLock(async () => {
     const current = await readState();
     if (!current.active) return;
+    // Only the job's own entry: never another job's (see clearActive).
+    if (jobId !== undefined && current.active.jobId !== jobId) return;
     if (
       patch.updatedAt === undefined &&
       (patch.phase === undefined || patch.phase === current.active.phase) &&
@@ -285,6 +500,38 @@ export async function patchActive(
       ...current.active,
       ...patch,
       updatedAt: patch.updatedAt ?? Date.now(),
+    };
+    await atomicWriteJSON(STATE_FILE, { ...current, active: updated });
+  });
+}
+
+/**
+ * Update the crawl fields of a job's own active entry (lib/crawler.ts).
+ * Written only when something changed: each write is a child process.
+ */
+export async function patchActiveCrawl(
+  jobId: string,
+  crawl: CrawlProgress,
+  message?: string,
+): Promise<void> {
+  await withLock(async () => {
+    const current = await readState();
+    if (!current.active || current.active.jobId !== jobId) return;
+    const prev = current.active.crawl;
+    const same =
+      prev &&
+      prev.stage === crawl.stage &&
+      prev.pages === crawl.pages &&
+      prev.total === crawl.total &&
+      prev.failed === crawl.failed &&
+      prev.written === crawl.written &&
+      (message === undefined || message === current.active.message);
+    if (same) return;
+    const updated: ActiveDownload = {
+      ...current.active,
+      crawl,
+      ...(message === undefined ? {} : { message }),
+      updatedAt: Date.now(),
     };
     await atomicWriteJSON(STATE_FILE, { ...current, active: updated });
   });
