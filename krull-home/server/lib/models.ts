@@ -10,7 +10,8 @@
  *   KRULL_MODEL_VARIANT  Strata pack (compact|balanced|ultra) or GGUF quant
  *   KRULL_CONTEXT        context window in tokens
  *   UPSTREAM_URL         the engine's OpenAI API base (ends in /v1)
- *   KRULL_MODEL_FILE     an imported model's file, relative to data/models
+ *   KRULL_MODEL_FILE     an imported model's file (or the shipped Halogen
+ *                        pack's), relative to data/models
  * KRULL_ACTIVE_MODEL (an imported model, data/models/<name>/) is written by
  * the Settings page's "Use this model" (modelImport.ts), never by the check.
  * This module only reads those keys and asks the engine whether it is up.
@@ -39,8 +40,39 @@ export interface EngineConfig {
   upstreamUrl: string;
   /** An imported model (data/models/<name>/) the engine serves, or null for the shipped one. */
   activeModel: string | null;
-  /** The imported model's file relative to data/models, as detect-backend.sh wrote it. */
+  /** The engine's file relative to data/models, as detect-backend.sh wrote it (imported or shipped Halogen). */
   modelFile: string;
+}
+
+/**
+ * The shipped Halogen pack (scripts/lib/krull-backend.sh: KRULL_HGN_DIR,
+ * krull_hgn_files), which ./krull install-model downloads on a Strix Halo
+ * the hardware check gave Halogen. Byte sizes are the Hugging Face listing
+ * of peonist-ai/halogen-qwen4-35b-a3b-ht4 at the pinned revision 42183c63,
+ * read 2026-12-14; install-model.sh checks the same listing.
+ */
+export const HGN_DIR = "halogen-qwen4-35b-a3b-ht4";
+const HGN_PACK_BYTES: Record<string, number> = {
+  "qwen4-35b-a3b-ht4.hgn": 18_395_858_880,
+  "qwen4-35b-a3b-ht4-ngram.hgn": 20_480_459_136,
+  "qwen4-35b-a3b-drafter-v2.hgn": 510_166_272,
+  "qwen4-35b-a3b-vision.hgn": 893_196_800,
+  "tokenizer/chat_template.jinja": 11_897,
+  "tokenizer/generation_config.json": 201,
+  "tokenizer/merges.txt": 3_600_846,
+  "tokenizer/tokenizer.json": 13_305_274,
+  "tokenizer/tokenizer_config.json": 8_645,
+  "tokenizer/vocab.json": 6_970_804,
+  LICENSE: 11_544,
+};
+
+/** True when the engine serves an imported model: KRULL_MODEL_FILE lies in data/models/<KRULL_ACTIVE_MODEL>/. */
+export function isImported(engine: EngineConfig): boolean {
+  return (
+    !!engine.activeModel &&
+    engine.backend !== "strata" &&
+    engine.modelFile.startsWith(`${engine.activeModel}/`)
+  );
 }
 
 /**
@@ -104,6 +136,14 @@ export function ggufShards(engine: EngineConfig): ShardFile[] {
   });
 }
 
+export function hgnPackFiles(): ShardFile[] {
+  return Object.entries(HGN_PACK_BYTES).map(([file, bytes]) => ({
+    file,
+    path: path.join(REPO, "data", "models", HGN_DIR, file),
+    expectedBytes: bytes,
+  }));
+}
+
 /** Bytes on disk for each shard (0 when absent). */
 export async function shardBytesOnDisk(shards: ShardFile[]): Promise<number[]> {
   return Promise.all(
@@ -125,6 +165,17 @@ export function downloadParts(engine: EngineConfig): Array<{ label: string; gb: 
     return [
       { label: "weights", gb: sizes[0] / 1e9 },
       { label: "lookup table", gb: sizes[1] / 1e9 },
+    ];
+  }
+  if (engine.backend === "halogen") {
+    const b = HGN_PACK_BYTES;
+    const rest = Object.entries(b)
+      .filter(([f]) => !f.endsWith("-ht4.hgn") && !f.endsWith("-ngram.hgn"))
+      .reduce((a, [, n]) => a + n, 0);
+    return [
+      { label: "checkpoint", gb: b["qwen4-35b-a3b-ht4.hgn"] / 1e9 },
+      { label: "n-gram table", gb: b["qwen4-35b-a3b-ht4-ngram.hgn"] / 1e9 },
+      { label: "draft head, vision, tokenizer", gb: rest / 1e9 },
     ];
   }
   if (engine.backend === "strata") {
@@ -244,7 +295,7 @@ export interface ModelStatus {
   state: ModelState;
   engineModelId?: string;
   downloadParts: Array<{ label: string; gb: number }>;
-  /** llama.cpp only: bytes of the two shards on disk vs. expected. */
+  /** llama.cpp and the shipped Halogen pack: bytes on disk vs. expected. */
   files?: { bytes: number; total: number };
   /** True when the engine serves an imported model (KRULL_ACTIVE_MODEL). */
   imported: boolean;
@@ -255,7 +306,7 @@ export async function modelStatus(
   strataKey: string | undefined,
 ): Promise<ModelStatus> {
   // An imported model the check picked up: no shipped download applies.
-  const imported = !!engine.activeModel && !!engine.modelFile && engine.backend !== "strata";
+  const imported = isImported(engine);
   const base = {
     key: imported ? engine.activeModel! : engine.model,
     label: imported ? engine.activeModel! : MODEL_LABEL,
@@ -272,13 +323,14 @@ export async function modelStatus(
     return { ...base, state: "ready", engineModelId: pickEngineModelId(probe.modelIds) };
   }
   if (engine.backend === "strata") return { ...base, state: "engine-down" };
-  if (imported || engine.backend === "halogen") {
+  if (imported) {
     // The import is on disk (finish checked it); the engine is what is missing.
     return { ...base, state: probe.status === "loading" ? "loading" : "files-present" };
   }
 
-  // llama.cpp is not serving: fall back to what is on disk.
-  const shards = ggufShards(engine);
+  // The engine is not serving: fall back to what is on disk (the shipped
+  // Halogen pack, or llama.cpp's GGUF shards).
+  const shards = engine.backend === "halogen" ? hgnPackFiles() : ggufShards(engine);
   const have = await shardBytesOnDisk(shards);
   const bytes = have.reduce((a, b) => a + b, 0);
   const known = shards.every((s) => s.expectedBytes !== null);

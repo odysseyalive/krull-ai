@@ -36,7 +36,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { PassThrough, type Readable } from "node:stream";
 import { type Owner, dropTo, repoOwner, OwnerError } from "./repoOwner.js";
-import { readEngineConfig } from "./models.js";
+import { DEFAULT_MODEL, HGN_DIR, readEngineConfig } from "./models.js";
 import { readEnvFile, getValue } from "./envFile.js";
 import { getContainerState, recreateEngine, stopEngine } from "./docker.js";
 
@@ -129,6 +129,10 @@ export function checkName(name: unknown): string {
       400,
       "The name may use letters, digits, dot, dash and underscore (up to 64), and may not start with a dot.",
     );
+  }
+  // The shipped models' folders: ./krull install-model downloads into them.
+  if (name === DEFAULT_MODEL || name === HGN_DIR) {
+    throw new ImportError(409, `"${name}" is the folder of the model Krull ships; choose another name.`);
   }
   return name;
 }
@@ -948,8 +952,10 @@ const ENGINE_CONTAINER: Record<ModelEngine, "krull-llm" | "krull-halogen"> = {
  *   2. detect-backend.sh, first without --write. The container cannot see
  *      everything the host sees (no nvidia-smi, never macOS), so it writes
  *      only when its pick is one the container can judge: the same engine
- *      as .env, or llama.cpp and Halogen (sysfs is visible). Otherwise the
- *      host decides on ./krull start.
+ *      as .env, or llama.cpp and Halogen (sysfs and /proc/meminfo, which
+ *      the Strix Halo memory threshold reads, are visible). Otherwise the
+ *      host decides on ./krull start (Strata runs on the host, so leaving it
+ *      always goes there).
  *   3. Same engine: recreate the engine container with the new model path.
  *      Engine switch: stop the old engine (compose up would leave it
  *      running) and ask for ./krull start, which also repoints chat.

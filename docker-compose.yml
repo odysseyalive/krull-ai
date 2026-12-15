@@ -114,19 +114,24 @@ services:
       - no-new-privileges:true
     command: ["TCP-LISTEN:8090,fork,reuseaddr", "TCP:krull-llm:8090"]
 
-  # GPU inference engine for an imported Halogen (.hgn) model on AMD Strix
-  # Halo (gfx1151), e.g. the ROG Z13: peonist-ai halogen-flash-server, one
-  # container running engine + API. Started only on the halogen backend:
-  # scripts/detect-backend.sh writes COMPOSE_PROFILES=halogen (and drops cpu)
-  # when .env KRULL_ACTIVE_MODEL names a model whose krull-model.json says
-  # hgn and the GPU is gfx1151. See TECHNICAL.md "Running on a ROG Z13".
+  # GPU inference engine on AMD Strix Halo (gfx1151), e.g. the ROG Z13:
+  # peonist-ai halogen-flash-server, one container running engine + API.
+  # Started only on the halogen backend: scripts/detect-backend.sh writes
+  # COMPOSE_PROFILES=halogen (and drops cpu) on a Strix Halo with gfx1151
+  # and >= 48 GiB unified memory (the published pack, data/models/
+  # halogen-qwen4-35b-a3b-ht4/, from ./krull install-model), or when .env
+  # KRULL_ACTIVE_MODEL names an imported model whose krull-model.json says
+  # hgn. See TECHNICAL.md "Running on a ROG Z13".
   #
-  # Only the active model's folder is mounted, read-only, at the same
-  # relative path, so HALOGEN_CHECKPOINT is /models/<KRULL_MODEL_FILE>; the
-  # n-gram table, draft head and tokenizer/ are found beside the checkpoint.
-  # create_host_path: false means a missing folder fails the start instead
-  # of Docker creating it as root under data/models. No HALOGEN_DOWNLOAD:
-  # the engine has nothing to fetch.
+  # Only one folder is mounted, read-only, at the same relative path:
+  # KRULL_HALOGEN_DIR, which detect-backend.sh writes as a checked plain
+  # name (the imported model's folder, or the shipped pack's). Empty or
+  # unset falls to `none`, which does not exist, so the start fails rather
+  # than mounting data/models itself. HALOGEN_CHECKPOINT is
+  # /models/<KRULL_MODEL_FILE>; the n-gram table, draft head and tokenizer/
+  # are found beside the checkpoint. create_host_path: false means a missing
+  # folder fails the start instead of Docker creating it as root under
+  # data/models. No HALOGEN_DOWNLOAD: the engine has nothing to fetch.
   #
   # Network: ONLY on `engine-internal` (internal: true, no route out), like
   # krull-llm, so the model and its runtime cannot reach the internet or the
@@ -160,8 +165,8 @@ services:
         hard: -1
     volumes:
       - type: bind
-        source: ./data/models/${KRULL_ACTIVE_MODEL:-none}
-        target: /models/${KRULL_ACTIVE_MODEL:-none}
+        source: ./data/models/${KRULL_HALOGEN_DIR:-none}
+        target: /models/${KRULL_HALOGEN_DIR:-none}
         read_only: true
         bind:
           create_host_path: false
@@ -170,8 +175,13 @@ services:
       # 1 turns on the vision sidecar (needs the *-vision.hgn beside the
       # checkpoint); empty leaves it off.
       - HALOGEN_VISION_TOWER=${HALOGEN_VISION_TOWER:-}
-      # Passed only when set in .env; unset keeps Halogen's own defaults.
-      # The pool must hold HALOGEN_KV_SLOTS x KRULL_CONTEXT (131072).
+      # The longest request Halogen serves: KRULL_CONTEXT, which
+      # scripts/detect-backend.sh sizes from the model's limit and memory
+      # (1M on a 128 GB Strix Halo). Without it Halogen serves its own
+      # 262144 default whatever the window Krull's clients are told.
+      - HALOGEN_CTX=${KRULL_CONTEXT:-131072}
+      # Passed only when set in .env; unset keeps Halogen's own defaults:
+      # a pool of min(2 x HALOGEN_CTX, 1M) positions shared by the slots.
       # Upstream docs/host-setup.md "If you must share it" (read 2026-12-12):
       # default pool 524,288 positions with 4 slots, about 27 GiB device-side;
       # pool 262,144 with 2 slots, about 20 GiB, keeps one full-length
@@ -573,11 +583,10 @@ services:
       - PHOTON_URL=http://krull-photon:2322
       - TILESERVER_URL=http://localhost:8070
       - SEARCH_RESULTS=5
-      # The proxy's window and compaction point follow the engine the
-      # detector picked (KRULL_COMPACT_LIMIT is 75% of KRULL_CONTEXT); the
-      # proxy reads them under their Ollama-era names.
+      # The engine's window, under its Ollama-era name. The proxy compacts
+      # only when a request would not fit it; the clients compact on their
+      # own before that.
       - OLLAMA_NUM_CTX=${KRULL_CONTEXT:-65536}
-      - CONTEXT_COMPACT_LIMIT=${KRULL_COMPACT_LIMIT:-49152}
       - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-30m}
       - KRULL_TOOL_CALL_HARD_CAP=${KRULL_TOOL_CALL_HARD_CAP:-20}
       - KRULL_HOST_HOME=${HOME}
@@ -602,7 +611,9 @@ services:
       - KRULL_WEBUI_API_KEY=${KRULL_WEBUI_API_KEY:-}
 
   tileserver:
-    image: ghcr.io/maplibre/martin:latest
+    # Pinned: martin:latest went distroless (no /bin/sh) in Dec 2026, which
+    # breaks the wait-for-tiles wrapper below. v0.18.1 still ships a shell.
+    image: ghcr.io/maplibre/martin:v0.18.1
     container_name: krull-tileserver
     restart: "no"
     volumes:
@@ -635,9 +646,14 @@ services:
     ports:
       - "2322:2322"
     volumes:
-      - ./data/photon:/photon/photon_data
+      # The image keeps everything (index, temp files, update state) under
+      # /photon/data; mounting only photon_data left the ~92 GB planet index
+      # inside the container, so every recreate downloaded it again.
+      - ./data/photon:/photon/data
     environment:
-      - COUNTRY_CODE=${PHOTON_COUNTRY_CODE:-}
+      # The image reads REGION (COUNTRY_CODE was never read: it fetched the
+      # planet). Empty means planet.
+      - REGION=${PHOTON_COUNTRY_CODE:-}
 
   kiwix-front:
     image: nginx:alpine

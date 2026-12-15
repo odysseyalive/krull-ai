@@ -10,13 +10,19 @@ import { toast } from "./Toast";
 
 /**
  * The model card. Krull installs one model, Qwen4-35B-A3B, on the engine
- * the hardware check picked when ./krull start ran (Strata on a supported
- * GPU, llama.cpp on the CPU). There is no engine chooser: the card states
- * the facts from .env and offers the one action that fits.
+ * the hardware check picked when ./krull start ran (Halogen on an AMD Strix
+ * Halo with 48 GiB+ unified memory, Strata on another supported GPU,
+ * llama.cpp on the CPU). There is no engine chooser: the card states the
+ * facts from .env and offers the one action that fits.
  *
  *   llama.cpp, not installed  → Install (runs scripts/install-model.sh here)
+ *   Halogen pack not installed,
  *   Strata, or not detected   → the host command, with a Copy button
  *   ready                     → Set as chat default (Open WebUI)
+ *
+ * The Halogen pack downloads on the host, as Strata installs there: the
+ * in-container installer (modelInstaller.ts) tracks llama.cpp's two shards
+ * and restarts krull-llm, so it accepts llamacpp only.
  */
 
 const STATE_BADGE: Record<ModelStatus["state"], string> = {
@@ -195,8 +201,8 @@ export function ModelPicker(): HTMLElement {
     bottom.className = "model-card__bottom";
     bottom.append(status);
 
-    const canInstallHere =
-      m.backend === "llamacpp" && (m.state === "not-installed" || m.state === "partial");
+    const missing = m.state === "not-installed" || m.state === "partial";
+    const canInstallHere = m.backend === "llamacpp" && missing;
     if (m.state === "ready") {
       const action = document.createElement("button");
       action.type = "button";
@@ -214,8 +220,14 @@ export function ModelPicker(): HTMLElement {
       action.addEventListener("click", () => void handleInstall(card, action));
       bottom.append(action);
       if (data.installJobId) attach(data.installJobId, card, action);
-    } else if (m.backend === "strata" || m.state === "not-detected" || m.state === "files-present") {
-      // Strata installs on the host; files-present just needs the engine started.
+    } else if (
+      m.backend === "strata" ||
+      (m.backend === "halogen" && missing) ||
+      m.state === "not-detected" ||
+      m.state === "files-present"
+    ) {
+      // Strata and the Halogen pack install on the host; files-present just
+      // needs the engine started.
       bottom.append(commandRow(m.state === "files-present" ? "./krull start" : data.hostCommand));
     }
 

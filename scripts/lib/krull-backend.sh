@@ -1,7 +1,7 @@
 #!/bin/bash
-# Shared helpers for the inference-engine backend (Strata or llama.cpp).
-# Sourced by scripts/detect-backend.sh, scripts/install-model.sh,
-# scripts/start.sh and scripts/update.sh. No URLs live here: the Kiwix gate
+# Shared helpers for the inference-engine backend (Strata, llama.cpp or
+# Halogen). Sourced by scripts/detect-backend.sh, scripts/install-model.sh,
+# scripts/start.sh, scripts/update.sh and scripts/heretic.sh. No URLs live here: the Kiwix gate
 # scans scripts/lib/*.sh, and the engine URLs are in detect-backend.sh.
 
 # The one model Krull ships, and the llama.cpp GGUF shards for the CPU path.
@@ -16,6 +16,45 @@ krull_gguf_shards() {
     local variant="${1:-$KRULL_GGUF_VARIANT}"
     echo "Qwen4-35B-A3B-${variant}-00001-of-00002.gguf"
     echo "Qwen4-35B-A3B-${variant}-00002-of-00002.gguf"
+}
+
+# The published Halogen pack of the same model, which Halogen serves on AMD
+# Strix Halo (gfx1151) when no model is imported. Pinned to the commit read
+# with `hf models info` on 2026-12-13. ./krull install-model downloads it
+# into data/models/$KRULL_HGN_DIR/; ./krull heretic keeps its own working
+# copy in data/heretic/halogen-models (halogen quant needs it there).
+KRULL_HGN_REPO="peonist-ai/halogen-qwen4-35b-a3b-ht4"
+KRULL_HGN_REV="42183c63351a841bbe1f9af08f08c58b576cd7de"
+KRULL_HGN_DIR="halogen-qwen4-35b-a3b-ht4"
+KRULL_HGN_MAIN="qwen4-35b-a3b-ht4.hgn"
+# Unified memory (system RAM + VRAM carve-out, GiB) a Strix Halo needs before
+# Halogen is picked over Strata. Resident on the GPU: the ht4 checkpoint
+# (18.4 GB = 17.1 GiB), the draft head (0.5 GiB) and the KV pool, whose
+# default 524,288 positions (4 slots x Krull's 131072) come to about 10 GiB
+# at Qwen4's ~20 KB per position (KV in 10 of 40 layers): about 28 GiB.
+# The 20.5 GB n-gram table is read through the page cache, not kept
+# resident, and the rest of the stack and the OS want ~8 GiB. 48 lets a
+# 64 GB box in with ~12 GiB left for the n-gram cache and keeps a 32 GB box
+# on Strata. Not measured on the hardware yet.
+KRULL_HGN_MIN_GIB=48
+
+# krull_hgn_files: prints the pack's files (paths inside the repo and inside
+# $KRULL_HGN_DIR), one per line: checkpoint, n-gram table, draft head v2
+# (speculative decoding; the main model still verifies every token), vision
+# tower (off unless HALOGEN_VISION_TOWER=1), tokenizer/ and the license. The
+# repo's drafter-v1, README and image are left out.
+krull_hgn_files() {
+    echo "$KRULL_HGN_MAIN"
+    echo "qwen4-35b-a3b-ht4-ngram.hgn"
+    echo "qwen4-35b-a3b-drafter-v2.hgn"
+    echo "qwen4-35b-a3b-vision.hgn"
+    echo "tokenizer/chat_template.jinja"
+    echo "tokenizer/generation_config.json"
+    echo "tokenizer/merges.txt"
+    echo "tokenizer/tokenizer.json"
+    echo "tokenizer/tokenizer_config.json"
+    echo "tokenizer/vocab.json"
+    echo "LICENSE"
 }
 
 # krull_env_get <file> <key>: prints the last value set for key, or nothing.

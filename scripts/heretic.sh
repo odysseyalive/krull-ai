@@ -59,10 +59,11 @@ THINKINGCAP_REV=9273e6f8463052c255d8af74e48e11306859032c
 BASIS_REPO=yanauto/Qwen4-35B-A3B-Heretic
 BASIS_REV=dbf507377795c4c67242b4b1b5aa64e34f2c9688
 # The published Halogen pack halogen quant needs beside its output
-# (upstream docs/quantize.md "What you need").
-HGN_REPO=peonist-ai/halogen-qwen4-35b-a3b-ht4
-HGN_REV=42183c63351a841bbe1f9af08f08c58b576cd7de
-HGN_FILES=(qwen4-35b-a3b-ht4.hgn qwen4-35b-a3b-ht4-ngram.hgn)
+# (upstream docs/quantize.md "What you need"): the pinned repo and revision
+# ./krull install-model also uses (scripts/lib/krull-backend.sh).
+HGN_REPO="$KRULL_HGN_REPO"
+HGN_REV="$KRULL_HGN_REV"
+HGN_FILES=("$KRULL_HGN_MAIN" qwen4-35b-a3b-ht4-ngram.hgn)
 # Copied into every new model folder, as the existing
 # halogen-models-thinkingcap-qwen4-heretic pack carries them: the draft head
 # (speculative decoding; the main model still verifies every token) and the

@@ -121,7 +121,7 @@ export function HardwarePill(): HTMLElement {
       return;
     }
     if (hw.engine.gpu === "halogen") {
-      // An imported Halogen model on the AMD Strix Halo GPU (unified memory).
+      // Halogen on the AMD Strix Halo GPU (unified memory): the shipped pack or an imported model.
       el.classList.add("hardware-pill--gpu");
       el.title = `GPU inference with Halogen on AMD Strix Halo — ${ramLine}`;
       label.textContent = "GPU";

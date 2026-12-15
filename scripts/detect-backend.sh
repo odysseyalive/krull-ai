@@ -1,6 +1,8 @@
 #!/bin/bash
 # Pick Krull's inference engine from the hardware, with no user choice.
 #
+#   Halogen   on AMD Strix Halo (gfx1151, /dev/kfd up) with >= 48 GiB of
+#             unified memory: the published Halogen pack in krull-halogen
 #   Strata    on a GPU Strata supports that can hold a Qwen4 pack (>= 6 GiB)
 #   llama.cpp llama-server on the CPU everywhere else
 #
@@ -17,15 +19,25 @@
 #   - AMD Ryzen AI Max / Strix Halo (Radeon 8060S, PCI 1002:1586), unified RAM
 #   - Apple silicon (Darwin arm64), unified RAM
 # Intel Arc needs a container model prep in Strata, so it is not auto-picked.
+# A Strix Halo goes to Halogen instead when a KFD topology node reports
+# gfx_target_version 110501 (gfx1151; it also means /dev/kfd, which the
+# container needs, is up) and its unified memory reaches KRULL_HGN_MIN_GIB
+# (48, scripts/lib/krull-backend.sh). Below that, or with no KFD node, it
+# keeps the Strata pick for its memory. Halogen's model is then the shipped
+# pack: KRULL_MODEL_FILE=halogen-qwen4-35b-a3b-ht4/qwen4-35b-a3b-ht4.hgn,
+# downloaded by ./krull install-model.
 #
 # An imported model overrides the pick: .env KRULL_ACTIVE_MODEL=<name> names
 # data/models/<name>/, whose krull-model.json says format gguf or hgn.
 #   gguf -> llama.cpp (krull-llm), KRULL_MODEL_FILE=<name>/<main>
 #   hgn  -> Halogen (krull-halogen, profile halogen) on AMD Strix Halo
-#           (gfx1151) only; elsewhere a warning and the pick above.
+#           (gfx1151, PCI ID or KFD node, any memory) only; elsewhere a
+#           warning and the pick above.
 # A missing or invalid manifest is a warning and the pick above. This script
 # never writes KRULL_ACTIVE_MODEL; it removes KRULL_MODEL_FILE (and
-# KRULL_MMPROJ_FILE) when no imported model is in use.
+# KRULL_MMPROJ_FILE) when neither an imported model nor the shipped Halogen
+# pack is in use. KRULL_HALOGEN_DIR names the one data/models folder
+# krull-halogen mounts (the imported model's, or the shipped pack's).
 #
 # Test overrides (env): KRULL_SYSFS_ROOT (default /sys; the PCI scan and the
 # KFD topology under class/kfd both read below it), KRULL_MEMINFO
@@ -45,7 +57,7 @@ WRITE=0
 case "${1:-}" in
     --write) WRITE=1 ;;
     "") ;;
-    -h|--help) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
 esac
 
@@ -97,6 +109,7 @@ fi
 # --- PCI scan (Linux): display-class devices only (class 0x03xxxx) ---
 HAS_NVIDIA=false
 HAS_STRIX_HALO=false
+STRIX_GIB=0
 for dev in "$SYSFS_ROOT"/bus/pci/devices/*; do
     [ -r "$dev/vendor" ] && [ -r "$dev/device" ] && [ -r "$dev/class" ] || continue
     vendor=$(cat "$dev/vendor" 2>/dev/null) || continue
@@ -113,7 +126,8 @@ for dev in "$SYSFS_ROOT"/bus/pci/devices/*; do
             # MemTotal leaves out (a 128 GB box set to 96 GB VRAM shows ~31 GiB).
             carve=0
             [ -r "$dev/mem_info_vram_total" ] && carve=$(cat "$dev/mem_info_vram_total")
-            consider $(( $(ram_gib) + (carve + 536870912) / 1073741824 )) unified "AMD Strix Halo (Radeon 8060S)"
+            STRIX_GIB=$(( $(ram_gib) + (carve + 536870912) / 1073741824 ))
+            consider "$STRIX_GIB" unified "AMD Strix Halo (Radeon 8060S)"
             ;;
         0x1002:*)
             if amd_rdna2_plus "$device"; then
@@ -152,6 +166,26 @@ if $HAS_NVIDIA; then
     fi
 fi
 
+# AMD Strix Halo (gfx1151), the only GPU Halogen's engine runs on: the PCI ID
+# the scan above found, or a KFD topology node reporting gfx_target_version
+# 110501 (gfx 11.5.1). The KFD node also means /dev/kfd is up, which the
+# container needs, so a PCI match without one is reported.
+kfd_gfx1151() {
+    local p
+    for p in "$SYSFS_ROOT"/class/kfd/kfd/topology/nodes/*/properties; do
+        [ -r "$p" ] && grep -qx 'gfx_target_version 110501' "$p" && return 0
+    done
+    return 1
+}
+has_gfx1151() {
+    kfd_gfx1151 && return 0
+    if $HAS_STRIX_HALO; then
+        note "Strix Halo (PCI 1002:1586) found, but no KFD topology node reports gfx1151; Halogen needs /dev/kfd (amdgpu with KFD)"
+        return 0
+    fi
+    return 1
+}
+
 # --- Pack and context from memory ---
 BACKEND=llamacpp
 VARIANT="$KRULL_GGUF_VARIANT"
@@ -173,30 +207,71 @@ if [ -n "$BEST_KIND" ]; then
     fi
 fi
 
+# halogen_context <model_dir> <main_file> <unified_gib>: prints the longest
+# context Halogen should serve: the largest power of two from 1M down to
+# 128K that the model's config allows (max_position_embeddings) and whose
+# KV pool fits memory. Halogen's pool holds min(2 x context, 1M) positions
+# (its entrypoint default), each about 1.25 x the fp16 K+V of the
+# full-attention layers (Qwen4 35B-A3B: 10 of 40 layers, 20 KiB raw;
+# Halogen measures 24.7 KiB). Memory left for the pool is the unified
+# total less the weights and 40 GiB for the n-gram table's page cache
+# (19 GiB), working memory (~13 GiB), the prompt cache and the OS. 128K
+# when anything is unreadable, as before this was sized.
+halogen_context() {
+    command -v python3 >/dev/null 2>&1 || { echo 131072; return; }
+    python3 -I -c '
+import json, os, sys
+d, main, gib = sys.argv[1], sys.argv[2], int(sys.argv[3] or 0)
+try:
+    c = json.load(open(os.path.join(d, "config.json")))
+    t = c.get("text_config", c)
+    max_pos = int(t["max_position_embeddings"])
+    layers = int(t["num_hidden_layers"])
+    types = t.get("layer_types")
+    full = types.count("full_attention") if isinstance(types, list) else \
+        layers // int(t.get("full_attention_interval", 1))
+    per_pos = full * 2 * int(t["num_key_value_heads"]) * int(t["head_dim"]) * 2 * 1.25
+    weights = os.path.getsize(main) / 2**30
+except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError):
+    print(131072); sys.exit()
+budget = (gib - weights - 40) * 2**30
+ctx = 1 << 20
+while ctx > 131072:
+    pool = max(ctx, min(2 * ctx, 1 << 20))
+    if ctx <= max_pos and pool * per_pos <= budget:
+        break
+    ctx //= 2
+print(ctx)
+' "$1" "$2" "$3" 2>/dev/null || echo 131072
+}
+
+# --- AMD Strix Halo: Halogen's published pack, when the box can hold it ---
+# MODEL_FILE: the file the engine loads, relative to data/models.
+# HALOGEN_DIR: the data/models folder krull-halogen mounts (halogen only).
+MODEL_FILE=""
+MMPROJ_FILE=""
+HALOGEN_DIR=""
+if $HAS_STRIX_HALO; then
+    # Only the KFD node counts here, not the PCI ID alone: without /dev/kfd
+    # the container cannot start, and Strata is the engine that still runs.
+    if [ "$STRIX_GIB" -lt "$KRULL_HGN_MIN_GIB" ]; then
+        note "AMD Strix Halo has ${STRIX_GIB} GiB unified memory, below the ${KRULL_HGN_MIN_GIB} GiB Halogen's pack needs; keeping the pick for its memory"
+    elif ! kfd_gfx1151; then
+        note "Strix Halo (PCI 1002:1586) found, but no KFD topology node reports gfx1151; Halogen needs /dev/kfd (amdgpu with KFD), keeping the pick for its memory"
+    else
+        # 128K, as Strata's ultra pack on the same box. Halogen's default KV
+        # pool (524,288 positions = 4 slots x 131072) holds it.
+        BACKEND=halogen; VARIANT=hgn; CONTEXT=131072
+        HALOGEN_DIR="$KRULL_HGN_DIR"
+        MODEL_FILE="$KRULL_HGN_DIR/$KRULL_HGN_MAIN"
+        note "Halogen on AMD Strix Halo (gfx1151, ${STRIX_GIB} GiB unified memory), published pack $KRULL_HGN_DIR"
+    fi
+fi
+
 # --- Imported model: KRULL_ACTIVE_MODEL and its krull-model.json ---
 # The name and the manifest's `main` end up in .env (sourced as bash by
 # start.sh and update.sh) and in compose paths, so both must be plain
 # names; anything else is refused with a warning and never written.
-
-# AMD Strix Halo (gfx1151), the only GPU Halogen's engine runs on: the PCI ID
-# the scan above found, or a KFD topology node reporting gfx_target_version
-# 110501 (gfx 11.5.1). The KFD node also means /dev/kfd is up, which the
-# container needs, so a PCI match without one is reported.
-kfd_gfx1151() {
-    local p
-    for p in "$SYSFS_ROOT"/class/kfd/kfd/topology/nodes/*/properties; do
-        [ -r "$p" ] && grep -qx 'gfx_target_version 110501' "$p" && return 0
-    done
-    return 1
-}
-has_gfx1151() {
-    kfd_gfx1151 && return 0
-    if $HAS_STRIX_HALO; then
-        note "Strix Halo (PCI 1002:1586) found, but no KFD topology node reports gfx1151; Halogen needs /dev/kfd (amdgpu with KFD)"
-        return 0
-    fi
-    return 1
-}
 
 # read_manifest <name>: prints "<format> <main> [<mmproj>]" for a valid
 # $MODELS_DIR/<name>/krull-model.json, or the reason it is not and fails.
@@ -244,8 +319,6 @@ print(fmt, main, mmproj)
     echo "$fmt $main${mmproj:+ $mmproj}"
 }
 
-MODEL_FILE=""
-MMPROJ_FILE=""
 ACTIVE_MODEL="$(krull_env_get "$ENV_FILE" KRULL_ACTIVE_MODEL)"
 if [ -n "$ACTIVE_MODEL" ]; then
     if MANIFEST="$(read_manifest "$ACTIVE_MODEL")"; then
@@ -256,6 +329,7 @@ if [ -n "$ACTIVE_MODEL" ]; then
             # GGUF, which ./krull install-model and the Settings page read.
             BACKEND=llamacpp; VARIANT="$KRULL_GGUF_VARIANT"; CONTEXT=65536
             MODEL_FILE="$ACTIVE_MODEL/$MAIN"
+            HALOGEN_DIR=""
             [ -n "$MMPROJ" ] && MMPROJ_FILE="$ACTIVE_MODEL/$MMPROJ"
             note "imported GGUF model $ACTIVE_MODEL ($MAIN${MMPROJ:+, vision $MMPROJ}) on llama.cpp"
         elif has_gfx1151; then
@@ -263,6 +337,7 @@ if [ -n "$ACTIVE_MODEL" ]; then
             # (HALOGEN_KV_SLOTS x context) must hold it: checked on the Z13.
             BACKEND=halogen; VARIANT=hgn; CONTEXT=131072
             MODEL_FILE="$ACTIVE_MODEL/$MAIN"
+            HALOGEN_DIR="$ACTIVE_MODEL"
             note "imported Halogen model $ACTIVE_MODEL ($MAIN) on Halogen (gfx1151)"
         else
             note "imported Halogen model $ACTIVE_MODEL needs an AMD Strix Halo GPU (gfx1151), which this machine lacks; using the engine picked above"
@@ -273,6 +348,9 @@ if [ -n "$ACTIVE_MODEL" ]; then
 fi
 
 if [ "$BACKEND" = halogen ]; then
+    # Sized from the model and the machine, not fixed (see halogen_context).
+    CONTEXT="$(halogen_context "$MODELS_DIR/$HALOGEN_DIR" "$MODELS_DIR/$MODEL_FILE" "$STRIX_GIB")"
+    note "Halogen context $CONTEXT (model limit, KV per token and ${STRIX_GIB} GiB unified memory)"
     UPSTREAM_URL="http://krull-halogen:8731/v1"
     TIMEOUT=""      # GPU engine: the proxy keeps its own 180/300 s defaults
 elif [ "$BACKEND" = strata ]; then
@@ -285,17 +363,20 @@ else
     TIMEOUT=3600    # CPU prefill: a ~15.5K-token prompt measured 22 min on an i7-10510U (11.6 tok/s)
 fi
 
-# KRULL_COMPACT_LIMIT: the proxy compacts history at 75% of the engine's
-# window (compose passes it as the proxy's CONTEXT_COMPACT_LIMIT).
-KEYS=(KRULL_BACKEND KRULL_MODEL KRULL_MODEL_VARIANT KRULL_CONTEXT KRULL_COMPACT_LIMIT UPSTREAM_API UPSTREAM_URL)
-VALUES=("$BACKEND" "$KRULL_DEFAULT_MODEL" "$VARIANT" "$CONTEXT" "$(( CONTEXT * 3 / 4 ))" openai "$UPSTREAM_URL")
+# No compaction limit: Claude Code and OpenCode compact on their own, given
+# KRULL_CONTEXT, and the proxy only guards against a request past it.
+KEYS=(KRULL_BACKEND KRULL_MODEL KRULL_MODEL_VARIANT KRULL_CONTEXT UPSTREAM_API UPSTREAM_URL)
+VALUES=("$BACKEND" "$KRULL_DEFAULT_MODEL" "$VARIANT" "$CONTEXT" openai "$UPSTREAM_URL")
 for i in "${!KEYS[@]}"; do
     echo "${KEYS[$i]}=${VALUES[$i]}"
 done
 echo "UPSTREAM_TIMEOUT_SECONDS=$TIMEOUT"
-# KRULL_MODEL_FILE: the file the engine loads, relative to data/models; only
-# for an imported model (compose falls back to the shipped GGUF without it).
+# KRULL_MODEL_FILE: the file the engine loads, relative to data/models; for
+# an imported model or the shipped Halogen pack (compose falls back to the
+# shipped GGUF without it).
 if [ -n "$MODEL_FILE" ]; then echo "KRULL_MODEL_FILE=$MODEL_FILE"; fi
+# KRULL_HALOGEN_DIR: the one data/models folder krull-halogen mounts.
+if [ -n "$HALOGEN_DIR" ]; then echo "KRULL_HALOGEN_DIR=$HALOGEN_DIR"; fi
 # KRULL_MMPROJ_FILE: an imported GGUF's vision projector (llama.cpp --mmproj).
 if [ -n "$MMPROJ_FILE" ]; then echo "KRULL_MMPROJ_FILE=$MMPROJ_FILE"; fi
 
@@ -337,6 +418,35 @@ if [ "$WRITE" -eq 1 ]; then
         krull_env_set "$ENV_FILE" KRULL_MMPROJ_FILE "$MMPROJ_FILE"
     else
         krull_env_unset "$ENV_FILE" KRULL_MMPROJ_FILE
+    fi
+    if [ -n "$HALOGEN_DIR" ]; then
+        krull_env_set "$ENV_FILE" KRULL_HALOGEN_DIR "$HALOGEN_DIR"
+    else
+        krull_env_unset "$ENV_FILE" KRULL_HALOGEN_DIR
+    fi
+    # The AMD GPU containers' group_add falls back to the names video/render,
+    # which Docker resolves in the image's /etc/group, not the host's; an
+    # image with no `render` group refuses to start ("unable to find group
+    # render"). Record the host devices' numeric owners so every compose up
+    # gets ids: render from the render node (it also owns /dev/kfd here),
+    # video from the card node. Compose refuses two equal group_add entries,
+    # so a video id equal to render is not written (the name stays). Only
+    # where the devices are visible (the host, not krull-home), and never
+    # over a value the user set.
+    if [ -e /dev/kfd ]; then
+        RENDER_NODE="$(ls /dev/dri/renderD* 2>/dev/null | head -1)"
+        CARD_NODE="$(ls /dev/dri/card* 2>/dev/null | head -1)"
+        RENDER_GID="$(krull_env_get "$ENV_FILE" KRULL_RENDER_GID)"
+        if [ -z "$RENDER_GID" ]; then
+            RENDER_GID="$(stat -c %g "${RENDER_NODE:-/dev/kfd}")"
+            krull_env_set "$ENV_FILE" KRULL_RENDER_GID "$RENDER_GID"
+        fi
+        if [ -z "$(krull_env_get "$ENV_FILE" KRULL_VIDEO_GID)" ] && [ -n "$CARD_NODE" ]; then
+            VIDEO_GID="$(stat -c %g "$CARD_NODE")"
+            if [ "$VIDEO_GID" != "$RENDER_GID" ]; then
+                krull_env_set "$ENV_FILE" KRULL_VIDEO_GID "$VIDEO_GID"
+            fi
+        fi
     fi
     if [ -n "$PROFILES" ]; then
         krull_env_set "$ENV_FILE" COMPOSE_PROFILES "$PROFILES"
