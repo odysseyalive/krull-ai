@@ -365,7 +365,7 @@ CATALOG=(
 # The crawl never leaves the scope (same scheme, host and path prefix).
 CRAWL=(
     # Built from websites
-    "comfyui-docs|https://docs.comfy.org/|ComfyUI documentation (docs.comfy.org), English pages: installation, interface, tutorials, built-in nodes, custom nodes and the API|~500 MB|zimit|name=ComfyUI_docs exclude=^https?://docs\.comfy\.org/(zh|ja|ko|es|ru|de|fr|pt|it|zh-CN|zh-TW)(/|$) sitemap=https://docs.comfy.org/sitemap.xml"
+    "comfyui-docs|https://docs.comfy.org/|ComfyUI documentation (docs.comfy.org), English pages: installation, interface, tutorials, built-in nodes, custom nodes and the API|~1.9 GB|zimit|name=ComfyUI_docs exclude=^https?://docs\.comfy\.org/(zh|ja|ko|es|ru|de|fr|pt|it|zh-CN|zh-TW)(/|$) sitemap=https://docs.comfy.org/sitemap.xml"
 )
 
 # --- Bundles ---
