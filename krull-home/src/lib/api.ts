@@ -737,3 +737,65 @@ export async function fetchGrowHistory(): Promise<GrowCommit[]> {
   if (!res.ok) throw new Error(await errorText(res));
   return ((await res.json()) as { commits: GrowCommit[] }).commits;
 }
+
+/* ---------- Grow export and restore (server/lib/growBackup.ts) ---------- */
+
+/** The largest export file the server takes back (server/lib/growArchive.ts). */
+export const GROW_EXPORT_MAX_BYTES = 64 * 1024 * 1024;
+
+/** One side of the restore question: what is here now, or what the file holds. */
+export interface GrowSummary {
+  exists: boolean;
+  head: string | null;
+  commits: number;
+  lastChange: { date: string; subject: string } | null;
+  theories: number;
+  proofs: number;
+  stages: number;
+  files: number;
+  /** Paths with uncommitted changes (current side only). */
+  uncommitted: number;
+  /** When the export was made (file side only). */
+  exported?: string;
+}
+
+/** The whole of data/grow, history included, as a zip to save. */
+export async function exportGrow(): Promise<{ blob: Blob; filename: string; uncommitted: number }> {
+  const res = await fetch("/api/grow/export");
+  if (!res.ok) throw new Error(await errorText(res));
+  const m = /filename="([^"]+)"/.exec(res.headers.get("content-disposition") ?? "");
+  return {
+    blob: await res.blob(),
+    filename: m?.[1] ?? "krull-grow.zip",
+    uncommitted: Number(res.headers.get("x-grow-uncommitted") ?? 0) || 0,
+  };
+}
+
+/** Check an export file and say what restoring it would replace. Changes nothing. */
+export async function previewGrowRestore(file: Blob): Promise<{ incoming: GrowSummary; current: GrowSummary }> {
+  const res = await fetch("/api/grow/restore/preview", {
+    method: "POST",
+    headers: { "content-type": "application/zip" },
+    body: file,
+  });
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as { incoming: GrowSummary; current: GrowSummary };
+}
+
+/**
+ * Replace data/grow with an export. `expect` is current.head from the
+ * preview ("none" when null); a 409 means data/grow changed since.
+ */
+export async function restoreGrow(
+  file: Blob,
+  expect: string,
+): Promise<{ ok: true; backup: string | null; restored: GrowSummary }> {
+  const res = await fetch(`/api/grow/restore?expect=${encodeURIComponent(expect)}`, {
+    method: "POST",
+    headers: { "content-type": "application/zip" },
+    body: file,
+  });
+  if (res.status === 409) throw new GrowConflict(await errorText(res));
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as { ok: true; backup: string | null; restored: GrowSummary };
+}

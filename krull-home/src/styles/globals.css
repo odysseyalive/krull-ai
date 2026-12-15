@@ -2019,6 +2019,26 @@ button {
   white-space: pre-line;
   overflow-wrap: anywhere;
 }
+/* Save and restore: the export download and the restore confirmation */
+.grow-backup__actions { display: flex; flex-wrap: wrap; gap: 0.6rem; }
+.grow-backup__file { display: none; }
+.grow-restore { display: grid; gap: 0.9rem; border-color: var(--accent-soft); }
+.grow-restore__scroll { overflow-x: auto; min-width: 0; }
+.grow-restore__table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+.grow-restore__table th,
+.grow-restore__table td {
+  text-align: left;
+  vertical-align: top;
+  padding: 0.4rem 0.75rem 0.4rem 0;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.grow-restore__table thead th { color: var(--ink-dim); font-weight: 600; font-size: 0.82rem; }
+.grow-restore__table tbody th { color: var(--ink-dim); font-weight: 500; white-space: nowrap; }
+.grow-restore__table td { color: var(--ink); }
+.grow-restore__notes { margin: 0; padding-left: 1.2rem; color: var(--ink-dim); font-size: 0.9rem; display: grid; gap: 0.3rem; }
+.grow-restore__confirm { background: var(--danger); color: var(--bg-deep); }
+.grow-restore__confirm:hover:not(:disabled) { background: #d98080; }
 @media (max-width: 640px) {
   .grow-prose { grid-template-columns: 1fr; }
   .grow-prose__term { padding-top: 0.4rem; }

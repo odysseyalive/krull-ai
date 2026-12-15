@@ -3,11 +3,15 @@ import { Nav } from "../components/Nav";
 import { toast } from "../components/Toast";
 import { GrowChat } from "../components/GrowChat";
 import {
+  GROW_EXPORT_MAX_BYTES,
   GROW_STATUSES,
   GrowConflict,
+  exportGrow,
   fetchGrow,
   fetchGrowHistory,
   initGrow,
+  previewGrowRestore,
+  restoreGrow,
   saveGrowProject,
   saveGrowProof,
   type GrowCommit,
@@ -16,6 +20,7 @@ import {
   type GrowProof,
   type GrowProofFields,
   type GrowStage,
+  type GrowSummary,
   type GrowTheory,
   type GrowTheoryDraft,
 } from "../lib/api";
@@ -66,6 +71,9 @@ export async function GrowPage(): Promise<HTMLElement> {
   /** Proof id being edited, "new:<theory id>" for that theory's add form, or null. */
   let editingProof: string | null = null;
 
+  /** A checked export file waiting for the user to confirm the restore, or null. */
+  let pendingRestore: { file: File; incoming: GrowSummary; current: GrowSummary } | null = null;
+
   /** Asked for once per page: a GET never creates data/grow, so the page does. */
   let initAsked = false;
 
@@ -89,7 +97,7 @@ export async function GrowPage(): Promise<HTMLElement> {
     if (!data) return;
     now.dataset.state = data.activity.state;
     nowMessage.textContent = data.activity.message;
-    body.replaceChildren(paperPanel(data), stagesPanel(data.stages), changesPanel(history));
+    body.replaceChildren(paperPanel(data), stagesPanel(data.stages), changesPanel(history), backupPanel());
   }
 
   async function save(theories: TheoryDraft[], paperUrl: string): Promise<boolean> {
@@ -453,6 +461,193 @@ export async function GrowPage(): Promise<HTMLElement> {
 
   // The research chat floats over this page only; an Accept there reloads it.
   root.append(GrowChat(load));
+
+  /* ---------- Save and restore (an export zip of data/grow) ---------- */
+
+  function backupPanel(): HTMLElement {
+    const panel = panelShell(
+      "Save and restore",
+      "These documents belong to you. They live in data/grow on this machine and never go into Krull's own commits. Download a copy with the whole history, keep it somewhere safe or carry it to another machine, and restore it here whenever you like.",
+    );
+    panel.classList.add("grow-backup");
+
+    const actions = el("div", "grow-backup__actions");
+    const download = button("Download a copy", "btn btn--primary btn--sm");
+    download.addEventListener("click", async () => {
+      download.disabled = true;
+      download.textContent = "Preparing…";
+      try {
+        const { blob, filename, uncommitted } = await exportGrow();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        // Detached, so the SPA router's document click handler (lib/router.ts) never
+        // sees it and tries to navigate to the blob: URL instead of downloading it.
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 10_000);
+        if (uncommitted) {
+          toast(
+            `Saved ${filename}. ${uncommitted} file${uncommitted === 1 ? " has" : "s have"} changes that were never committed, so ${uncommitted === 1 ? "it isn't" : "they aren't"} in it.`,
+            "info",
+            8000,
+          );
+        } else {
+          toast(`Saved ${filename}.`, "success");
+        }
+      } catch (err) {
+        toast(`Couldn't make the copy: ${(err as Error).message}`, "error", 7000);
+      } finally {
+        download.disabled = false;
+        download.textContent = "Download a copy";
+      }
+    });
+
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".zip,application/zip";
+    input.className = "grow-backup__file";
+    input.id = "grow-restore-file";
+    input.tabIndex = -1;
+    input.setAttribute("aria-hidden", "true");
+    const choose = button("Restore from a file…", "btn btn--ghost btn--sm");
+    choose.addEventListener("click", () => input.click());
+    input.addEventListener("change", async () => {
+      const file = input.files?.[0];
+      input.value = "";
+      if (!file) return;
+      if (file.size > GROW_EXPORT_MAX_BYTES) {
+        toast(`That file is larger than ${GROW_EXPORT_MAX_BYTES / 1024 / 1024} MB, so it isn't a Grow export.`, "error", 7000);
+        return;
+      }
+      choose.disabled = true;
+      choose.textContent = "Checking the file…";
+      try {
+        const { incoming, current } = await previewGrowRestore(file);
+        pendingRestore = { file, incoming, current };
+        render();
+        document.getElementById("grow-restore-title")?.focus();
+      } catch (err) {
+        toast(`That file can't be restored: ${(err as Error).message}`, "error", 9000);
+        choose.disabled = false;
+        choose.textContent = "Restore from a file…";
+      }
+    });
+    actions.append(download, choose, input);
+    panel.append(actions);
+
+    if (pendingRestore) panel.append(restoreConfirm(pendingRestore));
+    return panel;
+  }
+
+  function restoreConfirm(p: { file: File; incoming: GrowSummary; current: GrowSummary }): HTMLElement {
+    const box = el("div", "grow-card grow-restore");
+    box.setAttribute("role", "group");
+    box.setAttribute("aria-labelledby", "grow-restore-title");
+    const title = el("h3", "grow-subhead__title", "Replace your Grow documents with this copy?");
+    title.id = "grow-restore-title";
+    title.tabIndex = -1;
+    box.append(title);
+
+    const table = document.createElement("table");
+    table.className = "grow-restore__table";
+    const head = document.createElement("tr");
+    for (const h of ["", "Here now (will be replaced)", `In ${p.file.name}`]) {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = h;
+      head.append(th);
+    }
+    const thead = document.createElement("thead");
+    thead.append(head);
+    const tbody = document.createElement("tbody");
+    const last = (s: GrowSummary): string =>
+      s.lastChange ? `${s.lastChange.subject} (${formatDate(s.lastChange.date)})` : "None";
+    const rows: Array<[string, string, string]> = [
+      ["Theories", String(p.current.theories), String(p.incoming.theories)],
+      ["Proofs", String(p.current.proofs), String(p.incoming.proofs)],
+      ["Stages", String(p.current.stages), String(p.incoming.stages)],
+      ["Files", String(p.current.files), String(p.incoming.files)],
+      ["Changes", String(p.current.commits), String(p.incoming.commits)],
+      ["Last change", last(p.current), last(p.incoming)],
+      ["Copy made", "", p.incoming.exported ? formatDate(p.incoming.exported) : "Unknown"],
+    ];
+    for (const [term, now, file] of rows) {
+      const tr = document.createElement("tr");
+      const th = document.createElement("th");
+      th.scope = "row";
+      th.textContent = term;
+      tr.append(th, el("td", "", now), el("td", "", file));
+      tbody.append(tr);
+    }
+    table.append(thead, tbody);
+    const wrap = el("div", "grow-restore__scroll");
+    wrap.append(table);
+    box.append(wrap);
+
+    const notes = el("ul", "grow-restore__notes");
+    if (p.current.exists) {
+      notes.append(
+        el(
+          "li",
+          "",
+          "Nothing gets deleted. What's here now moves to data/grow.bak-<date>-<time> first, so you can always go back to it.",
+        ),
+      );
+    } else {
+      notes.append(el("li", "", "There are no Grow documents here yet, so nothing gets replaced."));
+    }
+    if (p.current.uncommitted) {
+      notes.append(
+        el(
+          "li",
+          "",
+          `${p.current.uncommitted} file${p.current.uncommitted === 1 ? " here has" : "s here have"} changes that were never committed. They go into that backup too.`,
+        ),
+      );
+    }
+    box.append(notes);
+
+    const actions = el("div", "env-form__actions");
+    const yes = button("Replace with this copy", "btn btn--sm grow-restore__confirm");
+    const no = button("Cancel", "btn btn--ghost btn--sm");
+    no.addEventListener("click", () => {
+      pendingRestore = null;
+      render();
+    });
+    yes.addEventListener("click", async () => {
+      yes.disabled = true;
+      no.disabled = true;
+      yes.textContent = "Restoring…";
+      try {
+        const r = await restoreGrow(p.file, p.current.head ?? "none");
+        pendingRestore = null;
+        editing = null;
+        editingProof = null;
+        toast(
+          r.backup ? `Restored. Your previous documents are in ${r.backup}.` : "Restored.",
+          "success",
+          9000,
+        );
+        await load();
+      } catch (err) {
+        if (err instanceof GrowConflict) {
+          pendingRestore = null;
+          toast("The documents changed after you chose the file, so nothing was replaced. Choose the file again to see the latest comparison.", "error", 9000);
+          await load();
+        } else {
+          toast(`Restore failed, and nothing was replaced: ${(err as Error).message}`, "error", 9000);
+          yes.disabled = false;
+          no.disabled = false;
+          yes.textContent = "Replace with this copy";
+        }
+      }
+    });
+    actions.append(yes, no);
+    box.append(actions);
+    return box;
+  }
+
   await load();
   return root;
 }
