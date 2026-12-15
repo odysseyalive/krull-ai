@@ -1,4 +1,4 @@
-import { Router, type Response } from "express";
+import express, { Router, type NextFunction, type Request, type Response } from "express";
 import {
   AUTHORS,
   GrowConflictError,
@@ -20,6 +20,8 @@ import {
   type StagesInput,
 } from "../lib/grow.js";
 import { ChatUnavailableError, runGrowChat, type ChatEvent, type ChatTurn } from "../lib/growChat.js";
+import { ArchiveError, MAX_ARCHIVE_BYTES } from "../lib/growArchive.js";
+import { exportFileName, exportGrow, previewRestore, restoreGrow } from "../lib/growBackup.js";
 
 const router = Router();
 
@@ -233,7 +235,7 @@ function stagesInput(body: Record<string, unknown>): StagesInput {
 }
 
 function fail(res: Response, err: unknown): void {
-  if (err instanceof BadInput || err instanceof GrowInputError) {
+  if (err instanceof BadInput || err instanceof GrowInputError || err instanceof ArchiveError) {
     res.status(400).json({ error: err.message });
   } else if (err instanceof GrowConflictError) {
     res.status(409).json({ error: err.message, paths: err.paths });
@@ -365,6 +367,78 @@ router.post("/grow/chat", async (req, res) => {
     send({ type: "error", message: (err as Error).message });
   }
   res.end();
+});
+
+/* ---------- Export and restore (lib/growBackup.ts) ---------- */
+
+/** The whole of data/grow, history included, as krull-grow-<date>-<time>.zip. A read: no Origin check. */
+router.get("/grow/export", async (_req, res) => {
+  try {
+    const { zip, manifest } = await exportGrow();
+    res.set({
+      "Content-Type": "application/zip",
+      "Content-Disposition": `attachment; filename="${exportFileName(manifest.created)}"`,
+      "Cache-Control": "no-store",
+      // The page warns when these were left out (uncommitted at export time).
+      "X-Grow-Uncommitted": String(manifest.uncommitted.length),
+    });
+    res.send(zip);
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+/**
+ * The upload is the raw zip (any Content-Type but JSON, which the app's
+ * JSON parser claims first), held in memory up to MAX_ARCHIVE_BYTES; a
+ * larger one is refused by the parser before the route runs.
+ */
+const zipBody = express.raw({ type: () => true, limit: MAX_ARCHIVE_BYTES });
+
+function uploadOf(req: Request): Buffer {
+  if (!Buffer.isBuffer(req.body) || req.body.length === 0) throw new BadInput("send the export file as the request body");
+  return req.body;
+}
+
+/** Check an export and say what a restore would replace. Writes nothing to data/grow. */
+router.post("/grow/restore/preview", zipBody, async (req, res) => {
+  try {
+    res.json(await previewRestore(uploadOf(req)));
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+/**
+ * Replace data/grow with an export. ?expect= is the HEAD commit the preview
+ * showed ("none" when there was none); data/grow is first moved to
+ * data/grow.bak-<stamp>.
+ */
+router.post("/grow/restore", zipBody, async (req, res) => {
+  try {
+    const expect = typeof req.query.expect === "string" ? req.query.expect : "";
+    if (!/^(none|[0-9a-f]{40}|[0-9a-f]{64})$/.test(expect)) {
+      throw new BadInput("expect must be the current HEAD commit the preview showed, or none");
+    }
+    res.json({ ok: true, ...(await restoreGrow(uploadOf(req), expect)) });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+/**
+ * The body parser's refusals on the restore routes (too large, aborted) as
+ * JSON, like every other Grow error. Scoped to those paths: errors from the
+ * routers mounted before this one pass through here too.
+ */
+router.use(["/grow/restore", "/grow/restore/preview"], (err: unknown, _req: Request, res: Response, next: NextFunction) => {
+  const e = err as { type?: string; status?: number };
+  if (res.headersSent || typeof e?.status !== "number") return next(err);
+  const message =
+    e.type === "entity.too.large"
+      ? `the file is larger than ${MAX_ARCHIVE_BYTES / 1024 / 1024} MB`
+      : "the upload could not be read";
+  res.status(e.status).json({ error: message });
 });
 
 export default router;

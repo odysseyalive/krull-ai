@@ -11,6 +11,9 @@ data/photon/*
 !data/photon/.gitkeep
 # Grow page documents: their own git repo, written by krull-home, Krull and Claude at runtime
 data/grow/
+# Grow restores: the replaced documents (data/grow.bak-<stamp>) and the staging folder
+data/grow.bak-*/
+data/.grow-restore-*/
 # Engine model files: llama.cpp GGUF shards and Strata packs
 data/models/*
 data/strata/*

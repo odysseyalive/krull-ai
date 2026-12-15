@@ -35,7 +35,7 @@ import { type Owner, OwnerError, dropTo, repoOwner as sharedRepoOwner } from "./
 
 const REPO = process.env.KRULL_REPO ?? "/workspace";
 export const GROW_DIR = path.join(REPO, "data", "grow");
-const GROW_JSON = "grow.json";
+export const GROW_JSON = "grow.json";
 const EMAIL = "grow@krull.local";
 
 export const STATUSES = ["proposed", "testing", "supported", "refuted"] as const;
@@ -258,7 +258,7 @@ function runAs(
  * The owner of the repo mount (repoOwner.ts finds it once and proves the
  * drop). A refusal there is a Grow refusal here: git never runs as root.
  */
-async function repoOwner(): Promise<Owner> {
+export async function repoOwner(): Promise<Owner> {
   try {
     return await sharedRepoOwner();
   } catch (err) {
@@ -514,7 +514,7 @@ async function snapshot(rels: string[], check: ReadCheck = "none", want: "text" 
 }
 
 /** The text of each file (null when absent). */
-async function readTexts(rels: string[]): Promise<Record<string, string | null>> {
+export async function readTexts(rels: string[]): Promise<Record<string, string | null>> {
   const s = await snapshot(rels);
   const out: Record<string, string | null> = {};
   for (const rel of rels) out[rel] = s.files[rel]?.text ?? null;
@@ -533,7 +533,7 @@ async function readTexts(rels: string[]): Promise<Record<string, string | null>>
  * git there anyway) and that uid cannot open the Docker socket. The check
  * stays as defence in depth.
  */
-async function assertSafeRepo(allowMissing = false): Promise<void> {
+export async function assertSafeRepo(allowMissing = false): Promise<void> {
   const s = await snapshot([], allowMissing ? "repo-or-missing" : "repo");
   if (s.config === null) return;
   const bad = unsafeGitConfig(s.config);
@@ -543,7 +543,7 @@ async function assertSafeRepo(allowMissing = false): Promise<void> {
 /* ---------- git, through execFile with an argument array ---------- */
 
 /** The process env minus every GIT_* variable, so none can redirect git. */
-function gitEnv(): NodeJS.ProcessEnv {
+export function gitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("GIT_")) env[k] = v;
   return {
@@ -566,10 +566,20 @@ function gitEnv(): NodeJS.ProcessEnv {
  * data/grow, so git's own ownership check stays on and refuses a .git
  * someone else made.
  */
-async function git(args: string[]): Promise<string> {
+export async function git(args: string[]): Promise<string> {
   const owner = await repoOwner();
   await assertSafeRepo(args[0] === "init");
-  const base = [
+  const r = await runAs(owner, "git", [...gitBase(GROW_DIR), ...args], gitEnv(), undefined, {
+    what: `git ${args[0]}`,
+    timeoutMs: GIT_TIMEOUT_MS,
+  });
+  if (r.code !== 0) throw new Error(`git ${args[0]}: ${r.stderr.trim() || `exit ${r.code}`}`);
+  return r.stdout;
+}
+
+/** The flags every git run gets, ahead of its own arguments. */
+function gitBase(dir: string): string[] {
+  return [
     "-c", "user.name=Krull Home",
     "-c", `user.email=${EMAIL}`,
     "-c", "commit.gpgsign=false",
@@ -579,14 +589,56 @@ async function git(args: string[]): Promise<string> {
     "-c", "core.fsmonitor=false",
     // No transport of any kind: no fetch, no ext:: or file:: helpers.
     "-c", "protocol.allow=never",
-    "-C", GROW_DIR,
+    "-C", dir,
   ];
-  const r = await runAs(owner, "git", [...base, ...args], gitEnv(), undefined, {
-    what: `git ${args[0]}`,
-    timeoutMs: GIT_TIMEOUT_MS,
+}
+
+/** The folders a restore unpacks into: data/.grow-restore-<random>/repo (growBackup.ts). */
+export const RESTORE_PREFIX = ".grow-restore-";
+
+/**
+ * git() with bytes in and out (a bundle on stdout, a blob batch), in
+ * data/grow or in a restore's staging repo, as the repo owner with the same
+ * flags. data/grow gets the same .git checks as git(); a staging repo was
+ * made by `git init` in a folder only the restore writes, and nothing from
+ * the upload reaches its .git but objects and refs (growBackup.ts).
+ */
+export async function gitRaw(
+  dir: string,
+  args: string[],
+  opts: { input?: Buffer; timeoutMs?: number } = {},
+): Promise<Buffer> {
+  const staging = path.basename(path.dirname(dir)).startsWith(RESTORE_PREFIX) && path.basename(dir) === "repo"
+    && path.dirname(path.dirname(dir)) === path.dirname(GROW_DIR);
+  if (dir !== GROW_DIR && !staging) throw new Error(`git refused to run outside data/grow: ${dir}`);
+  const owner = await repoOwner();
+  if (dir === GROW_DIR) await assertSafeRepo();
+  const timeoutMs = opts.timeoutMs ?? GIT_TIMEOUT_MS;
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      "git",
+      [...gitBase(dir), ...args],
+      {
+        env: gitEnv(),
+        cwd: "/",
+        encoding: "buffer",
+        maxBuffer: 256 * 1024 * 1024,
+        timeout: timeoutMs,
+        killSignal: "SIGTERM",
+        ...dropTo(owner),
+      },
+      (err, stdout, stderr) => {
+        if (!err) return resolve(stdout);
+        const e = err as { code?: unknown; killed?: boolean };
+        const why = stderr.toString("utf8").trim().slice(0, 500);
+        if (typeof e.code === "number") reject(new Error(`git ${args[0]}: ${why || `exit ${e.code}`}`));
+        else if (e.killed) reject(new Error(`git ${args[0]} did not finish within ${timeoutMs / 1000}s and was stopped`));
+        else reject(new Error(`git ${args[0]} failed (${String(e.code ?? "signal")})`));
+      },
+    );
+    child.stdin?.on("error", () => undefined);
+    child.stdin?.end(opts.input ?? "");
   });
-  if (r.code !== 0) throw new Error(`git ${args[0]}: ${r.stderr.trim() || `exit ${r.code}`}`);
-  return r.stdout;
 }
 
 /* ---------- Writes, as the repo owner ---------- */
@@ -725,7 +777,7 @@ async function commitPaths(
 /* ---------- Write lock ---------- */
 
 let lock: Promise<unknown> = Promise.resolve();
-function withLock<T>(fn: () => Promise<T>): Promise<T> {
+export function withLock<T>(fn: () => Promise<T>): Promise<T> {
   const run = lock.then(fn, fn);
   lock = run.catch(() => undefined);
   return run;
@@ -1011,7 +1063,7 @@ or "Krull (<model>)", with the address ${EMAIL}.
 const GITIGNORE = "# atomic-write temp files\n.*.tmp.*\n";
 
 /** Whether data/grow/.git exists, read fresh from disk (by the child) on every call. */
-async function hasRepo(): Promise<boolean> {
+export async function hasRepo(): Promise<boolean> {
   return (await snapshot([])).repo;
 }
 
