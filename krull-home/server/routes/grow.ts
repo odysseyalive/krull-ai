@@ -19,6 +19,7 @@ import {
   type ProofInput,
   type StagesInput,
 } from "../lib/grow.js";
+import { ChatUnavailableError, runGrowChat, type ChatEvent, type ChatTurn } from "../lib/growChat.js";
 
 const router = Router();
 
@@ -303,6 +304,67 @@ router.put("/grow/stages", async (req, res) => {
   } catch (err) {
     fail(res, err);
   }
+});
+
+/* The chat's history comes from the page; these keep a body under the 256 kB JSON limit. */
+const CHAT = { turns: 30, chars: 8000, firstSource: 10_000 };
+
+function chatInput(body: Record<string, unknown>): { turns: ChatTurn[]; firstSource: number } {
+  const turns = arr(body.messages, "messages", CHAT.turns).map((m0, n) => {
+    const m = obj(m0, `messages[${n}]`);
+    if (m.role !== "user" && m.role !== "assistant") throw new BadInput(`messages[${n}].role must be user or assistant`);
+    return { role: m.role, content: text(m.content, `messages[${n}].content`, CHAT.chars, m.role === "user") } as ChatTurn;
+  });
+  if (turns.at(-1)?.role !== "user") throw new BadInput("the last message must be the user's");
+  const first = body.firstSource ?? 1;
+  if (!Number.isInteger(first) || (first as number) < 1 || (first as number) > CHAT.firstSource) {
+    throw new BadInput(`firstSource must be a whole number from 1 to ${CHAT.firstSource}`);
+  }
+  return { turns, firstSource: first as number };
+}
+
+/**
+ * The Autopoiesis research chat, streamed as server-sent events (one JSON
+ * ChatEvent per "data:" line). Read-only: proposals come back as events and
+ * are written only when the page's Accept calls the PUT routes above. A POST
+ * so it passes the Origin check; the page closing the stream stops the engine.
+ */
+router.post("/grow/chat", async (req, res) => {
+  let input: { turns: ChatTurn[]; firstSource: number };
+  try {
+    input = chatInput(obj(req.body, "body"));
+  } catch (err) {
+    fail(res, err);
+    return;
+  }
+  const stop = new AbortController();
+  res.on("close", () => stop.abort());
+  const send = (event: ChatEvent): void => {
+    if (!res.headersSent) {
+      res.set({
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+      res.flushHeaders();
+    }
+    if (!res.writableEnded) res.write(`data: ${JSON.stringify(event)}\n\n`);
+  };
+  try {
+    await runGrowChat(input.turns, input.firstSource, send, stop.signal);
+  } catch (err) {
+    if (stop.signal.aborted) return; // the page went away
+    // Nothing streamed yet: a plain JSON error the page shows as is.
+    if (!res.headersSent) {
+      if (err instanceof ChatUnavailableError) res.status(503).json({ error: err.message });
+      else fail(res, err);
+      return;
+    }
+    console.error("[grow-chat]", err);
+    send({ type: "error", message: (err as Error).message });
+  }
+  res.end();
 });
 
 export default router;

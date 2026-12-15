@@ -1,0 +1,703 @@
+import "../styles/growChat.css";
+import { toast } from "./Toast";
+import {
+  GrowConflict,
+  fetchGrow,
+  saveGrowProject,
+  saveGrowProof,
+  type GrowAuthor,
+  type GrowPayload,
+  type GrowSaveResult,
+} from "../lib/api";
+
+/**
+ * The Autopoiesis page's floating research chat. It talks to POST
+ * /api/grow/chat (server/lib/growChat.ts), which streams the reply with
+ * the sources it found and any additions it proposes. A proposal is a card:
+ * nothing is written until the user presses Accept, which calls the same
+ * PUT /api/grow/* routes the page's own forms use (committed as Krull).
+ *
+ * The conversation lasts for the browser tab: it survives leaving the page
+ * and coming back, and a reload (sessionStorage), but is not kept on disk.
+ */
+
+/* ---------- The stream's events (ChatEvent in server/lib/growChat.ts) ---------- */
+
+interface ChatSource {
+  n: number;
+  kind: "web" | "library";
+  title: string;
+  url: string;
+  book?: string;
+}
+
+type Proposal =
+  | { id: string; kind: "theory"; title: string; what: string; why: string }
+  | {
+      id: string;
+      kind: "proof";
+      theory: string;
+      theoryTitle: string;
+      title: string;
+      claim: string;
+      what: string;
+      why: string;
+      check: string;
+      requires: string[];
+      sources: string[];
+    }
+  | { id: string; kind: "sources"; proof: string; proofTitle: string; sources: string[] }
+  | { id: string; kind: "step"; stage?: string; stageTitle: string; title: string; what: string; why: string };
+
+type ChatEvent =
+  | { type: "text"; delta: string }
+  | { type: "status"; message: string }
+  | { type: "source"; source: ChatSource }
+  | { type: "proposal"; proposal: Proposal }
+  | { type: "error"; message: string }
+  | { type: "done" };
+
+type ProposalState = "open" | "saving" | "accepted" | "dismissed";
+
+interface Message {
+  role: "user" | "assistant";
+  content: string;
+  sources: ChatSource[];
+  proposals: Array<{ proposal: Proposal; state: ProposalState; note?: string }>;
+  error?: string;
+}
+
+/* ---------- The conversation, kept for the tab ---------- */
+
+const STORE_KEY = "krull.growChat.v1";
+/* What the server accepts (CHAT in server/routes/grow.ts). */
+const SEND_TURNS = 30;
+const SEND_CHARS = 8000;
+
+let conversation: Message[] = loadConversation();
+let open = false;
+
+function loadConversation(): Message[] {
+  try {
+    const raw = sessionStorage.getItem(STORE_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? (parsed as Message[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveConversation(): void {
+  try {
+    sessionStorage.setItem(STORE_KEY, JSON.stringify(conversation));
+  } catch {
+    /* private window or full: the conversation still lasts until the tab closes */
+  }
+}
+
+function nextSourceNumber(): number {
+  let max = 0;
+  for (const m of conversation) for (const s of m.sources) max = Math.max(max, s.n);
+  return max + 1;
+}
+
+/* ---------- The request ---------- */
+
+async function streamChat(
+  messages: Message[],
+  firstSource: number,
+  onEvent: (e: ChatEvent) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  const turns = messages
+    .filter((m) => m.content.trim() || m.role === "user")
+    .slice(-SEND_TURNS)
+    .map((m) => ({ role: m.role, content: m.content.slice(0, SEND_CHARS) }));
+  const res = await fetch("/api/grow/chat", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ messages: turns, firstSource }),
+    signal,
+  });
+  if (!res.ok || !res.body) {
+    const text = await res.text();
+    let msg = text || `HTTP ${res.status}`;
+    try {
+      msg = (JSON.parse(text) as { error?: string }).error ?? msg;
+    } catch {
+      /* keep the text */
+    }
+    throw new Error(msg);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let cut: number;
+    while ((cut = buf.indexOf("\n\n")) >= 0) {
+      const block = buf.slice(0, cut);
+      buf = buf.slice(cut + 2);
+      for (const line of block.split("\n")) {
+        if (!line.startsWith("data:")) continue;
+        try {
+          onEvent(JSON.parse(line.slice(5)) as ChatEvent);
+        } catch {
+          /* a broken line: skip it */
+        }
+      }
+    }
+  }
+}
+
+interface StagesBody {
+  author: GrowAuthor;
+  base: Record<string, string | null>;
+  stages: Array<{
+    id?: string;
+    title: string;
+    what: string;
+    why: string;
+    items: Array<{ id?: string; title: string; status: string; issue?: string; evidence: string[]; what: string; why: string }>;
+  }>;
+}
+
+/** PUT /api/grow/stages; the page's own client has no stages save yet. */
+async function saveGrowStages(body: StagesBody): Promise<GrowSaveResult> {
+  const res = await fetch("/api/grow/stages", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (res.ok) return (await res.json()) as GrowSaveResult;
+  const text = await res.text();
+  let msg = text || `HTTP ${res.status}`;
+  try {
+    msg = (JSON.parse(text) as { error?: string }).error ?? msg;
+  } catch {
+    /* keep the text */
+  }
+  if (res.status === 409) throw new GrowConflict(msg);
+  throw new Error(msg);
+}
+
+/**
+ * Write one accepted proposal. It reads the documents fresh first and adds
+ * to what is there now, so an edit made since the reply arrived is kept.
+ */
+async function acceptProposal(p: Proposal): Promise<GrowSaveResult> {
+  const d: GrowPayload = await fetchGrow();
+  const author: GrowAuthor = "krull";
+  if (p.kind === "theory") {
+    return saveGrowProject({
+      author,
+      base: d.versions,
+      paperUrl: d.project.paperUrl,
+      paperCopyPath: d.project.paperCopyPath,
+      theories: [
+        ...d.project.theories.map(({ proofs: _proofs, ...t }) => t),
+        { title: p.title, status: "proposed", what: p.what, why: p.why },
+      ],
+    });
+  }
+  if (p.kind === "proof") {
+    if (!d.project.theories.some((t) => t.id === p.theory)) throw new Error(`the theory "${p.theoryTitle}" is gone`);
+    return saveGrowProof({
+      author,
+      base: d.versions,
+      theory: p.theory,
+      proof: {
+        title: p.title,
+        status: "proposed",
+        claim: p.claim,
+        what: p.what,
+        why: p.why,
+        check: p.check,
+        requires: p.requires,
+        sources: p.sources,
+      },
+    });
+  }
+  if (p.kind === "sources") {
+    const proof = d.project.theories.flatMap((t) => t.proofs).find((x) => x.id === p.proof && !x.missing);
+    if (!proof) throw new Error(`the proof "${p.proofTitle}" is gone`);
+    const { id, theory, missing: _m, size: _s, ...fields } = proof;
+    return saveGrowProof({
+      author,
+      base: d.versions,
+      theory,
+      proof: { ...fields, id, sources: [...fields.sources, ...p.sources.filter((s) => !fields.sources.includes(s))] },
+    });
+  }
+  const item = { title: p.title, status: "proposed", evidence: [], what: p.what, why: p.why };
+  const stages: StagesBody["stages"] = d.stages.map((s) => ({
+    id: s.id,
+    title: s.title,
+    what: s.what,
+    why: s.why,
+    items: [...s.items.map((i) => ({ ...i })), ...(s.id === p.stage ? [item] : [])],
+  }));
+  if (p.stage && !d.stages.some((s) => s.id === p.stage)) throw new Error(`the stage "${p.stageTitle}" is gone`);
+  if (!p.stage) stages.push({ title: p.stageTitle, what: "", why: "", items: [item] });
+  return saveGrowStages({ author, base: d.versions, stages });
+}
+
+/* ---------- The panel ---------- */
+
+/** The floating button and panel. `onSaved` reloads the page after an Accept. */
+export function GrowChat(onSaved: () => Promise<void>): HTMLElement {
+  const root = el("div", "grow-chat");
+
+  const fab = button("Ask Krull", "grow-chat__fab");
+  fab.setAttribute("aria-controls", "grow-chat-panel");
+  fab.prepend(icon());
+
+  const panel = el("section", "grow-chat__panel");
+  panel.id = "grow-chat-panel";
+  panel.setAttribute("role", "dialog");
+  panel.setAttribute("aria-label", "Research with Krull");
+
+  const head = el("header", "grow-chat__head");
+  const titles = el("div", "grow-chat__titles");
+  titles.append(
+    el("h2", "grow-chat__title", "Research with Krull"),
+    el("p", "grow-chat__sub", "Searches your Library, the web and this page. Suggests additions; you decide what's saved."),
+  );
+  const reset = button("New chat", "btn btn--ghost btn--sm");
+  const close = button("Close", "btn btn--ghost btn--sm");
+  close.setAttribute("aria-label", "Close the research chat");
+  const headActions = el("div", "grow-chat__head-actions");
+  headActions.append(reset, close);
+  head.append(titles, headActions);
+
+  const log = el("div", "grow-chat__log");
+  log.setAttribute("role", "log");
+  log.setAttribute("aria-live", "polite");
+
+  const form = document.createElement("form");
+  form.className = "grow-chat__form";
+  const input = document.createElement("textarea");
+  input.className = "env-field__input grow-chat__input";
+  input.rows = 2;
+  input.maxLength = SEND_CHARS;
+  input.placeholder = "Ask about the theories, or what to research next…";
+  input.setAttribute("aria-label", "Message Krull");
+  const send = button("Send", "btn btn--primary btn--sm");
+  send.type = "submit";
+  form.append(input, send);
+
+  panel.append(head, log, form);
+  root.append(panel, fab);
+
+  let busy: AbortController | null = null;
+  /** While a reply streams: its status line, and how to redraw it in place. */
+  let liveStatus: string | undefined;
+  let liveUpdate: (status: string) => void = () => {};
+
+  function setOpen(next: boolean): void {
+    open = next;
+    root.classList.toggle("grow-chat--open", open);
+    fab.setAttribute("aria-expanded", String(open));
+    panel.hidden = !open;
+    if (open) {
+      renderLog();
+      input.focus();
+    } else {
+      fab.focus();
+    }
+  }
+
+  function setBusy(next: AbortController | null): void {
+    busy = next;
+    send.textContent = busy ? "Stop" : "Send";
+    send.classList.toggle("btn--primary", !busy);
+    send.classList.toggle("btn--ghost", !!busy);
+    reset.disabled = !!busy;
+  }
+
+  fab.addEventListener("click", () => setOpen(!open));
+  close.addEventListener("click", () => setOpen(false));
+  panel.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") setOpen(false);
+  });
+  reset.addEventListener("click", () => {
+    conversation = [];
+    saveConversation();
+    renderLog();
+    input.focus();
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      form.requestSubmit();
+    }
+  });
+
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (busy) {
+      busy.abort();
+      return;
+    }
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = "";
+    void ask(text);
+  });
+
+  async function ask(text: string): Promise<void> {
+    const firstSource = nextSourceNumber();
+    conversation.push({ role: "user", content: text, sources: [], proposals: [] });
+    const reply: Message = { role: "assistant", content: "", sources: [], proposals: [] };
+    conversation.push(reply);
+    const ctrl = new AbortController();
+    setBusy(ctrl);
+    liveStatus = "Starting";
+    renderLog();
+    let frame = 0;
+    const paint = (): void => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (liveStatus !== undefined) liveUpdate(liveStatus);
+      });
+    };
+    try {
+      await streamChat(conversation.slice(0, -1), firstSource, (ev) => {
+        if (ev.type === "text") reply.content += ev.delta;
+        else if (ev.type === "status") liveStatus = ev.message;
+        else if (ev.type === "source") reply.sources.push(ev.source);
+        else if (ev.type === "proposal") reply.proposals.push({ proposal: ev.proposal, state: "open" });
+        else if (ev.type === "error") reply.error = ev.message;
+        paint();
+      }, ctrl.signal);
+    } catch (err) {
+      if (ctrl.signal.aborted) reply.error = "Stopped.";
+      else reply.error = (err as Error).message;
+    }
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    liveStatus = undefined;
+    reply.content = stripThinking(reply.content).trim();
+    if (!reply.content && !reply.error && !reply.proposals.length) reply.error = "No answer came back.";
+    setBusy(null);
+    saveConversation();
+    renderLog();
+    if (open) input.focus();
+  }
+
+  /** Redraw the conversation; while a reply streams, its view is the one liveUpdate redraws. */
+  function renderLog(): void {
+    const streaming = liveStatus;
+    log.replaceChildren();
+    if (!conversation.length) {
+      const empty = el("div", "grow-chat__empty");
+      empty.append(
+        el("p", "", "Ask about what's been developed here, or where to take it next. For example:"),
+      );
+      const ideas = el("ul", "grow-chat__ideas");
+      for (const idea of [
+        "Summarise the theories and what still needs a proof.",
+        "Search the Library for evidence on one of these claims.",
+        "What should the next proof test?",
+      ]) {
+        const b = button(idea, "grow-chat__idea");
+        b.addEventListener("click", () => {
+          if (!busy) void ask(idea);
+        });
+        const li = document.createElement("li");
+        li.append(b);
+        ideas.append(li);
+      }
+      empty.append(ideas);
+      log.append(empty);
+    }
+    conversation.forEach((m, k) => {
+      const last = k === conversation.length - 1;
+      const node = m.role === "user" ? userBubble(m) : replyView(m, last ? streaming : undefined);
+      log.append(node.el);
+      if (last && streaming !== undefined) liveUpdate = node.update;
+    });
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function userBubble(m: Message): { el: HTMLElement; update: (s: string) => void } {
+    const node = el("div", "grow-chat__msg grow-chat__msg--user");
+    node.append(el("p", "grow-chat__user-text", m.content));
+    return { el: node, update: () => {} };
+  }
+
+  function replyView(m: Message, streaming?: string): { el: HTMLElement; update: (s: string) => void } {
+    const node = el("div", "grow-chat__msg grow-chat__msg--krull");
+    const statusLine = el("p", "grow-chat__status");
+    statusLine.setAttribute("aria-live", "off");
+    const body = el("div", "grow-chat__body");
+    const sources = el("div", "grow-chat__sources-wrap");
+    const cards = el("div", "grow-chat__cards");
+    const error = el("p", "grow-chat__error");
+    node.append(statusLine, body, cards, sources, error);
+
+    const update = (status?: string): void => {
+      statusLine.hidden = status === undefined;
+      statusLine.textContent = status ? `${status}…` : "";
+      const byNumber = new Map(m.sources.map((s) => [s.n, s]));
+      body.replaceChildren(...renderMarkdown(stripThinking(m.content), byNumber));
+      sources.replaceChildren(...(m.sources.length ? [sourceList(m)] : []));
+      cards.replaceChildren(...m.proposals.map((p) => proposalCard(p)));
+      error.hidden = !m.error;
+      error.textContent = m.error ?? "";
+      if (status !== undefined) log.scrollTop = log.scrollHeight;
+    };
+    update(streaming);
+    return { el: node, update: (s) => update(s) };
+  }
+
+  function sourceList(m: Message): HTMLElement {
+    const details = document.createElement("details");
+    details.className = "grow-chat__sources";
+    const summary = document.createElement("summary");
+    summary.textContent = `Sources (${m.sources.length})`;
+    const list = el("ol", "grow-chat__source-list");
+    for (const s of [...m.sources].sort((a, b) => a.n - b.n)) {
+      const li = el("li", "grow-chat__source");
+      li.id = `grow-chat-src-${s.n}`;
+      li.append(el("span", "grow-chat__source-n", `[${s.n}]`));
+      const url = safeHttpUrl(s.url);
+      const a = document.createElement(url ? "a" : "span");
+      a.className = "grow-chat__source-title";
+      a.textContent = s.title || s.url;
+      if (url && a instanceof HTMLAnchorElement) {
+        a.href = url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+      }
+      li.append(a, el("span", "grow-chat__source-kind", s.kind === "library" ? `Library${s.book ? ` · ${s.book}` : ""}` : hostOf(s.url)));
+      list.append(li);
+    }
+    details.append(summary, list);
+    return details;
+  }
+
+  function proposalCard(entry: Message["proposals"][number]): HTMLElement {
+    const p = entry.proposal;
+    const card = el("article", `grow-chat__card grow-chat__card--${entry.state}`);
+    const label = {
+      theory: "Proposed theory",
+      proof: `Proposed proof · ${p.kind === "proof" ? p.theoryTitle : ""}`,
+      sources: `Proposed sources · ${p.kind === "sources" ? p.proofTitle : ""}`,
+      step: `Proposed next step · ${p.kind === "step" ? (p.stage ? p.stageTitle : `new stage: ${p.stageTitle}`) : ""}`,
+    }[p.kind];
+    card.append(el("p", "grow-chat__card-label", label));
+    if (p.kind !== "sources") card.append(el("h3", "grow-chat__card-title", p.title));
+    const rows: Array<[string, string]> = [];
+    if (p.kind === "proof") rows.push(["Claim", p.claim]);
+    if (p.kind !== "sources") rows.push(["What this is", p.what], ["Why it matters", p.why]);
+    if (p.kind === "proof") {
+      rows.push(["How it is checked", p.check]);
+      if (p.requires.length) rows.push(["Library needed", p.requires.join(", ")]);
+      if (p.sources.length) rows.push(["Sources", p.sources.join("\n")]);
+    }
+    if (p.kind === "sources") rows.push(["Sources", p.sources.join("\n")]);
+    const dl = el("dl", "grow-prose grow-chat__card-prose");
+    for (const [term, text] of rows) {
+      dl.append(el("dt", "grow-prose__term", term), el("dd", "grow-prose__text", text));
+    }
+    card.append(dl);
+
+    const actions = el("div", "grow-chat__card-actions");
+    if (entry.state === "accepted" || entry.state === "dismissed") {
+      actions.append(el("span", "grow-chat__card-note", entry.note ?? (entry.state === "accepted" ? "Saved." : "Dismissed.")));
+    } else {
+      const accept = button(entry.state === "saving" ? "Saving…" : "Accept", "btn btn--primary btn--sm");
+      const dismiss = button("Dismiss", "btn btn--ghost btn--sm");
+      accept.disabled = dismiss.disabled = entry.state === "saving";
+      accept.addEventListener("click", async () => {
+        entry.state = "saving";
+        renderLog();
+        try {
+          const result = await acceptProposal(p);
+          entry.state = "accepted";
+          entry.note = result.committed ? `Saved: ${result.subject ?? "changes"}` : "Already there; nothing to save.";
+          toast(entry.note, "success");
+          await onSaved();
+        } catch (err) {
+          entry.state = "open";
+          entry.note = undefined;
+          toast(
+            err instanceof GrowConflict
+              ? "The documents changed while saving. Press Accept again to add it to the latest version."
+              : `Couldn't save it: ${(err as Error).message}`,
+            "error",
+            8000,
+          );
+        }
+        saveConversation();
+        renderLog();
+      });
+      dismiss.addEventListener("click", () => {
+        entry.state = "dismissed";
+        saveConversation();
+        renderLog();
+      });
+      actions.append(accept, dismiss);
+    }
+    card.append(actions);
+    return card;
+  }
+
+  panel.hidden = true;
+  fab.setAttribute("aria-expanded", "false");
+  if (open) setOpen(true);
+  return root;
+}
+
+/* ---------- Markdown, a small safe subset ---------- */
+
+/** Engines that inline their reasoning wrap it in <think>; it is not shown. */
+function stripThinking(s: string): string {
+  return s.replace(/<think>[\s\S]*?(<\/think>|$)/g, "");
+}
+
+/**
+ * Paragraphs, headings, lists, code blocks, **bold**, *italic*, `code`,
+ * [text](http link) and [n] citations. Built as DOM nodes from text, so
+ * nothing in a reply is ever parsed as HTML.
+ */
+function renderMarkdown(src: string, sources: Map<number, ChatSource>): Node[] {
+  const out: Node[] = [];
+  const lines = src.replace(/\r\n?/g, "\n").split("\n");
+  let k = 0;
+  while (k < lines.length) {
+    const line = lines[k];
+    if (/^\s*```/.test(line)) {
+      const code: string[] = [];
+      k++;
+      while (k < lines.length && !/^\s*```/.test(lines[k])) code.push(lines[k++]);
+      k++;
+      const pre = el("pre", "grow-chat__code");
+      pre.append(el("code", "", code.join("\n")));
+      out.push(pre);
+      continue;
+    }
+    if (!line.trim()) {
+      k++;
+      continue;
+    }
+    const heading = /^\s*#{1,6}\s+(.*)$/.exec(line);
+    if (heading) {
+      const h = el("p", "grow-chat__heading");
+      h.append(...inline(heading[1], sources));
+      out.push(h);
+      k++;
+      continue;
+    }
+    const bullet = /^\s*([-*+]|\d+[.)])\s+/;
+    if (bullet.test(line)) {
+      const ordered = /^\s*\d/.test(line);
+      const list = el(ordered ? "ol" : "ul", "grow-chat__list");
+      while (k < lines.length && bullet.test(lines[k])) {
+        const li = document.createElement("li");
+        li.append(...inline(lines[k].replace(bullet, ""), sources));
+        list.append(li);
+        k++;
+      }
+      out.push(list);
+      continue;
+    }
+    const para: string[] = [];
+    while (k < lines.length && lines[k].trim() && !bullet.test(lines[k]) && !/^\s*(```|#{1,6}\s)/.test(lines[k])) {
+      para.push(lines[k++]);
+    }
+    const p = el("p", "grow-chat__para");
+    p.append(...inline(para.join("\n"), sources));
+    out.push(p);
+  }
+  return out;
+}
+
+function inline(text: string, sources: Map<number, ChatSource>): Node[] {
+  const out: Node[] = [];
+  const re = /`([^`]+)`|\*\*([^*]+)\*\*|\*([^*\s][^*]*)\*|\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)|\[(\d{1,5})\]/g;
+  let at = 0;
+  for (const m of text.matchAll(re)) {
+    if (m.index! > at) out.push(document.createTextNode(text.slice(at, m.index)));
+    at = m.index! + m[0].length;
+    if (m[1] !== undefined) out.push(el("code", "grow-chat__inline-code", m[1]));
+    else if (m[2] !== undefined) out.push(el("strong", "", m[2]));
+    else if (m[3] !== undefined) out.push(el("em", "", m[3]));
+    else if (m[4] !== undefined) {
+      const url = safeHttpUrl(m[5]);
+      if (url) {
+        const a = document.createElement("a");
+        a.href = url;
+        a.textContent = m[4];
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        out.push(a);
+      } else out.push(document.createTextNode(m[0]));
+    } else {
+      const src = sources.get(Number(m[6]));
+      const url = src ? safeHttpUrl(src.url) : null;
+      if (src && url) {
+        const a = document.createElement("a");
+        a.className = "grow-chat__cite";
+        a.href = url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.title = src.title;
+        a.textContent = `[${src.n}]`;
+        out.push(a);
+      } else out.push(document.createTextNode(m[0]));
+    }
+  }
+  if (at < text.length) out.push(document.createTextNode(text.slice(at)));
+  return out;
+}
+
+/* ---------- Small builders ---------- */
+
+function el(tag: string, className: string, text?: string): HTMLElement {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function button(label: string, className: string): HTMLButtonElement {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = className;
+  b.textContent = label;
+  return b;
+}
+
+function icon(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add("grow-chat__icon");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", "M4 5h16v11H9l-5 4z");
+  svg.append(path);
+  return svg;
+}
+
+function safeHttpUrl(value: string): string | null {
+  try {
+    const u = new URL(value);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return "web";
+  }
+}

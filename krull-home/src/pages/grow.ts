@@ -1,6 +1,7 @@
 import { Header } from "../components/Header";
 import { Nav } from "../components/Nav";
 import { toast } from "../components/Toast";
+import { GrowChat } from "../components/GrowChat";
 import {
   GROW_STATUSES,
   GrowConflict,
@@ -450,6 +451,8 @@ export async function GrowPage(): Promise<HTMLElement> {
     return li;
   }
 
+  // The research chat floats over this page only; an Accept there reloads it.
+  root.append(GrowChat(load));
   await load();
   return root;
 }
