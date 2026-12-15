@@ -1805,6 +1805,24 @@ button {
 .pkg-row__live-note {
   color: var(--ink-dim);
 }
+/* The active row's progress bar (renderProgressBar in pages/library.ts) */
+.pkg-row__bar {
+  height: 4px;
+  margin-top: 0.5rem;
+  background: var(--border);
+  border-radius: 2px;
+  overflow: hidden;
+}
+.pkg-row__bar-fill {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: var(--accent-2);
+  transition: width 600ms ease;
+}
+.pkg-row__bar--stalled .pkg-row__bar-fill {
+  background: var(--warn);
+}
 .pkg-row__live--stalled .pkg-row__live-stats {
   color: var(--warn);
   font-weight: 600;

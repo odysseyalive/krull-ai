@@ -769,7 +769,16 @@ function liveSummary(active: ActiveDownload): string {
     parts.push(`${c.crawler === "e2e" ? "e2e crawl" : "zimit crawl"}: ${stage}`);
     if (active.stalled) {
       parts.push(`no new page for ${formatDuration((Date.now() - active.lastProgressAt) / 1000)}`);
+      return parts.join(" · ");
     }
+    if (c.stage === "crawling") {
+      parts.push(c.rate != null ? `${c.rate} pages/min` : "measuring speed…");
+    }
+    if (active.eta != null) {
+      parts.push(`~${formatDuration(active.eta)} left${c.etaExcludesWrite ? " + writing the ZIM" : ""}`);
+    }
+    // A first build finds the site's pages as it goes, so its total can grow.
+    if (c.stage === "crawling" && c.basis === "found-so-far") parts.push("first build: the total grows as pages are found");
     return parts.join(" · ");
   }
   if (active.stalled) {
@@ -802,7 +811,9 @@ function renderLiveStatus(
 
   const size = row.querySelector(".pkg-row__size") as HTMLElement | null;
   if (size && active.crawl) {
-    size.textContent = `${active.crawl.pages} / ${active.crawl.total || "?"} pages`;
+    const c = active.crawl;
+    const of = Math.max(c.total, c.expected ?? 0);
+    size.textContent = `${c.pages} / ${of ? (c.basis === "last-build" && c.expected === of ? `~${of}` : of) : "?"} pages`;
   } else if (size && (active.bytes > 0 || active.total > 0)) {
     size.textContent =
       active.total > 0
@@ -832,6 +843,7 @@ function renderLiveStatus(
     }
     live.replaceChildren(...children);
   }
+  renderProgressBar(info, active);
 
   // A terminal-started download has no krull-home process to restart.
   const canRestart = active.phase === "downloading" && !active.jobId.startsWith("cli-");
@@ -857,6 +869,35 @@ function renderLiveStatus(
     // Read the job id at click time: the row is re-hydrated every poll.
     restart.onclick = () => onRestart(active, restart!);
   }
+}
+
+/**
+ * The bar under an active row's text: the same percent the row's button
+ * shows (a crawl's never moves backwards), hidden while it is unknown.
+ */
+function renderProgressBar(info: HTMLElement | null, active: ActiveDownload) {
+  if (!info) return;
+  let bar = info.querySelector(".pkg-row__bar") as HTMLElement | null;
+  if (active.percent == null || active.phase !== "downloading") {
+    bar?.remove();
+    return;
+  }
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.className = "pkg-row__bar";
+    bar.setAttribute("role", "progressbar");
+    bar.setAttribute("aria-valuemin", "0");
+    bar.setAttribute("aria-valuemax", "100");
+    const fill = document.createElement("span");
+    fill.className = "pkg-row__bar-fill";
+    bar.append(fill);
+    info.append(bar);
+  }
+  const pct = Math.max(0, Math.min(100, active.percent));
+  bar.setAttribute("aria-valuenow", String(pct));
+  bar.setAttribute("aria-label", `${active.name}: ${pct}%`);
+  bar.classList.toggle("pkg-row__bar--stalled", active.stalled);
+  (bar.firstElementChild as HTMLElement).style.width = `${pct}%`;
 }
 
 /** Let a queued item's button take it out of the queue on click. */

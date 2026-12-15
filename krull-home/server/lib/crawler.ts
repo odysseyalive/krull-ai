@@ -44,7 +44,7 @@ import type Docker from "dockerode";
 import { docker, restartContainer, isRestartable } from "./docker.js";
 import type { CatalogPackage, CrawlSpec } from "./catalog.js";
 import { type Job, pushEvent } from "./jobs.js";
-import { appendError, setActive, patchActiveCrawl, stateWritesSettled, type CrawlProgress } from "./downloadState.js";
+import { appendError, crawlPercent, setActive, patchActiveCrawl, stateWritesSettled, type CrawlProgress } from "./downloadState.js";
 import { type Owner, OwnerError, repoOwner, runNodeAsOwner, ownerWrite, handOver } from "./repoOwner.js";
 import { affectedContainer } from "./installer.js";
 
@@ -72,6 +72,27 @@ const BROKER_URL = "http://krull-web-broker:8130";
 /** zimit's parallel browser workers. */
 const ZIMIT_WORKERS = 4;
 const POLL_MS = 3000;
+/** The page rate is measured over this long: zimit's pages land in bursts. */
+const RATE_WINDOW_MS = 5 * 60_000;
+/** Under this much history the rate is mostly noise. */
+const RATE_MIN_MS = 60_000;
+
+/**
+ * What the last successful build of a package took, kept beside its log as
+ * data/crawl/<key>.last.json so the next build's bar knows the site's size
+ * from its first page. Written by the owner; read with O_NOFOLLOW.
+ */
+interface LastBuild {
+  pages: number;
+  crawlMs: number;
+  writeMs: number;
+}
+
+async function readLastBuild(file: string): Promise<LastBuild | null> {
+  const doc = await readCrawlerJson(file);
+  if (!doc || num(doc.pages) < 1) return null;
+  return { pages: num(doc.pages), crawlMs: num(doc.crawlMs), writeMs: num(doc.writeMs) };
+}
 
 interface RunningCrawl {
   container: Docker.Container | null;
@@ -439,6 +460,8 @@ export async function startCrawl(job: Job, pkg: CatalogPackage): Promise<void> {
   const file = `${pkg.key}_${today()}.zim`;
   const work = path.join(REPO, "data", "crawl", pkg.key);
   const logFile = path.join(REPO, "data", "crawl", `${pkg.key}.log`);
+  const lastFile = path.join(REPO, "data", "crawl", `${pkg.key}.last.json`);
+  const last = await readLastBuild(lastFile);
   const entry: RunningCrawl = { container: null, stopping: false };
   running.set(job.id, entry);
 
@@ -449,7 +472,13 @@ export async function startCrawl(job: Job, pkg: CatalogPackage): Promise<void> {
     total: 0,
     failed: 0,
     lastPageAt: started,
+    ...(last ? { expected: last.pages } : {}),
+    basis: last ? "last-build" : "found-so-far",
   };
+  // Page-count samples for the rate, when crawling started, when writing did.
+  const rateSamples: Array<{ t: number; pages: number }> = [];
+  let crawlStartedAt = 0;
+  let writeStartedAt = 0;
   const note = (message: string) => {
     pushEvent(job, { phase: "downloading", message, timestamp: Date.now() });
     void patchActiveCrawl(job.id, progress, message).catch(() => undefined);
@@ -563,8 +592,46 @@ export async function startCrawl(job: Job, pkg: CatalogPackage): Promise<void> {
 
     await container.start();
     progress = { ...progress, stage: "crawling" };
+    crawlStartedAt = Date.now();
     note(spec.crawler === "zimit" ? "Crawling with zimit…" : "Crawling through the web broker…");
     flusher = setInterval(() => void flushLog(), 5000);
+
+    /**
+     * Percent (never lower than before), pages a minute and time left for one
+     * reading. Crawling: pages still expected at the measured rate, plus the
+     * last build's writing time when there was one. Writing: entries left at
+     * the measured writing rate.
+     */
+    const timing = (c: CrawlProgress, now: number): void => {
+      c.percent = Math.max(progress.percent ?? 0, crawlPercent(c));
+      if (c.stage === "crawling") {
+        rateSamples.push({ t: now, pages: c.pages });
+        while (rateSamples.length > 2 && now - rateSamples[0].t > RATE_WINDOW_MS) rateSamples.shift();
+        const first = rateSamples[0];
+        const span = now - first.t;
+        const perMs = span >= RATE_MIN_MS ? (c.pages - first.pages) / span : null;
+        c.rate = perMs === null ? null : Math.round(perMs * 60_000 * 10) / 10;
+        const left = Math.max(c.total, c.expected ?? 0) - c.pages;
+        if (perMs && perMs > 0) {
+          const crawlLeft = left / perMs;
+          c.eta = Math.round((crawlLeft + (last?.writeMs ?? 0)) / 30_000) * 30;
+          c.etaExcludesWrite = !last?.writeMs;
+        } else {
+          c.eta = null;
+        }
+      } else if (c.stage === "writing") {
+        c.rate = null;
+        const span = now - writeStartedAt;
+        const done = c.written ?? 0;
+        c.eta =
+          c.writeTotal && done > 0 && span >= 10_000
+            ? Math.round((((c.writeTotal - done) * span) / done) / 30_000) * 30
+            : last?.writeMs
+              ? Math.max(0, Math.round((last.writeMs - span) / 30_000) * 30)
+              : null;
+        c.etaExcludesWrite = false;
+      }
+    };
 
     poll = setInterval(async () => {
       const next = { ...progress };
@@ -594,19 +661,22 @@ export async function startCrawl(job: Job, pkg: CatalogPackage): Promise<void> {
           }
         }
       }
-      if (next.pages > progress.pages) next.lastPageAt = Date.now();
+      const now = Date.now();
+      if (next.pages > progress.pages) next.lastPageAt = now;
+      if (next.stage === "writing" && !writeStartedAt) writeStartedAt = now;
+      timing(next, now);
       progress = next;
       const message =
         next.stage === "writing"
           ? `Writing the ZIM (${next.pages} pages)…`
-          : `${next.pages} of ${next.total || "?"} pages crawled${next.failed ? `, ${next.failed} failed` : ""}`;
-      const percent =
-        next.stage === "writing"
-          ? 90 + (next.writeTotal ? Math.round((9 * (next.written ?? 0)) / next.writeTotal) : 0)
-          : next.total > 0
-            ? Math.min(89, Math.round((next.pages / next.total) * 90))
-            : 0;
-      pushEvent(job, { phase: "downloading", percent, bytes: next.pages, total: next.total, timestamp: Date.now() });
+          : `${next.pages} of ${Math.max(next.total, next.expected ?? 0) || "?"} pages crawled${next.failed ? `, ${next.failed} failed` : ""}`;
+      pushEvent(job, {
+        phase: "downloading",
+        percent: next.percent,
+        bytes: next.pages,
+        total: Math.max(next.total, next.expected ?? 0),
+        timestamp: now,
+      });
       void patchActiveCrawl(job.id, next, message).catch(() => undefined);
     }, POLL_MS);
 
@@ -642,7 +712,16 @@ export async function startCrawl(job: Job, pkg: CatalogPackage): Promise<void> {
     } catch {
       /* the move happened; the size is only for the message */
     }
-    const minutes = Math.max(1, Math.round((Date.now() - started) / 60_000));
+    const finished = Date.now();
+    const lastBuild: LastBuild = {
+      pages: progress.pages,
+      crawlMs: (writeStartedAt || finished) - (crawlStartedAt || started),
+      writeMs: writeStartedAt ? finished - writeStartedAt : 0,
+    };
+    await ownerWrite(lastFile, `${JSON.stringify({ ...lastBuild, built: new Date(finished).toISOString(), file })}\n`, "replace").catch(
+      () => undefined,
+    );
+    const minutes = Math.max(1, Math.round((finished - started) / 60_000));
     const summary = `Built ${pkg.name}: ${progress.pages} pages, ${(size / 1024 / 1024).toFixed(1)} MB, in ${minutes} min (zim/${file})`;
     log(summary);
     pushEvent(job, { phase: "downloading", percent: 100, bytes: progress.pages, total: progress.pages, message: summary, timestamp: Date.now() });

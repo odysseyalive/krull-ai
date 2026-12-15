@@ -466,6 +466,14 @@ export interface ActiveDownload {
     pages: number;
     total: number;
     failed: number;
+    /** Pages the last successful build had; the bar measures against it. */
+    expected?: number;
+    /** last-build: the size is known; found-so-far: a first build, still discovering pages. */
+    basis?: "last-build" | "found-so-far";
+    /** Pages a minute over the last few minutes. */
+    rate?: number | null;
+    /** True when `eta` covers the crawl only, not writing the ZIM. */
+    etaExcludesWrite?: boolean;
   };
 }
 export interface QueuedDownload {

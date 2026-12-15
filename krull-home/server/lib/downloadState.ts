@@ -77,6 +77,21 @@ export interface CrawlProgress {
   writeTotal?: number;
   /** When the page count last grew (ms epoch). */
   lastPageAt: number;
+  /** Pages the last successful build of this package had (data/crawl/<key>.last.json). */
+  expected?: number;
+  /**
+   * What the bar measures against: the last build's page count, or (a first
+   * build) the pages found so far, which grows while links are discovered.
+   */
+  basis?: "last-build" | "found-so-far";
+  /** 0-100, never lower than an earlier reading of the same crawl. */
+  percent?: number;
+  /** Pages a minute over the last few minutes; null until there is enough history. */
+  rate?: number | null;
+  /** Seconds left; null when unknown. */
+  eta?: number | null;
+  /** True when eta covers the crawl only: no earlier build says how long writing takes. */
+  etaExcludesWrite?: boolean;
 }
 
 export interface QueuedDownload {
@@ -413,25 +428,34 @@ export async function readStateWithProgress(): Promise<DownloadStateWithProgress
 const CRAWL_STALL_MS = 10 * 60_000;
 
 /**
- * Progress for a crawl: bytes/total carry pages crawled / pages known (the
- * page reads them as pages when `crawl` is set), and percent follows zimit's
- * own split: crawling is 90% of the work, writing the ZIM the last 10%.
+ * Percent for a crawl, following zimit's own split: crawling is 90% of the
+ * work, writing the ZIM the next 9%, installing the last 1%. Crawling is
+ * measured against the larger of the pages found so far and the last
+ * build's page count, so a rebuild knows the site's size from the start.
+ * lib/crawler.ts keeps the result from ever going down.
+ */
+export function crawlPercent(c: CrawlProgress): number {
+  if (c.stage === "installing") return 99;
+  if (c.stage === "writing") return 90 + (c.writeTotal ? Math.round((9 * (c.written ?? 0)) / c.writeTotal) : 0);
+  const of = Math.max(c.total, c.expected ?? 0);
+  return c.stage === "crawling" && of > 0 ? Math.min(89, Math.round((c.pages / of) * 90)) : 0;
+}
+
+/**
+ * Progress for a crawl: bytes/total carry pages crawled / pages expected
+ * (the page reads them as pages when `crawl` is set). Percent, rate and
+ * time left come from lib/crawler.ts, which sees every reading.
  */
 function crawlProgress(active: ActiveDownload, c: CrawlProgress): NonNullable<DownloadStateWithProgress["active"]> {
   const now = Date.now();
-  let percent: number | null = null;
-  if (c.stage === "crawling" && c.total > 0) percent = Math.min(89, Math.round((c.pages / c.total) * 90));
-  else if (c.stage === "writing") {
-    percent = 90 + (c.writeTotal ? Math.round((9 * (c.written ?? 0)) / c.writeTotal) : 0);
-  } else if (c.stage === "installing") percent = 99;
   return {
     ...active,
     manifest: active.manifest ?? [],
     bytes: c.pages,
-    total: c.total,
-    percent,
-    speed: null,
-    eta: null,
+    total: Math.max(c.total, c.expected ?? 0),
+    percent: c.stage === "preparing" ? null : (c.percent ?? crawlPercent(c)),
+    speed: c.rate ?? null,
+    eta: c.eta ?? null,
     stalled: active.phase === "downloading" && c.stage === "crawling" && now - c.lastPageAt >= CRAWL_STALL_MS,
     lastProgressAt: c.lastPageAt,
   };
@@ -525,6 +549,9 @@ export async function patchActiveCrawl(
       prev.total === crawl.total &&
       prev.failed === crawl.failed &&
       prev.written === crawl.written &&
+      prev.percent === crawl.percent &&
+      prev.rate === crawl.rate &&
+      prev.eta === crawl.eta &&
       (message === undefined || message === current.active.message);
     if (same) return;
     const updated: ActiveDownload = {
