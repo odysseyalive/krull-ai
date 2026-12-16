@@ -17,9 +17,11 @@ import contextlib
 from collections import OrderedDict
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
+import stat
 import sys
 import uuid
 import time
@@ -5633,6 +5635,355 @@ def inject_project_context(messages: list) -> list:
     return _insert_after_system_messages(messages, body)
 
 
+# ── Examples in the prompt (Autopoiesis worked examples) ─────────────────
+# The approved training examples from the Autopoiesis page, shown to the
+# model as worked examples before it answers a real user question, with no
+# training at all. Same feature, same files and same switch as Krull
+# Home's research chat: data/grow/training/approved.jsonl is the pool and
+# grow.json's settings.promptExamples turns it on and off. data/grow is
+# Krull Home's git repo; the proxy only reads it, through a read-only bind
+# mount of ./data at /krull-data (docker-compose.yml explains why ./data
+# and not ./data/grow).
+#
+# The selection (words, STOP, the tf-idf score, PER_QUESTION, the budget,
+# EXAMPLE_CHARS) is COPIED FROM krull-home/server/lib/growExamples.ts and
+# the line parsing from grow.ts parseTrainingLine. Keep them in sync: a
+# change there is a change here. Two known gaps: JavaScript counts string
+# length in UTF-16 units and Python in code points, so budgets differ a
+# little on non-BMP text; and [^\W_] stands in for [\p{L}\p{N}].
+#
+# Placement differs from the research chat on purpose. There the examples
+# are earlier user/assistant turns right after the system prompt. A coding
+# agent's list is long and position-sensitive (see apply_filters: the
+# front block anchors tool use, and the whole history is a cached prefix),
+# so here they are ONE system message placed immediately before the user
+# question they were picked for. Fake earlier turns would sit between the
+# client's prompt and its real first message, show the model answers
+# without tool calls as its own past behaviour, and move every later turn.
+# Right before the question, the block leaves the front block and all
+# earlier history byte-identical.
+#
+# When: examples are picked only when the latest message is a real user
+# question (not a tool result, not the attachment text a client sends
+# after one). The picked block is kept (EXAMPLES_SNAPSHOT) and re-sent,
+# byte-identical and at the same place, on that question's tool rounds,
+# because the answer is written after them and turn N must stay a prefix
+# of turn N+1. Nothing is picked on a tool round. A new question drops the
+# previous question's block.
+
+GROW_DIR = os.environ.get("KRULL_GROW_DIR", "/krull-data/grow")
+# Krull Home's reader cap: no file over 1 MB is read (grow.ts MAX_FILE).
+GROW_MAX_FILE = 1024 * 1024
+EXAMPLES_PER_QUESTION = 6            # growExamples.ts PER_QUESTION
+EXAMPLE_CHARS = 6000                 # growExamples.ts EXAMPLE_CHARS
+EXAMPLES_TAG = "[Krull Worked Examples]"
+_GROW_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")   # grow.ts ID_RE
+_EXAMPLE_WORD_RE = re.compile(r"[^\W_]{3,}")
+_EXAMPLE_STOP = frozenset((
+    "the and for are but not you your with this that from have has had was were will would can could should "
+    "what when where which who whom why how all any each its it's into onto than then them they their there "
+    "these those our out over under about above after before also just only very more most some such does did "
+    "done being been one two may might must shall let use used using via per").split())
+
+
+def example_words(text: str) -> list[str]:
+    """growExamples.ts words(): lowercased words of three or more letters
+    or digits, without the most common English ones."""
+    return [w for w in _EXAMPLE_WORD_RE.findall(text.lower()) if w not in _EXAMPLE_STOP]
+
+
+def example_budget(context_tokens: int) -> int:
+    """growExamples.ts exampleBudget(): characters for the examples before
+    one question, an eighth of the context at 4 characters a token."""
+    return max(1000, min(24_000, (context_tokens * 4) // 8))
+
+
+def parse_training_line(line: str) -> dict | None:
+    """grow.ts parseTrainingLine(), the fields selection needs: an id that
+    matches ID_RE and at least one user/assistant message with string
+    content. Anything else is not an example (a hand-edited line)."""
+    try:
+        r = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(r, dict) or not isinstance(r.get("id"), str) or not _GROW_ID_RE.match(r["id"]):
+        return None
+    msgs = r.get("messages")
+    msgs = [m for m in (msgs if isinstance(msgs, list) else [])
+            if isinstance(m, dict) and m.get("role") in ("user", "assistant")
+            and isinstance(m.get("content"), str)]
+    if not msgs:
+        return None
+    return {"id": r["id"], "messages": msgs}
+
+
+def _example_pair(e: dict) -> tuple[str, str]:
+    q = next((m["content"] for m in e["messages"] if m["role"] == "user"), "")
+    a = next((m["content"] for m in reversed(e["messages"]) if m["role"] == "assistant"), "")
+    return q[:EXAMPLE_CHARS], a[:EXAMPLE_CHARS]
+
+
+def _example_doc(e: dict) -> dict:
+    q, a = _example_pair(e)
+    tf: dict[str, int] = {}
+    for w in example_words(f"{q}\n{a}"):
+        tf[w] = tf.get(w, 0) + 1
+    return {"e": e, "tf": tf, "size": len(q) + len(a)}
+
+
+def pick_examples(query: str, docs: list[dict], budget: int,
+                  max_n: int = EXAMPLES_PER_QUESTION) -> list[dict]:
+    """growExamples.ts pickExamples(): the examples most relevant to
+    `query`, best first, that fit in `budget` characters together. Score:
+    sum over matched query words of (1 + log min(tf, 50)) * log(1 + N/df),
+    times the number matched. No shared word, no example. `docs` are
+    _example_doc() results (cached with the file)."""
+    terms = list(dict.fromkeys(example_words(query)))
+    if not terms or not docs:
+        return []
+    n = len(docs)
+    df = {t: sum(1 for d in docs if t in d["tf"]) for t in terms}
+    scored = []
+    for i, d in enumerate(docs):
+        score, matched = 0.0, 0
+        for t in terms:
+            c = d["tf"].get(t)
+            if not c:
+                continue
+            matched += 1
+            score += (1 + math.log(min(c, 50))) * math.log(1 + n / (df[t] or 1))
+        if score > 0:
+            scored.append((score * matched, i, d))
+    # Stable like Array.sort: ties keep file order.
+    scored.sort(key=lambda s: (-s[0], s[1]))
+    out, used = [], 0
+    for _, _, d in scored:
+        if len(out) >= max_n:
+            break
+        if used + d["size"] > budget:
+            continue  # a smaller one further down may still fit
+        used += d["size"]
+        out.append(d["e"])
+    return out
+
+
+def examples_block(picked: list[dict]) -> str:
+    """The one system message: growExamples.ts examplesNote() worded for
+    examples inside the block, then each pair."""
+    n = len(picked)
+    lines = [
+        EXAMPLES_TAG,
+        (f"The {'question and answer' if n == 1 else f'{n} questions and answers'} below "
+         f"{'is a worked example' if n == 1 else 'are worked examples'} the user approved "
+         "for how you should answer, not part of this conversation. Answer the real "
+         "question the way they do: the same reasoning, citing and format, with facts "
+         "from this conversation and your tools. They show the shape of a good answer; "
+         "keep using your tools as you normally would."),
+    ]
+    for i, e in enumerate(picked, 1):
+        q, a = _example_pair(e)
+        lines += ["", f"--- Example {i} ---", "Question:", q, "", "Answer:", a]
+    lines += ["", "[End Worked Examples]"]
+    return "\n".join(lines)
+
+
+def _read_grow_file(rel: str, known: tuple | None = None) -> tuple[tuple, bytes | None] | None:
+    """(identity, bytes) of GROW_DIR/rel, or None when it is missing or
+    refused. Every directory and the file are opened without following a
+    symlink (O_NOFOLLOW at each step, relative to the parent's fd), the
+    file O_NONBLOCK so a FIFO cannot block, and it must be a regular file
+    of at most GROW_MAX_FILE bytes. The identity (dev, ino, size,
+    mtime_ns) lets the caller skip re-reading an unchanged file: when it
+    equals `known`, the bytes are None and nothing is read."""
+    parts = [p for p in rel.split("/") if p]
+    fds: list[int] = []
+    try:
+        fd = os.open(GROW_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fds.append(fd)
+        for p in parts[:-1]:
+            fd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            fds.append(fd)
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        fds.append(fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            proxy_log("FILTER", f"examples: data/grow/{rel} is not a regular file; not read",
+                      level="warn")
+            return None
+        if st.st_size > GROW_MAX_FILE:
+            proxy_log("FILTER", f"examples: data/grow/{rel} is over 1 MB; not read",
+                      level="warn")
+            return None
+        ident = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        if ident == known:
+            return ident, None
+        chunks, total = [], 0
+        while True:
+            b = os.read(fd, 65536)
+            if not b:
+                break
+            total += len(b)
+            if total > GROW_MAX_FILE:  # grew while being read
+                proxy_log("FILTER", f"examples: data/grow/{rel} is over 1 MB; not read",
+                          level="warn")
+                return None
+            chunks.append(b)
+        return ident, b"".join(chunks)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        # ELOOP: a symlink where O_NOFOLLOW refused it; ENOTDIR: a file
+        # where a directory should be. Both mean "not read".
+        proxy_log("FILTER", f"examples: data/grow/{rel} not read ({e.strerror})",
+                  level="warn")
+        return None
+    finally:
+        for f in reversed(fds):
+            with contextlib.suppress(OSError):
+                os.close(f)
+
+
+# rel → (identity, parsed value). Parsed once per change of the file.
+_GROW_CACHE: dict[str, tuple] = {}
+
+
+def _grow_cached(rel: str, parse):
+    cached = _GROW_CACHE.get(rel)
+    got = _read_grow_file(rel, cached[0] if cached else None)
+    if got is None:
+        _GROW_CACHE.pop(rel, None)
+        return None
+    ident, raw = got
+    if raw is None:
+        return cached[1]
+    value = parse(raw)
+    _GROW_CACHE[rel] = (ident, value)
+    return value
+
+
+def _parse_grow_settings(raw: bytes) -> dict:
+    try:
+        v = json.loads(raw.decode("utf-8", "replace"))
+    except (ValueError, RecursionError):
+        return {}
+    st = v.get("settings") if isinstance(v, dict) else None
+    return st if isinstance(st, dict) else {}
+
+
+def _parse_approved(raw: bytes) -> list[dict]:
+    out = []
+    for line in raw.decode("utf-8", "replace").splitlines():
+        if line.strip():
+            e = parse_training_line(line)
+            if e is not None:
+                out.append(_example_doc(e))
+    return out
+
+
+def prompt_examples_for(query: str, context_tokens: int | None = None) -> list[dict]:
+    """The examples to show before `query`: none unless grow.json's
+    settings.promptExamples is true and approved.jsonl has a relevant one.
+    Files are re-read only when they change (dev, inode, size, mtime)."""
+    settings = _grow_cached("grow.json", _parse_grow_settings)
+    if not settings or settings.get("promptExamples") is not True:
+        return []
+    docs = _grow_cached("training/approved.jsonl", _parse_approved)
+    if not docs:
+        return []
+    ctx = context_tokens if isinstance(context_tokens, int) and context_tokens > 0 else NUM_CTX
+    return pick_examples(query, docs, example_budget(ctx))
+
+
+def _user_question_text(m: dict) -> str:
+    """What the user typed in message `m`: its text without the
+    <system-reminder> blocks clients wrap around it."""
+    return _strip_system_reminders(_content_text(m.get("content", "")))
+
+
+def _current_question_index(messages: list) -> int | None:
+    """Index of the user message the model is answering now: the last user
+    message with typed text that does not directly follow a tool result.
+    (A user message right after a tool message is the text a client sends
+    alongside a tool result, e.g. LiteLLM's split of Claude Code's
+    tool_result turn, not a new question.)"""
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        role = m.get("role")
+        if role != "user":
+            continue
+        prev = next((messages[j].get("role") for j in range(i - 1, -1, -1)
+                     if messages[j].get("role") != "system"), None)
+        if prev == "tool" or not _user_question_text(m):
+            continue
+        return i
+    return None
+
+
+# (conversation, question) → the block shown before that question.
+EXAMPLES_SNAPSHOT: "OrderedDict[str, str]" = OrderedDict()
+EXAMPLES_SNAPSHOT_MAX = 256
+
+
+def _examples_key(messages: list, idx: int) -> str:
+    first = next((_content_text(m.get("content", "")) for m in messages
+                  if m.get("role") == "user"), "")
+    q = _content_text(messages[idx].get("content", ""))
+    return hashlib.sha256(f"{first}\x00{idx}\x00{q}".encode("utf-8")).hexdigest()[:24]
+
+
+def plan_prompt_examples(messages: list, context_tokens: int | None = None) -> tuple[int, str] | None:
+    """Which worked-examples block goes before the current user question,
+    as (position counted from the END of the list, block), or None.
+    Picks examples only when the latest message IS that question (a new
+    user turn); on its tool rounds returns the same block from
+    EXAMPLES_SNAPSHOT so the prompt prefix stays byte-identical.
+
+    Run on the messages as the client sent them, before any filter edits
+    the question's text (truth guard's nudge, the Library and web blocks
+    the tools-less path prepends). Counting from the end keeps the
+    position valid while other filters insert at the front."""
+    if any(m.get("role") == "system" and EXAMPLES_TAG in _content_text(m.get("content", ""))
+           for m in messages):
+        return None
+    idx = _current_question_index(messages)
+    if idx is None:
+        return None
+    key = _examples_key(messages, idx)
+    block = EXAMPLES_SNAPSHOT.get(key)
+    if block is not None:
+        EXAMPLES_SNAPSHOT.move_to_end(key)
+        proxy_log("FILTER", "+examples (snapshot)")
+        return len(messages) - idx, block
+    if idx != len(messages) - 1:
+        return None  # a tool round of a question that got none
+    picked = prompt_examples_for(_user_question_text(messages[idx]), context_tokens)
+    if not picked:
+        return None
+    block = examples_block(picked)
+    EXAMPLES_SNAPSHOT[key] = block
+    while len(EXAMPLES_SNAPSHOT) > EXAMPLES_SNAPSHOT_MAX:
+        EXAMPLES_SNAPSHOT.popitem(last=False)
+    proxy_log("FILTER", f"+examples ({len(picked)})",
+              data={"examples": [e["id"] for e in picked], "chars": len(block)})
+    return 1, block
+
+
+def insert_prompt_examples(messages: list, plan: tuple[int, str] | None) -> list:
+    """Put a planned block in front of its question. apply_filters calls
+    it after inject_project_context, so on a conversation's first turn the
+    block follows the project context instead of splitting the front
+    system run the other filters anchor on."""
+    if plan is not None:
+        from_end, block = plan
+        messages.insert(max(0, len(messages) - from_end), {"role": "system", "content": block})
+    return messages
+
+
+def inject_prompt_examples(messages: list, context_tokens: int | None = None) -> list:
+    """plan_prompt_examples + insert_prompt_examples in one step."""
+    return insert_prompt_examples(messages, plan_prompt_examples(messages, context_tokens))
+
+
 # NOTE: A "hook_error_hint" filter used to live here. It was supposed to
 # detect "PreToolUse:Bash hook error" in tool results and inject a
 # recovery hint telling the model to prefer Read/Grep/Glob over Bash on
@@ -5682,6 +6033,8 @@ async def apply_filters(
       [5] Claude Code's main system prompt
       [6] KRULL_PROJECT_CONTEXT      ← inserted AFTER Claude Code's prompt
       [7..] user/assistant messages
+            KRULL_WORKED_EXAMPLES    ← right before the current question,
+                                       only when grow.json turns them on
 
     We tried moving TOOL_GUIDANCE/DATE/TRUTH_GUARD to insert-after-system as
     well. It broke tool-calling behavior in the qwen 9B — turns out
@@ -5714,6 +6067,9 @@ async def apply_filters(
     messages = coalesce_assistant_tool_narration(messages)
     messages = normalize_bare_slash_commands(messages)
     messages = normalize_inline_skill_loads(messages)
+    # Examples in the prompt: chosen now, on the question as the client
+    # sent it, and inserted after the project context below.
+    examples_plan = plan_prompt_examples(messages)
     if ENABLE_TRUTH_GUARD:
         messages = inject_truth_guard(messages)
     if ENABLE_DATE:
@@ -5776,6 +6132,7 @@ async def apply_filters(
                 messages = add_library_skip_note(messages)
     messages = strip_tool_result_reminders(messages)
     messages = inject_project_context(messages)
+    messages = insert_prompt_examples(messages, examples_plan)
     messages = inject_slash_command_protocol(messages)
     messages = inject_procedure_maps(messages)
     messages = inject_loop_break(messages)
@@ -7138,6 +7495,39 @@ async def fetch_url(
 
 
 # ── Main proxy handler ────────────────────────────────────────────────────
+
+@app.post("/examples")
+async def examples_endpoint(request: Request):
+    """Examples in the prompt for Open WebUI (functions/prompt_examples.py),
+    which talks to the engine directly and cannot read data/grow. Body:
+    {"query": the user's question, "context": optional context in tokens}.
+    Answers {"count": n, "block": the system message, or ""}: the same
+    selection and the same block the proxy shows Claude Code and OpenCode.
+    Always 200; an unreadable request or a switched-off setting is a
+    count of 0."""
+    session_id = get_session_id(request)
+    _current_session_id.set(session_id)
+    try:
+        data = json.loads((await request.body())[:200_000] or b"{}")
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    query = data.get("query")
+    query = query[:20_000] if isinstance(query, str) else ""
+    ctx = data.get("context")
+    if isinstance(ctx, bool) or not isinstance(ctx, int):
+        ctx = None
+    picked = prompt_examples_for(query, ctx) if query.strip() else []
+    if picked:
+        proxy_log("FILTER", f"+examples ({len(picked)}) for open-webui",
+                  data={"examples": [e["id"] for e in picked]})
+    return Response(
+        content=json.dumps({"count": len(picked),
+                            "block": examples_block(picked) if picked else ""}).encode(),
+        media_type="application/json",
+    )
+
 
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"])
 async def proxy(request: Request, path: str):

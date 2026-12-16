@@ -696,6 +696,15 @@ services:
       - ${HOME}:${HOME}:ro
       - ./proxy:/app
       - ./logs:/app/logs
+      # Examples in the prompt: the proxy reads the Autopoiesis page's
+      # data/grow (grow.json's settings.promptExamples, the approved
+      # training examples) read-only, for Claude Code, OpenCode and Open
+      # WebUI (functions/prompt_examples.py asks /examples). Krull Home
+      # stays the only writer. ./data, not ./data/grow: before the page
+      # makes its repo, data/grow does not exist, and Docker would create
+      # a missing bind source as an empty root-owned directory that Krull
+      # Home (writing as the host user) could then not initialise.
+      - ./data:/krull-data:ro
     environment:
       # The engine, written to .env by scripts/detect-backend.sh: OpenAI Chat
       # Completions at UPSTREAM_URL (krull-llm on CPU, host Strata on GPU).
@@ -724,6 +733,8 @@ services:
       - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-30m}
       - KRULL_TOOL_CALL_HARD_CAP=${KRULL_TOOL_CALL_HARD_CAP:-20}
       - KRULL_HOST_HOME=${HOME}
+      # Where the read-only mount above puts data/grow.
+      - KRULL_GROW_DIR=/krull-data/grow
       - PORT=8081
 
   litellm:

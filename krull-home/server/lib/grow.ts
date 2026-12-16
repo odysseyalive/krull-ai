@@ -1164,7 +1164,8 @@ all edit these files, and every change is a commit.
   settings kept with the documents so changing one is a commit:
   \`promptExamples\` (true or false) is "Use approved examples in Krull's
   answers", which shows the approved examples closest to a question to
-  Krull before it answers in the research chat, with no training.
+  Krull before it answers (the research chat, Claude Code, OpenCode and
+  Open WebUI), with no training.
 - \`docs/theories/<id>.md\`: one theory, with a "## What" and a "## Why"
   section. The page shows both inline.
 - \`docs/stages/<id>.md\`: one build stage, with "## What" and "## Why".

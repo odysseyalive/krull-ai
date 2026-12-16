@@ -531,7 +531,7 @@ export async function GrowPage(): Promise<HTMLElement> {
       how,
       proseList([
         ["Why it matters", "It's the quickest way to see whether your examples help: Krull answers in their style right away, with no training run and nothing changed in its weights. Turn it off and it answers as before. The Scoreboard can score a version this way too, and that score is the one a training run has to beat."],
-        ["Where it works", "In the research chat on this page. Open WebUI and krull-claude don't use these examples yet; they can't read your Grow documents."],
+        ["Where it works", "In the research chat on this page, in krull-claude and OpenCode, and in Open WebUI chats. Each one shows them only when this switch is on."],
         ["Kept with your documents", "The switch is saved in grow.json, so turning it on or off is a commit like any other change."],
       ]),
     );

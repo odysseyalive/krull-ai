@@ -15,10 +15,10 @@
  *
  * Where: the Autopoiesis chat (growChat.ts) when grow.json's
  * settings.promptExamples is on, and "Score this version, with examples in
- * the prompt" (growScore.ts) whatever the setting. Open WebUI and the SSE
- * proxy (Claude Code) don't use them: neither can read data/grow, which
- * would take a new mount or an API call from those containers into Krull
- * Home, and a filter on each path. Left for later.
+ * the prompt" (growScore.ts) whatever the setting. proxy/sse_patch.py
+ * carries a Python copy of this selection for Claude Code and OpenCode,
+ * and for Open WebUI through its /examples endpoint: change the two
+ * together.
  */
 import { readApprovedExamples, readGrowSettings, type TrainingExample } from "./grow.js";
 import { readEngineConfig } from "./models.js";
