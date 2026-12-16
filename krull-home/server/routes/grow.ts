@@ -6,10 +6,13 @@ import {
   GrowUnsafeRepoError,
   ID_RE,
   STATUSES,
+  addTrainingExample,
   initGrowRepo,
   isDocPath,
+  moveTrainingExample,
   readGrow,
   readHistory,
+  readTraining,
   saveProject,
   saveProof,
   saveStages,
@@ -18,7 +21,9 @@ import {
   type ProjectInput,
   type ProofInput,
   type StagesInput,
+  type TrainingInput,
 } from "../lib/grow.js";
+import { STORAGE_ID_RE, StorageError, deleteStorageItem, readStorage } from "../lib/growStorage.js";
 import { ChatUnavailableError, runGrowChat, type ChatEvent, type ChatTurn } from "../lib/growChat.js";
 import { ArchiveError, MAX_ARCHIVE_BYTES } from "../lib/growArchive.js";
 import { exportFileName, exportGrow, previewRestore, restoreGrow } from "../lib/growBackup.js";
@@ -43,6 +48,8 @@ const MAX = {
   requires: 30,
   source: 500,
   sources: 50,
+  question: 4000,
+  answer: 8000,
 };
 
 /** A library package name, as `requires` lists it (e.g. wikipedia_en_all_maxi). */
@@ -234,8 +241,24 @@ function stagesInput(body: Record<string, unknown>): StagesInput {
   return { stages };
 }
 
+/** One training example: a question, Krull's answer, and the theory or proof it comes from. */
+function trainingInput(body: Record<string, unknown>): TrainingInput {
+  const src = obj(body.source, "source");
+  if (src.kind !== "theory" && src.kind !== "proof") throw new BadInput("source.kind must be theory or proof");
+  const id = idOf(src.id, "source.id");
+  if (!id) throw new BadInput("source.id is required");
+  return {
+    question: text(body.question, "question", MAX.question, true),
+    answer: text(body.answer, "answer", MAX.answer, true),
+    source: { kind: src.kind, id },
+  };
+}
+
 function fail(res: Response, err: unknown): void {
-  if (err instanceof BadInput || err instanceof GrowInputError || err instanceof ArchiveError) {
+  if (err instanceof StorageError) {
+    if (err.status >= 500) console.error("[grow-storage]", err.message);
+    res.status(err.status).json({ error: err.message });
+  } else if (err instanceof BadInput || err instanceof GrowInputError || err instanceof ArchiveError) {
     res.status(400).json({ error: err.message });
   } else if (err instanceof GrowConflictError) {
     res.status(409).json({ error: err.message, paths: err.paths });
@@ -303,6 +326,62 @@ router.put("/grow/stages", async (req, res) => {
     const body = obj(req.body, "body");
     const result = await saveStages(authorOf(body.author), baseOf(body.base), stagesInput(body));
     res.json({ ok: true, ...result });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+/* ---------- The training set (training/<status>.jsonl in data/grow) ---------- */
+
+router.get("/grow/training", async (_req, res) => {
+  try {
+    res.json(await readTraining());
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+/** Add one example as waiting: the page's Accept on a chat card. One commit. */
+router.put("/grow/training", async (req, res) => {
+  try {
+    const body = obj(req.body, "body");
+    const result = await addTrainingExample(authorOf(body.author), trainingInput(body));
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+/** Approve or discard one waiting example. One commit. */
+router.put("/grow/training/:id", async (req, res) => {
+  try {
+    const body = obj(req.body, "body");
+    const id = idOf(req.params.id, "id");
+    if (!id) throw new BadInput("id is required");
+    if (body.action !== "approve" && body.action !== "discard") throw new BadInput("action must be approve or discard");
+    res.json({ ok: true, ...(await moveTrainingExample(authorOf(body.author), id, body.action)) });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+/* ---------- Storage (lib/growStorage.ts) ---------- */
+
+/** Every training-related folder with its size. ?fresh=1 measures again instead of using the last walk. */
+router.get("/grow/storage", async (req, res) => {
+  try {
+    res.json(await readStorage(req.query.fresh === "1"));
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+/** Delete one folder by the id a listing gave it; never by a path. */
+router.delete("/grow/storage/:id", async (req, res) => {
+  try {
+    const id = req.params.id;
+    if (typeof id !== "string" || !STORAGE_ID_RE.test(id)) throw new BadInput("not a storage item id");
+    res.json({ ok: true, ...(await deleteStorageItem(id)) });
   } catch (err) {
     fail(res, err);
   }

@@ -1,15 +1,24 @@
 import { Header } from "../components/Header";
 import { Nav } from "../components/Nav";
 import { toast } from "../components/Toast";
-import { GrowChat } from "../components/GrowChat";
+import { GrowChat, openGrowChat } from "../components/GrowChat";
+import { GrowLoop, type EngineState } from "../components/GrowLoop";
 import {
   GROW_EXPORT_MAX_BYTES,
   GROW_STATUSES,
   GrowConflict,
+  deleteGrowStorageItem,
   exportGrow,
   fetchGrow,
   fetchGrowHistory,
+  fetchGrowStorage,
+  fetchGrowTraining,
+  fetchImported,
+  fetchModels,
+  formatBytes,
   initGrow,
+  moveGrowTrainingExample,
+  useImportedModel,
   previewGrowRestore,
   restoreGrow,
   saveGrowProject,
@@ -23,16 +32,52 @@ import {
   type GrowSummary,
   type GrowTheory,
   type GrowTheoryDraft,
+  type GrowStorage,
+  type GrowStorageItem,
+  type GrowTrainingExample,
+  type GrowTrainingSet,
+  type ImportedModel,
+  type ModelStatus,
 } from "../lib/api";
 
 /** A theory as the page holds it before a save; its proofs, if any, are not sent. */
 type TheoryDraft = GrowTheoryDraft & { proofs?: GrowProof[] };
 
+/* ---------- The engine switch's state (the top bar's EngineToggle) ---------- */
+
+const ENGINE_STATES: EngineState[] = ["running", "stopped", "starting", "stopping", "missing"];
+/** Kept across visits: the switch announces a change, not the state on every page. */
+let engineState: EngineState = "unknown";
+/** The page on screen now, told when the state changes. */
+let onEngine: (() => void) | null = null;
+window.addEventListener("krull:engine", (e) => {
+  const state = (e as CustomEvent<{ state?: unknown }>).detail?.state;
+  if (!ENGINE_STATES.includes(state as EngineState)) return;
+  engineState = state as EngineState;
+  onEngine?.();
+});
+
+/** Which panel each loop step scrolls to. */
+const STEP_PANEL: Record<number, string> = {
+  1: "grow-ask",
+  2: "grow-ask",
+  3: "grow-theories",
+  4: "grow-training",
+  5: "grow-runs",
+  6: "grow-runs",
+  7: "grow-runs",
+  8: "grow-versions",
+  9: "grow-versions",
+};
+
 /**
- * Grow: where the user and Krull work through the self-improvement project.
- * Section A: the paper link, theories (editable), build stages (read-only),
- * the git history of data/grow, and an "Idle" activity strip. Every theory,
- * stage and item shows what it is and why it matters inline.
+ * Autopoiesis: where the user and Krull work through the self-improvement
+ * project. The loop diagram comes first, with a "Start here" strip, then
+ * one panel per step in loop order: asking and gathering, the paper and
+ * theories, stages, the training set, training runs, the scoreboard and
+ * versions, then storage, the git history of data/grow, and save and
+ * restore. Every block says what it is and why it matters inline, and the
+ * steps that are not set up yet say so.
  */
 export async function GrowPage(): Promise<HTMLElement> {
   const root = document.createElement("div");
@@ -52,6 +97,23 @@ export async function GrowPage(): Promise<HTMLElement> {
   section.className = "section section--grow";
   root.append(section);
 
+  const loop = GrowLoop(goToStep);
+  const loopBox = el("section", "grow-loop-box");
+  loopBox.setAttribute("aria-labelledby", "grow-loop-title");
+  const loopTitle = el("h2", "kind-panel__heading", "How Krull grows: the loop");
+  loopTitle.id = "grow-loop-title";
+  loopBox.append(
+    loopTitle,
+    el(
+      "p",
+      "kind-panel__sub",
+      "This is the whole cycle, one round at a time. Krull learns something, writes it down, turns it into practice, trains on it, and you decide whether the new version stays. Some steps work today and some aren't set up yet; each one says which. Click a step to jump to it.",
+    ),
+    loop.el,
+    startHere(),
+  );
+  section.append(loopBox);
+
   const now = document.createElement("div");
   now.className = "grow-now";
   now.setAttribute("role", "status");
@@ -66,6 +128,23 @@ export async function GrowPage(): Promise<HTMLElement> {
 
   let data: GrowPayload | null = null;
   let history: GrowCommit[] = [];
+  /* Loaded after the main documents, each into its own panel, so a slow one never holds up the page. */
+  let training: GrowTrainingSet | Error | null = null;
+  let versions: { shipped: ModelStatus | null; imported: ImportedModel[] } | Error | null = null;
+  let storage: GrowStorage | Error | null = null;
+  /** The storage item waiting for the user's confirm, and the one being deleted. */
+  let confirmDelete: string | null = null;
+  let deleting: string | null = null;
+  /** A training example being approved or discarded. */
+  let movingExample: string | null = null;
+  /** A chat reply is streaming: Krull is on step 1. */
+  let chatBusy = false;
+
+  /* Panels refilled on their own; render() puts the same nodes back in place. */
+  const trainingSlot = el("div", "grow-slot");
+  const runsSlot = el("div", "grow-slot");
+  const versionsSlot = el("div", "grow-slot");
+  const storageSlot = el("div", "grow-slot");
   /** Theory id being edited, "new" for the add form, or null. */
   let editing: string | null = null;
   /** Proof id being edited, "new:<theory id>" for that theory's add form, or null. */
@@ -78,6 +157,7 @@ export async function GrowPage(): Promise<HTMLElement> {
   let initAsked = false;
 
   async function load(): Promise<void> {
+    void loadTraining();
     try {
       [data, history] = await Promise.all([fetchGrow(), fetchGrowHistory()]);
       if (!data.repo && !initAsked) {
@@ -97,7 +177,557 @@ export async function GrowPage(): Promise<HTMLElement> {
     if (!data) return;
     now.dataset.state = data.activity.state;
     nowMessage.textContent = data.activity.message;
-    body.replaceChildren(paperPanel(data), stagesPanel(data.stages), changesPanel(history), backupPanel());
+    renderTraining();
+    renderRuns();
+    renderVersions();
+    renderStorage();
+    body.replaceChildren(
+      askPanel(),
+      paperPanel(data),
+      stagesPanel(data.stages),
+      trainingSlot,
+      runsSlot,
+      versionsSlot,
+      storageSlot,
+      changesPanel(history),
+      backupPanel(),
+    );
+    updateLoop();
+  }
+
+  /* ---------- The loop and the "Start here" strip ---------- */
+
+  function updateLoop(): void {
+    const t = training instanceof Error ? null : training;
+    const v = versions instanceof Error ? null : versions;
+    const s = storage instanceof Error ? null : storage;
+    // The Storage panel counts the model folders on disk; the versions list is the fallback.
+    const onDisk = s
+      ? s.items.filter((i) => i.group === "models" && i.bytes !== null).length
+      : v
+        ? v.imported.length + (v.shipped && !v.shipped.imported && isInstalled(v.shipped) ? 1 : 0)
+        : null;
+    loop.update({
+      theories: data?.project.theories.length ?? 0,
+      training: t ? t.counts : null,
+      engine: engineState,
+      versions: onDisk,
+      current: data?.activity.step ?? (chatBusy ? 1 : null),
+    });
+  }
+
+  function goToStep(n: number): void {
+    scrollToPanel(STEP_PANEL[n] ?? "grow-ask");
+  }
+
+  function scrollToPanel(id: string): void {
+    const panel = document.getElementById(id);
+    if (!panel) return;
+    const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    panel.scrollIntoView({ behavior: smooth ? "smooth" : "auto", block: "start" });
+    const heading = panel.querySelector<HTMLElement>(".kind-panel__heading");
+    if (heading) {
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+    }
+  }
+
+  function startHere(): HTMLElement {
+    const box = el("div", "grow-start");
+    box.append(el("h3", "grow-start__title", "New here? Start with these"));
+    const list = el("ol", "grow-start__list");
+    const item = (label: string, why: string, act: () => void): void => {
+      const li = el("li", "grow-start__item");
+      const b = button(label, "btn btn--ghost btn--sm");
+      b.addEventListener("click", act);
+      li.append(b, el("p", "grow-start__why", why));
+      list.append(li);
+    };
+    item("Ask Krull a question", "Open the chat and ask it anything about this project, or how it works inside. It answers from your Library and the web, and shows its sources.", () => openGrowChat());
+    item("Add a theory", "A theory is one claim you'd like Krull to test. Writing one down is how every round of the loop starts.", () => {
+      editing = "new";
+      render();
+      scrollToPanel("grow-theories");
+      document.getElementById("grow-theory-title")?.focus({ preventScroll: true });
+    });
+    item("Look at the storage panel", "See what's taking up the drive, what each folder is for, and what could be downloaded again if you deleted it.", () => scrollToPanel("grow-storage"));
+    box.append(list);
+    return box;
+  }
+
+  /* ---------- Steps 1 and 2: ask, discover, gather sources ---------- */
+
+  function askPanel(): HTMLElement {
+    const panel = panelShell(
+      "Ask & gather sources",
+      "Every round starts with a question. You ask Krull something, it looks in your Library and on the web, and together you decide what's worth keeping.",
+    );
+    panel.id = "grow-ask";
+    const list = el("ul", "grow-list");
+    const ask = el("li", "grow-card");
+    const askTop = el("div", "grow-card__top");
+    askTop.append(el("h3", "grow-card__title", "1 · Ask & discover"), statusBadge("works today", "works"));
+    const open = button("Ask Krull", "btn btn--primary btn--sm grow-card__action");
+    open.addEventListener("click", () => openGrowChat());
+    askTop.append(open);
+    ask.append(
+      askTop,
+      proseList([
+        ["What this is", "The chat in the corner. Krull searches the web through SearXNG, reads pages with the web reader, and suggests theories, proofs and training examples as cards you can accept."],
+        ["Why it matters", "It's how new ideas and papers get in. Krull keeps up with what's being published and brings you what's worth testing."],
+      ]),
+    );
+    const gather = el("li", "grow-card");
+    gather.id = "grow-gather";
+    const gatherTop = el("div", "grow-card__top");
+    gatherTop.append(el("h3", "grow-card__title", "2 · Gather sources"), statusBadge("partly works", "partly"));
+    const lib = document.createElement("a");
+    lib.href = "/library";
+    lib.className = "btn btn--ghost btn--sm grow-card__action";
+    lib.textContent = "Open the Library";
+    gatherTop.append(lib);
+    gather.append(
+      gatherTop,
+      proseList([
+        ["What this is", "The Library (Kiwix books you install, readable offline) and papers from arXiv. Krull cites what it reads, so every claim can be checked."],
+        ["Why it matters", "Knowledge in the Library is usable right away, with no training at all. It's the fastest way Krull gets smarter."],
+        ["Not set up yet", "Turning a PDF paper into text Krull can search. For now, papers are read on the web."],
+      ]),
+    );
+    list.append(ask, gather);
+    panel.append(list);
+    return panel;
+  }
+
+  /* ---------- Step 4: the training set ---------- */
+
+  async function loadTraining(): Promise<void> {
+    try {
+      training = await fetchGrowTraining();
+    } catch (err) {
+      training = err as Error;
+    }
+    renderTraining();
+    updateLoop();
+  }
+
+  function renderTraining(): void {
+    const panel = panelShell(
+      "Training set",
+      "These are the examples Krull would learn from: a question, and the answer it should give, each drawn from one of your theories or proofs. They live in your Grow documents, in training/, so every change is a commit you can look back on.",
+    );
+    panel.id = "grow-training";
+    trainingSlot.replaceChildren(panel);
+    if (training === null) {
+      panel.append(el("p", "grow-empty", "Loading…"));
+      return;
+    }
+    if (training instanceof Error) {
+      panel.append(el("p", "form-status", `Couldn't read the training set: ${training.message}`));
+      return;
+    }
+    const t = training;
+    const tiles = el("div", "grow-counts");
+    const tile = (n: number, label: string, why: string): void => {
+      const d = el("div", "grow-count");
+      d.append(el("span", "grow-count__n", String(n)), el("span", "grow-count__label", label), el("span", "grow-count__why", why));
+      tiles.append(d);
+    };
+    tile(t.counts.waiting, "Waiting", "for you to look at");
+    tile(t.counts.approved, "Approved", "ready for the next run");
+    tile(t.counts.used, "Used", "already trained on");
+    panel.append(tiles);
+    if (t.unreadable) {
+      panel.append(
+        el("p", "grow-empty", `${t.unreadable} line${t.unreadable === 1 ? "" : "s"} in training/ ${t.unreadable === 1 ? "isn't an example" : "aren't examples"} this page can read. ${t.unreadable === 1 ? "It's" : "They're"} kept as ${t.unreadable === 1 ? "it is" : "they are"}.`),
+      );
+    }
+    const total = t.counts.waiting + t.counts.approved + t.counts.used;
+    if (!total) {
+      panel.append(
+        proseList([
+          ["What goes here", "When Krull finds something worth learning as a skill, not just a fact, it offers an example in the chat. Accept it and it lands here, waiting for your approval."],
+          ["Why it matters", "Facts go in the Library and help right away. Skills, like how to reason through a kind of problem, only stick when they're trained in. A training run reads the approved examples from here."],
+        ]),
+      );
+      return;
+    }
+    const waiting = t.examples.filter((e) => e.status === "waiting");
+    const approved = t.examples.filter((e) => e.status === "approved");
+    if (waiting.length) {
+      panel.append(el("h3", "grow-subhead__title", "Waiting for you"));
+      const list = el("ul", "grow-list");
+      for (const e of waiting) list.append(exampleCard(e, true));
+      panel.append(list);
+    }
+    if (approved.length) {
+      const details = document.createElement("details");
+      details.className = "grow-details";
+      const summary = document.createElement("summary");
+      summary.textContent = `Approved (${t.counts.approved})`;
+      const list = el("ul", "grow-list");
+      for (const e of approved) list.append(exampleCard(e, false));
+      details.append(summary, list);
+      panel.append(details);
+    }
+  }
+
+  function exampleCard(e: GrowTrainingExample, actions: boolean): HTMLElement {
+    const li = el("li", "grow-card");
+    const q = e.messages.find((m) => m.role === "user")?.content ?? "";
+    const a = e.messages.find((m) => m.role === "assistant")?.content ?? "";
+    li.append(
+      proseList([
+        ["Question", q],
+        ["Answer", a],
+        ["From", `${e.source.kind === "theory" ? "Theory" : "Proof"}: ${e.source.title || e.source.id}`],
+        ["Added", `${e.author === "krull" ? "Krull" : "You"} · ${formatDate(e.added)}`],
+      ]),
+    );
+    if (actions) {
+      const row = el("div", "env-form__actions");
+      const busy = movingExample === e.id;
+      const approve = button(busy ? "Saving…" : "Approve", "btn btn--primary btn--sm");
+      const discard = button("Discard", "btn btn--ghost btn--sm");
+      approve.disabled = discard.disabled = movingExample !== null;
+      approve.setAttribute("aria-label", `Approve: ${q.slice(0, 80)}`);
+      discard.setAttribute("aria-label", `Discard: ${q.slice(0, 80)}`);
+      const move = async (action: "approve" | "discard"): Promise<void> => {
+        movingExample = e.id;
+        renderTraining();
+        try {
+          const r = await moveGrowTrainingExample(e.id, action);
+          toast(r.committed ? `Saved: ${r.subject ?? "changes"}` : "No changes to save.", r.committed ? "success" : "info");
+        } catch (err) {
+          toast(`Couldn't save it: ${(err as Error).message}`, "error", 7000);
+        }
+        movingExample = null;
+        await load();
+      };
+      approve.addEventListener("click", () => void move("approve"));
+      discard.addEventListener("click", () => void move("discard"));
+      row.append(approve, discard);
+      li.append(row);
+    }
+    return li;
+  }
+
+  /* ---------- Steps 5 to 7: training runs ---------- */
+
+  function renderRuns(): void {
+    const panel = panelShell(
+      "Training runs",
+      "This is where a skill would really sink in: a short training run that changes Krull's own weights. None of it has run on this machine yet, so for now this panel shows the plan and what's missing.",
+    );
+    panel.id = "grow-runs";
+    const engine = {
+      running: "on. Krull is loaded and answering.",
+      stopped: "off. Krull is unloaded, so the memory is free.",
+      starting: "starting.",
+      stopping: "stopping.",
+      missing: "not set up on this machine.",
+      unknown: "unknown. The Engine switch in the top bar will show it.",
+    }[engineState];
+    panel.append(
+      proseList([
+        ["What this is", "A LoRA run. It trains a small set of extra weights (an adapter) on top of Krull's full-precision BF16 weights, using the approved examples from the training set. Then the adapter is merged in, and halogen quant turns the result into a new .hgn version."],
+        ["Why it matters", "Knowledge in the Library helps right away, but only training changes how Krull itself thinks and answers."],
+        ["The plan", "The standard LoRA recipe: BF16 weights, PEFT and TRL on PyTorch for ROCm. Not QLoRA, which trains on a 4-bit copy; the full-precision weights give the cleaner result."],
+        ["First, unload Krull", `Training needs the memory the engine holds, so Krull has to be switched off for the whole run. Use the Engine switch in the top bar. Right now the engine is ${engine}`],
+      ]),
+    );
+    const missing = el("ul", "grow-restore__notes");
+    for (const m of [
+      "A training container with PyTorch for ROCm that runs on this GPU (gfx1151). Not built or tested yet.",
+      "LoRA on Qwen4's fused expert weights. Not tested yet.",
+      "Merging the adapter, then halogen quant on the result. Not tested yet.",
+      "Scoring the new version on the proofs and lm-eval.",
+    ]) {
+      missing.append(el("li", "", m));
+    }
+    panel.append(el("h3", "grow-subhead__title", "Not set up yet"), missing);
+    const row = el("div", "grow-runs__start");
+    const start = button("Start a run", "btn btn--primary btn--sm");
+    start.disabled = true;
+    const why = el("p", "grow-runs__why", "Training isn't set up on this machine yet, so there's nothing to start. When it is, a run will start here, show its progress, and end with a new version in the scoreboard below.");
+    why.id = "grow-runs-why";
+    start.setAttribute("aria-describedby", why.id);
+    row.append(start, why);
+    panel.append(row, el("p", "grow-empty", "No runs yet."));
+    runsSlot.replaceChildren(panel);
+  }
+
+  /* ---------- Steps 8 and 9: scoreboard and versions ---------- */
+
+  async function loadVersions(): Promise<void> {
+    try {
+      const [models, imported] = await Promise.all([fetchModels().catch(() => null), fetchImported()]);
+      versions = { shipped: models?.model ?? null, imported: imported.models };
+    } catch (err) {
+      versions = err as Error;
+    }
+    renderVersions();
+    updateLoop();
+  }
+
+  function renderVersions(): void {
+    const panel = panelShell(
+      "Scoreboard & versions",
+      "Every version of Krull on this machine. A new one from a training run would land here with its scores next to the others, and you decide whether it stays. Switching back is always one click, because the old versions stay on disk.",
+    );
+    panel.id = "grow-versions";
+    versionsSlot.replaceChildren(panel);
+    if (versions === null) {
+      panel.append(el("p", "grow-empty", "Loading…"));
+      return;
+    }
+    if (versions instanceof Error) {
+      panel.append(el("p", "form-status", `Couldn't list the versions: ${versions.message}`));
+      return;
+    }
+    const v = versions;
+    const table = document.createElement("table");
+    table.className = "grow-restore__table grow-versions__table";
+    const head = document.createElement("tr");
+    for (const h of ["Version", "Kind", "Size", "Score", ""]) {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = h;
+      head.append(th);
+    }
+    const thead = document.createElement("thead");
+    thead.append(head);
+    const tbody = document.createElement("tbody");
+    const row = (name: string, kind: string, size: string, active: boolean, action: HTMLElement): void => {
+      const tr = document.createElement("tr");
+      if (active) tr.className = "grow-versions__active";
+      const th = document.createElement("th");
+      th.scope = "row";
+      th.append(document.createTextNode(name));
+      if (active) th.append(" ", el("span", "grow-status grow-status--works", "running now"));
+      tr.append(th, el("td", "", kind), el("td", "", size), el("td", "grow-empty", "not scored yet"));
+      const td = document.createElement("td");
+      td.append(action);
+      tr.append(td);
+      tbody.append(tr);
+    };
+    const engines: Record<string, string> = { llamacpp: "llama.cpp", halogen: "Halogen", strata: "Strata" };
+    // /api/models describes the shipped model only while no import is active.
+    if (v.shipped && !v.shipped.imported && isInstalled(v.shipped)) {
+      row(
+        v.shipped.label,
+        `Shipped · ${engines[v.shipped.backend ?? ""] ?? "engine not set"}`,
+        v.shipped.files?.bytes ? formatBytes(v.shipped.files.bytes) : "",
+        true,
+        el("span", "grow-empty", "This is the one running."),
+      );
+    }
+    for (const m of v.imported) {
+      let action: HTMLElement;
+      if (m.active) action = el("span", "grow-empty", "This is the one running.");
+      else if (m.verdict.runnable !== "yes") action = disabledAction(`grow-use-${m.name}`, m.verdict.why);
+      else {
+        const use = button("Use this version", "btn btn--ghost btn--sm");
+        use.setAttribute("aria-label", `Use this version: ${m.name}`);
+        use.addEventListener("click", async () => {
+          use.disabled = true;
+          use.textContent = "Switching…";
+          try {
+            const r = await useImportedModel(m.name);
+            toast(r.message, r.applied ? "success" : "info", 9000);
+            window.dispatchEvent(new CustomEvent("krull:models-changed"));
+          } catch (err) {
+            toast(`Couldn't switch: ${(err as Error).message}`, "error", 8000);
+          }
+          await loadVersions();
+          void loadStorage(false);
+        });
+        action = use;
+      }
+      row(m.name, `${m.format === "hgn" ? "Halogen (.hgn)" : "GGUF"} · ${engines[m.engine] ?? m.engine}`, formatBytes(m.bytes), m.active, action);
+    }
+    if (!tbody.children.length) {
+      panel.append(el("p", "grow-empty", "No versions on disk yet. ./krull install-model downloads the shipped one."));
+      return;
+    }
+    table.append(thead, tbody);
+    const wrap = el("div", "grow-restore__scroll");
+    wrap.append(table);
+    panel.append(wrap);
+    if (v.imported.some((m) => m.active)) {
+      panel.append(
+        el("p", "grow-empty", "To go back to the shipped model, clear KRULL_ACTIVE_MODEL in .env, then run ./krull start on the host."),
+      );
+    }
+    panel.append(
+      el("p", "grow-empty", "Scores come from step 8, which isn't set up yet: each proof run against the version, plus lm-eval benchmarks."),
+    );
+  }
+
+  /** A disabled "Use this version" with its reason next to it. */
+  function disabledAction(id: string, reason: string): HTMLElement {
+    const wrap = el("div", "grow-versions__action");
+    const b = button("Use this version", "btn btn--ghost btn--sm");
+    b.disabled = true;
+    const why = el("p", "grow-versions__why", reason);
+    why.id = id.replace(/[^A-Za-z0-9_-]/g, "-");
+    b.setAttribute("aria-describedby", why.id);
+    wrap.append(b, why);
+    return wrap;
+  }
+
+  /* ---------- Storage: what's on disk for training, and deleting it ---------- */
+
+  async function loadStorage(fresh: boolean): Promise<void> {
+    if (fresh || storage instanceof Error) {
+      storage = null;
+      renderStorage();
+    }
+    try {
+      storage = await fetchGrowStorage(fresh);
+    } catch (err) {
+      storage = err as Error;
+    }
+    renderStorage();
+    updateLoop();
+  }
+
+  function renderStorage(): void {
+    const panel = panelShell(
+      "Storage",
+      "Everything Krull keeps on disk for making new versions of itself: models, downloads and work in progress. Some of it is very big. Here you can see what's taking up the space, why it's kept, and delete what you don't need.",
+    );
+    panel.id = "grow-storage";
+    storageSlot.replaceChildren(panel);
+    panel.append(
+      proseList([
+        ["Why keep downloads", "Because they may not be there later. A model can be taken off Hugging Face, and a tool's project can stop. Anything kept here, Krull can rebuild from without the internet."],
+      ]),
+    );
+    if (storage === null) {
+      panel.append(el("p", "grow-empty", "Measuring the folders… This can take a moment when they're large."));
+      return;
+    }
+    if (storage instanceof Error) {
+      panel.append(el("p", "form-status", `Couldn't measure storage: ${storage.message}`));
+      const retry = button("Try again", "btn btn--ghost btn--sm");
+      retry.addEventListener("click", () => void loadStorage(true));
+      panel.append(retry);
+      return;
+    }
+    const st = storage;
+    const summary = el("div", "grow-storage__summary");
+    const facts = el("p", "grow-storage__facts");
+    facts.append(
+      el("strong", "", formatBytes(st.total)),
+      document.createTextNode(" in these folders · "),
+      el("strong", "", formatBytes(st.free)),
+      document.createTextNode(` free on this disk · measured ${formatDate(st.measuredAt)}`),
+    );
+    const again = button("Measure again", "btn btn--ghost btn--sm");
+    again.addEventListener("click", () => void loadStorage(true));
+    summary.append(facts, again);
+    panel.append(summary);
+    for (const w of st.warnings) panel.append(el("p", "form-status", w));
+
+    const groups: Array<[GrowStorageItem["group"], string, string]> = [
+      ["models", "Models (data/models)", "No models on disk yet."],
+      ["heretic", "Heretic work (data/heretic)", "Nothing from ./krull heretic yet."],
+      ["training", "Training set (data/grow/training)", "No training examples yet."],
+    ];
+    for (const [group, title, empty] of groups) {
+      panel.append(el("h3", "grow-subhead__title", title));
+      const items = st.items.filter((i) => i.group === group);
+      if (!items.length) {
+        panel.append(el("p", "grow-empty", empty));
+        continue;
+      }
+      const list = el("ul", "grow-list");
+      for (const i of items) list.append(storageCard(i));
+      panel.append(list);
+    }
+  }
+
+  function storageCard(i: GrowStorageItem): HTMLElement {
+    const li = el("li", "grow-card grow-storage__item");
+    const top = el("div", "grow-card__top");
+    top.append(el("h4", "grow-card__title", i.label));
+    top.append(el("span", "grow-storage__size", i.bytes === null ? "size unknown" : `${i.partial ? "at least " : ""}${formatBytes(i.bytes)}`));
+    top.append(statusBadge(i.again.can ? "can download again" : "can't download again", i.again.can ? "works" : "warn"));
+    li.append(top, el("code", "pkg-row__key grow-storage__path", i.path));
+    li.append(
+      proseList([
+        ["What this is", i.what],
+        ["Why it's kept", i.why],
+        ["Download again", i.again.how],
+      ]),
+    );
+    if (i.shared > 0) {
+      li.append(el("p", "grow-empty", `${formatBytes(i.shared)} of this is shared with another folder (hard links), so deleting it alone frees less.`));
+    }
+    const row = el("div", "grow-storage__actions");
+    if (!i.deletable) {
+      const b = button("Delete", "btn btn--ghost btn--sm");
+      b.disabled = true;
+      const why = el("p", "grow-versions__why", i.keep ?? "This can't be deleted from here.");
+      why.id = `grow-keep-${i.id.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+      b.setAttribute("aria-describedby", why.id);
+      row.append(b, why);
+    } else if (confirmDelete === i.id) {
+      row.append(deleteConfirm(i));
+    } else {
+      const b = button("Delete", "btn btn--ghost btn--sm");
+      b.setAttribute("aria-label", `Delete ${i.path}`);
+      b.disabled = deleting !== null;
+      b.addEventListener("click", () => {
+        confirmDelete = i.id;
+        renderStorage();
+        document.getElementById("grow-delete-title")?.focus();
+      });
+      row.append(b);
+    }
+    li.append(row);
+    return li;
+  }
+
+  function deleteConfirm(i: GrowStorageItem): HTMLElement {
+    const box = el("div", "grow-card grow-restore grow-storage__confirm");
+    box.setAttribute("role", "group");
+    box.setAttribute("aria-labelledby", "grow-delete-title");
+    const title = el("h5", "grow-item__title", `Delete ${i.path}${i.bytes ? ` (${formatBytes(i.bytes)})` : ""}?`);
+    title.id = "grow-delete-title";
+    title.tabIndex = -1;
+    const notes = el("ul", "grow-restore__notes");
+    notes.append(
+      el("li", "", "This can't be undone. The folder and everything in it is gone for good."),
+      el("li", "", `Can it be downloaded again? ${i.again.how}`),
+    );
+    const actions = el("div", "env-form__actions");
+    const busy = deleting === i.id;
+    const yes = button(busy ? "Deleting…" : "Delete for good", "btn btn--sm grow-restore__confirm");
+    const no = button("Cancel", "btn btn--ghost btn--sm");
+    yes.disabled = no.disabled = busy;
+    no.addEventListener("click", () => {
+      confirmDelete = null;
+      renderStorage();
+    });
+    yes.addEventListener("click", async () => {
+      deleting = i.id;
+      renderStorage();
+      try {
+        const r = await deleteGrowStorageItem(i.id);
+        toast(r.removed ? `Deleted ${r.path}.` : `${r.path} was already gone.`, "success", 7000);
+        confirmDelete = null;
+      } catch (err) {
+        toast(`Nothing was deleted: ${(err as Error).message}`, "error", 9000);
+      }
+      deleting = null;
+      await loadStorage(true);
+      if (i.group === "models") void loadVersions();
+    });
+    actions.append(yes, no);
+    box.append(title, notes, actions);
+    return box;
   }
 
   async function save(theories: TheoryDraft[], paperUrl: string): Promise<boolean> {
@@ -152,6 +782,7 @@ export async function GrowPage(): Promise<HTMLElement> {
       "Paper & theories",
       "The paper is the living document behind all of this. Each theory is one claim the paper makes, something Krull can actually test against its library.",
     );
+    panel.id = "grow-theories";
 
     const paper = el("div", "grow-paper");
     const label = el("label", "env-field__label", "Paper link");
@@ -460,7 +1091,18 @@ export async function GrowPage(): Promise<HTMLElement> {
   }
 
   // The research chat floats over this page only; an Accept there reloads it.
-  root.append(GrowChat(load));
+  root.append(
+    GrowChat(load, (busy) => {
+      chatBusy = busy;
+      updateLoop();
+    }),
+  );
+  onEngine = () => {
+    // Only while this page is the one on screen.
+    if (!root.isConnected) return;
+    renderRuns();
+    updateLoop();
+  };
 
   /* ---------- Save and restore (an export zip of data/grow) ---------- */
 
@@ -649,7 +1291,14 @@ export async function GrowPage(): Promise<HTMLElement> {
   }
 
   await load();
+  void loadVersions();
+  void loadStorage(false);
   return root;
+}
+
+/** Whether the shipped model is on disk (the Settings page's model card states). */
+function isInstalled(m: ModelStatus): boolean {
+  return m.imported === true || m.state === "ready" || m.state === "loading" || m.state === "files-present" || m.state === "engine-down";
 }
 
 /* ---------- Stages (read-only in Section A) ---------- */
@@ -743,8 +1392,9 @@ function panelShell(title: string, sub: string): HTMLElement {
   return panel;
 }
 
-function statusBadge(status: string): HTMLElement {
-  return el("span", `grow-status grow-status--${status}`, status);
+/** A status pill; `tone` picks the colour when the text is not a Grow status. */
+function statusBadge(status: string, tone: string = status): HTMLElement {
+  return el("span", `grow-status grow-status--${tone}`, status);
 }
 
 /** Term and text rows ("What this is", "Why it matters", ...), shown inline; [term, text, text when empty]. */

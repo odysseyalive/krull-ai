@@ -671,7 +671,8 @@ export interface GrowPayload {
   stages: GrowStage[];
   /** sha256 of each file the state was read from; sent back on save. */
   versions: Record<string, string | null>;
-  activity: { state: "idle" | "running"; message: string };
+  /** What Krull is doing; `step` (1-9) names the loop step it is on, when it is on one. */
+  activity: { state: "idle" | "running"; message: string; step?: number };
   /** False until data/grow is a git repo; the page then calls initGrow(). */
   repo: boolean;
 }
@@ -744,6 +745,95 @@ export async function fetchGrowHistory(): Promise<GrowCommit[]> {
   const res = await fetch("/api/grow/history");
   if (!res.ok) throw new Error(await errorText(res));
   return ((await res.json()) as { commits: GrowCommit[] }).commits;
+}
+
+/* ---------- Grow training set and storage (server/lib/grow.ts, growStorage.ts) ---------- */
+
+export type GrowTrainingStatus = "waiting" | "approved" | "used";
+export interface GrowTrainingExample {
+  id: string;
+  messages: Array<{ role: "user" | "assistant"; content: string }>;
+  source: { kind: "theory" | "proof"; id: string; title: string };
+  author: GrowAuthor;
+  added: string;
+  status: GrowTrainingStatus;
+}
+export interface GrowTrainingSet {
+  counts: Record<GrowTrainingStatus, number>;
+  /** Waiting and approved examples, newest first (the server caps each list). */
+  examples: GrowTrainingExample[];
+  unreadable: number;
+}
+
+export async function fetchGrowTraining(): Promise<GrowTrainingSet> {
+  const res = await fetch("/api/grow/training");
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as GrowTrainingSet;
+}
+
+/** Add one example to training/waiting.jsonl. One commit. */
+export async function addGrowTrainingExample(body: {
+  author: GrowAuthor;
+  question: string;
+  answer: string;
+  source: { kind: "theory" | "proof"; id: string };
+}): Promise<GrowSaveResult & { id: string }> {
+  const res = await fetch("/api/grow/training", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (res.status === 409) throw new GrowConflict(await errorText(res));
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as GrowSaveResult & { id: string };
+}
+
+/** Approve (move to approved.jsonl) or discard one waiting example. One commit. */
+export async function moveGrowTrainingExample(id: string, action: "approve" | "discard"): Promise<GrowSaveResult> {
+  const res = await fetch(`/api/grow/training/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ author: "user", action }),
+  });
+  if (res.status === 409) throw new GrowConflict(await errorText(res));
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as GrowSaveResult;
+}
+
+export interface GrowStorageItem {
+  id: string;
+  group: "models" | "heretic" | "training";
+  label: string;
+  path: string;
+  what: string;
+  why: string;
+  bytes: number | null;
+  shared: number;
+  partial?: boolean;
+  again: { can: boolean; how: string };
+  deletable: boolean;
+  keep?: string;
+}
+export interface GrowStorage {
+  items: GrowStorageItem[];
+  total: number;
+  free: number;
+  measuredAt: string;
+  warnings: string[];
+}
+
+/** Every training-related folder with its size; `fresh` measures again instead of using the last walk. */
+export async function fetchGrowStorage(fresh = false): Promise<GrowStorage> {
+  const res = await fetch(`/api/grow/storage${fresh ? "?fresh=1" : ""}`);
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as GrowStorage;
+}
+
+/** Delete one listed folder by its id (never a path). */
+export async function deleteGrowStorageItem(id: string): Promise<{ ok: true; removed: boolean; path: string }> {
+  const res = await fetch(`/api/grow/storage/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as { ok: true; removed: boolean; path: string };
 }
 
 /* ---------- Grow export and restore (server/lib/growBackup.ts) ---------- */

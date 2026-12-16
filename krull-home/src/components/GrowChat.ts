@@ -2,6 +2,7 @@ import "../styles/growChat.css";
 import { toast } from "./Toast";
 import {
   GrowConflict,
+  addGrowTrainingExample,
   fetchGrow,
   saveGrowProject,
   saveGrowProof,
@@ -15,7 +16,8 @@ import {
  * /api/grow/chat (server/lib/growChat.ts), which streams the reply with
  * the sources it found and any additions it proposes. A proposal is a card:
  * nothing is written until the user presses Accept, which calls the same
- * PUT /api/grow/* routes the page's own forms use (committed as Krull).
+ * PUT /api/grow/* routes the page's own forms use (committed as Krull). A
+ * proposed training example goes to PUT /api/grow/training, as waiting.
  *
  * The conversation lasts for the browser tab: it survives leaving the page
  * and coming back, and a reload (sessionStorage), but is not kept on disk.
@@ -47,7 +49,14 @@ type Proposal =
       sources: string[];
     }
   | { id: string; kind: "sources"; proof: string; proofTitle: string; sources: string[] }
-  | { id: string; kind: "step"; stage?: string; stageTitle: string; title: string; what: string; why: string };
+  | { id: string; kind: "step"; stage?: string; stageTitle: string; title: string; what: string; why: string }
+  | {
+      id: string;
+      kind: "training";
+      question: string;
+      answer: string;
+      source: { kind: "theory" | "proof"; id: string; title: string };
+    };
 
 type ChatEvent =
   | { type: "text"; delta: string }
@@ -76,6 +85,13 @@ const SEND_CHARS = 8000;
 
 let conversation: Message[] = loadConversation();
 let open = false;
+/** Opens the panel of the chat on the page now (the page's "Ask Krull" buttons). */
+let opener: (() => void) | null = null;
+
+/** Open the research chat, when the Autopoiesis page has one. */
+export function openGrowChat(): void {
+  opener?.();
+}
 
 function loadConversation(): Message[] {
   try {
@@ -188,8 +204,17 @@ async function saveGrowStages(body: StagesBody): Promise<GrowSaveResult> {
  * to what is there now, so an edit made since the reply arrived is kept.
  */
 async function acceptProposal(p: Proposal): Promise<GrowSaveResult> {
-  const d: GrowPayload = await fetchGrow();
   const author: GrowAuthor = "krull";
+  // The server checks the theory or proof is still there, under its write lock.
+  if (p.kind === "training") {
+    return addGrowTrainingExample({
+      author,
+      question: p.question,
+      answer: p.answer,
+      source: { kind: p.source.kind, id: p.source.id },
+    });
+  }
+  const d: GrowPayload = await fetchGrow();
   if (p.kind === "theory") {
     return saveGrowProject({
       author,
@@ -246,8 +271,12 @@ async function acceptProposal(p: Proposal): Promise<GrowSaveResult> {
 
 /* ---------- The panel ---------- */
 
-/** The floating button and panel. `onSaved` reloads the page after an Accept. */
-export function GrowChat(onSaved: () => Promise<void>): HTMLElement {
+/**
+ * The floating button and panel. `onSaved` reloads the page after an
+ * Accept; `onBusy` hears when a reply starts and ends (the loop diagram
+ * lights step 1 meanwhile).
+ */
+export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) => void): HTMLElement {
   const root = el("div", "grow-chat");
 
   const fab = button("Ask Krull", "grow-chat__fab");
@@ -315,9 +344,14 @@ export function GrowChat(onSaved: () => Promise<void>): HTMLElement {
     send.classList.toggle("btn--primary", !busy);
     send.classList.toggle("btn--ghost", !!busy);
     reset.disabled = !!busy;
+    onBusy?.(!!busy);
   }
 
   fab.addEventListener("click", () => setOpen(!open));
+  opener = () => {
+    if (!open) setOpen(true);
+    else input.focus();
+  };
   close.addEventListener("click", () => setOpen(false));
   panel.addEventListener("keydown", (e) => {
     if (e.key === "Escape") setOpen(false);
@@ -399,9 +433,9 @@ export function GrowChat(onSaved: () => Promise<void>): HTMLElement {
       );
       const ideas = el("ul", "grow-chat__ideas");
       for (const idea of [
+        "How do you work? Explain it with your own layers and experts.",
         "Summarise the theories and what still needs a proof.",
-        "Search the Library for evidence on one of these claims.",
-        "What should the next proof test?",
+        "What would you need to learn a new skill from these proofs?",
       ]) {
         const b = button(idea, "grow-chat__idea");
         b.addEventListener("click", () => {
@@ -488,12 +522,20 @@ export function GrowChat(onSaved: () => Promise<void>): HTMLElement {
       proof: `Proposed proof · ${p.kind === "proof" ? p.theoryTitle : ""}`,
       sources: `Proposed sources · ${p.kind === "sources" ? p.proofTitle : ""}`,
       step: `Proposed next step · ${p.kind === "step" ? (p.stage ? p.stageTitle : `new stage: ${p.stageTitle}`) : ""}`,
+      training: `Proposed training example · from ${p.kind === "training" ? p.source.title : ""}`,
     }[p.kind];
     card.append(el("p", "grow-chat__card-label", label));
-    if (p.kind !== "sources") card.append(el("h3", "grow-chat__card-title", p.title));
+    if (p.kind !== "sources" && p.kind !== "training") card.append(el("h3", "grow-chat__card-title", p.title));
     const rows: Array<[string, string]> = [];
     if (p.kind === "proof") rows.push(["Claim", p.claim]);
-    if (p.kind !== "sources") rows.push(["What this is", p.what], ["Why it matters", p.why]);
+    if (p.kind === "training") {
+      rows.push(
+        ["Question", p.question],
+        ["Answer", p.answer],
+        ["Why it matters", "Accepting adds it to the training set as waiting. You approve it there before any training run can use it, and it changes Krull's weights only after a run."],
+      );
+    }
+    if (p.kind !== "sources" && p.kind !== "training") rows.push(["What this is", p.what], ["Why it matters", p.why]);
     if (p.kind === "proof") {
       rows.push(["How it is checked", p.check]);
       if (p.requires.length) rows.push(["Library needed", p.requires.join(", ")]);

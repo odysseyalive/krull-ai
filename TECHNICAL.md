@@ -29,6 +29,7 @@ This document holds the deep technical material that used to live in `README.md`
   - [Environment configuration](#environment-configuration)
   - [Feature compatibility matrix](#feature-compatibility-matrix)
 - [Architecture](#architecture)
+  - [The Autopoiesis page](#the-autopoiesis-page)
 - [Filters](#filters)
 - [Data and persistence](#data-and-persistence)
 - [GPU](#gpu)
@@ -554,6 +555,18 @@ Two paths to the same brain. The browser talks to Open WebUI directly, and Open 
 
 Krull Home (`http://localhost:8000`) is a separate front door that doesn't sit in the request path of the AI traffic — it's a pure portal + admin UI. It talks to the Docker socket to report container health and to restart `krull-kiwix` and `krull-tileserver` after library installs/deletes.
 
+### The Autopoiesis page
+
+`http://localhost:8000/autopoiesis` (`src/pages/grow.ts`, `server/routes/grow.ts`) is where Krull works toward improving itself, with the user deciding each step. It opens with the loop (`src/components/GrowLoop.ts`): nine steps, from asking and gathering sources through theories and proofs, a training set, unloading the engine, a LoRA run, merge and `halogen quant`, scoring, and the user's keep-or-roll-back. Each step says whether it works today, partly, or is not set up yet; 6 to 8 (training, merge, scoring) are not set up, and nothing of training has run on this machine. The plan is the standard LoRA recipe on BF16 weights (PEFT and TRL on PyTorch ROCm) with the engine unloaded, not QLoRA. Step 5 follows the top bar's Engine switch through its `krull:engine` window event, and shows "unknown" until one arrives. One panel per step follows, in loop order:
+
+- **Paper & theories, Stages, Changes, Save and restore:** the Grow documents in `data/grow`, a git repository of its own, read and written only as the repo owner (`server/lib/grow.ts`).
+- **Training set:** `data/grow/training/waiting.jsonl`, `approved.jsonl` and `used.jsonl`, one example per line (`id`, `messages` with the question and answer, `source` theory or proof, `author`, `added`); the file is the status. `GET /api/grow/training`; `PUT /api/grow/training` adds one as waiting; `PUT /api/grow/training/:id` `{action: approve|discard}`. Each write is one commit, like every other Grow write. A file over 1 MB is refused by the reader.
+- **Training runs:** the plan and what is missing, with a disabled "Start a run". No API.
+- **Scoreboard & versions:** `/api/models` and `/api/models/imported`, with "Use this version" calling the Settings page's switch (`/api/models/imported/:name/use`). Scores are "not scored yet".
+- **Storage** (`server/lib/growStorage.ts`): every training-related folder with its size, why it is kept, and whether it can be downloaded again: `data/models/<name>/`, `data/heretic/work/src/<repo@rev>/`, `work/<name>-bf16/`, `runs/<name>/`, `halogen-models/`, `calibration/<name>/`, `cache/`, and `data/grow/training/` (listed, never deleted here). `GET /api/grow/storage` walks them with `lstat` as the repo owner, never following a symlink, counts each hard-linked file once in the total, and reuses the walk for two minutes (`?fresh=1` measures again); free space is `statfs`. `DELETE /api/grow/storage/:id` takes an id from the listing, never a path: a fresh listing is made and must hold the id, the folder's place comes from it, and it is refused for the model `.env` names (active import, the engine's file, the shipped model of the current backend), a model a running `krull-llm` or `krull-halogen` has loaded, any `data/heretic` folder while a `heretic`, `heretic-gpu` or `halogen-quant` container runs, and whenever Docker cannot be asked. The owner child walks from `data/` refusing a symlink on the way or as the folder, checks the parent's realpath, and removes it with `fs.rmSync`, which unlinks links inside and never follows them. One delete at a time; the page confirms in place.
+
+The floating research chat (`src/components/GrowChat.ts`, `server/lib/growChat.ts`) speaks as the model itself: Krull, which wants to improve and can only do so locally, through the user. Its system prompt carries the model's own shape, read as the repo owner from `data/models/<KRULL_ACTIVE_MODEL>/config.json` (`text_config`: layers, experts and experts per token, layer types, `max_position_embeddings`) with the context from `KRULL_CONTEXT`, and the loop with what works today. Knowledge goes in the Library (usable at once), skills in training examples (weights, after a run). Its tools are read-only or propose-only; `propose_training_example` (question, answer, the theory or proof it comes from) shows a card whose Accept adds the example as waiting.
+
 ---
 
 ## Filters
@@ -596,6 +609,7 @@ Everything lives in local directories. Not Docker volumes. Not ephemeral storage
 | Directory | What's there |
 |---|---|
 | `data/models/` | Qwen4 GGUF files for the llama.cpp engine and the published Halogen pack (`halogen-qwen4-35b-a3b-ht4/`), both from `./krull install-model`, and imported models, one folder each with a `krull-model.json`. Mounted read-only into `krull-llm`; `krull-halogen` mounts only the folder `KRULL_HALOGEN_DIR` names (the pack's or the active import's), read-only |
+| `data/grow/` | The Autopoiesis page's documents and training set (`training/*.jsonl`), a git repository of its own that the krull-ai repo ignores. Save and restore it from the page |
 | `data/strata/` | Strata's data directory (`strata launch --data-dir`) |
 | `data/heretic/` | `./krull heretic` work: downloaded BF16 sources and Heretic results (`work/`), Heretic checkpoints (`runs/`), the published Halogen pack `halogen quant` needs (`halogen-models/`), calibration copies, caches. Intermediates only; finished models go to `data/models/<name>/`. `./krull heretic clean` deletes them on request |
 | `data/ollama/` | Legacy: models from the old Ollama setup. No longer used, never touched |

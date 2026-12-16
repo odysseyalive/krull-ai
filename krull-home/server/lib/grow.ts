@@ -9,6 +9,7 @@
  *   docs/stages/<id>.md          "## What" and "## Why" for one stage
  *   docs/stages/<id>/<item>.md   "## What" and "## Why" for one stage item
  *   docs/discoveries/            empty for now
+ *   training/<status>.jsonl      training examples: waiting, approved, used
  *
  * Everything is read fresh from disk on every call, so edits made directly
  * on disk show up. Each API write is one commit of only the paths it wrote,
@@ -1039,6 +1040,12 @@ all edit these files, and every change is a commit.
   fit in an eighth of the smallest context Krull supports (4096 tokens);
   the page flags a bigger one with "split this proof".
 - \`docs/discoveries/\`: empty for now.
+- \`training/waiting.jsonl\`, \`training/approved.jsonl\` and
+  \`training/used.jsonl\`: training examples, one JSON object per line
+  with \`id\`, \`messages\` (a user question and the assistant's answer),
+  \`source\` (the theory or proof it comes from), \`author\` and \`added\`.
+  The file is the status: an example waits until you approve it, and moves
+  to \`used\` once a training run has taken it.
 
 Statuses are \`proposed\`, \`testing\`, \`supported\` or \`refuted\`.
 
@@ -1192,7 +1199,10 @@ async function commitWrites(
   subject: string,
 ): Promise<CommitResult> {
   // The route refuses these with a 400; checked again so no caller can widen it.
-  if (!Object.keys(base).every(isDocPath)) throw new Error("base names a path that is not a Grow document");
+  // Training files are named only by this module, never by a client's base.
+  if (!Object.keys(base).every((rel) => isDocPath(rel) || isTrainingPath(rel))) {
+    throw new Error("base names a path that is not a Grow document");
+  }
   const rels = [...new Set([...Object.keys(base), ...plan.map((p) => p.rel)])];
   const disk = (await snapshot(rels, "none", "hash")).files;
   const current = (rel: string): string | null => disk[rel]?.hash ?? null;
@@ -1432,4 +1442,185 @@ export async function readHistory(limit = 30): Promise<HistoryEntry[]> {
       const [hash, author, date, subject] = head.split("\x1f");
       return { hash, author, date, subject, files: rest.map((l) => l.trim()).filter(Boolean) };
     });
+}
+
+/* ---------- Training set: training/<status>.jsonl ---------- */
+
+/**
+ * Where an example is: waiting for the user, approved for the next run, or
+ * used by one. The file is the status, so moving an example is one commit
+ * of two files and nothing else has to agree with it.
+ */
+export const TRAINING_STATUSES = ["waiting", "approved", "used"] as const;
+export type TrainingStatus = (typeof TRAINING_STATUSES)[number];
+
+export function trainingFile(status: TrainingStatus): string {
+  return `training/${status}.jsonl`;
+}
+
+export function isTrainingPath(rel: string): boolean {
+  return TRAINING_STATUSES.some((s) => trainingFile(s) === rel);
+}
+
+/** One line of a training file. `messages` is the shape PEFT and TRL read. */
+export interface TrainingExample {
+  id: string;
+  messages: Array<{ role: "user" | "assistant"; content: string }>;
+  /** The theory or proof the example comes from, as it was titled when added. */
+  source: { kind: "theory" | "proof"; id: string; title: string };
+  author: GrowAuthor;
+  added: string;
+}
+
+export interface TrainingSet {
+  counts: Record<TrainingStatus, number>;
+  /** Waiting and approved examples, newest first, at most TRAINING_LIST_MAX of each. */
+  examples: Array<TrainingExample & { status: TrainingStatus }>;
+  /** Lines that are not an example (edited by hand, say). They are kept as they are. */
+  unreadable: number;
+}
+
+const TRAINING_LIST_MAX = 50;
+
+/** One line as an example, or null. Pure, so a hand-edited line never breaks the page. */
+export function parseTrainingLine(line: string): TrainingExample | null {
+  let v: unknown;
+  try {
+    v = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  const r = (v ?? {}) as Record<string, unknown>;
+  if (typeof r.id !== "string" || !ID_RE.test(r.id)) return null;
+  const messages = list(r.messages).filter(
+    (m): m is { role: "user" | "assistant"; content: string } =>
+      !!m && typeof m === "object" &&
+      ((m as { role?: unknown }).role === "user" || (m as { role?: unknown }).role === "assistant") &&
+      typeof (m as { content?: unknown }).content === "string",
+  );
+  if (!messages.length) return null;
+  const src = (r.source ?? {}) as Record<string, unknown>;
+  return {
+    id: r.id,
+    messages,
+    source: { kind: src.kind === "theory" ? "theory" : "proof", id: str(src.id), title: str(src.title) },
+    author: r.author === "user" ? "user" : "krull",
+    added: str(r.added),
+  };
+}
+
+function lines(text: string | null | undefined): string[] {
+  return (text ?? "").split(/\r?\n/).filter((l) => l.trim());
+}
+
+/** The three files' lines and hashes, read in one child. */
+async function readTrainingFiles(): Promise<{
+  lines: Record<TrainingStatus, string[]>;
+  base: Record<string, string | null>;
+}> {
+  const files = (await snapshot(TRAINING_STATUSES.map(trainingFile))).files;
+  const out = { lines: {} as Record<TrainingStatus, string[]>, base: {} as Record<string, string | null> };
+  for (const s of TRAINING_STATUSES) {
+    const f = files[trainingFile(s)];
+    out.lines[s] = lines(f?.text);
+    out.base[trainingFile(s)] = f?.hash ?? null;
+  }
+  return out;
+}
+
+/** Read-only: no repo or no training folder yet is an empty set. */
+export async function readTraining(): Promise<TrainingSet> {
+  const { lines: byStatus } = await readTrainingFiles();
+  const set: TrainingSet = { counts: { waiting: 0, approved: 0, used: 0 }, examples: [], unreadable: 0 };
+  for (const s of TRAINING_STATUSES) {
+    const parsed = byStatus[s].map(parseTrainingLine);
+    set.unreadable += parsed.filter((e) => !e).length;
+    const good = parsed.filter((e): e is TrainingExample => !!e);
+    set.counts[s] = good.length;
+    if (s !== "used") {
+      set.examples.push(...good.slice(-TRAINING_LIST_MAX).reverse().map((e) => ({ ...e, status: s })));
+    }
+  }
+  return set;
+}
+
+function joinLines(ls: string[]): string {
+  return ls.length ? `${ls.join("\n")}\n` : "";
+}
+
+function shortSubject(prefix: string, text: string): string {
+  const one = text.replace(/\s+/g, " ").trim();
+  const room = 72 - prefix.length;
+  return prefix + (one.length > room ? `${one.slice(0, room - 3)}...` : one);
+}
+
+export interface TrainingInput {
+  question: string;
+  answer: string;
+  source: { kind: "theory" | "proof"; id: string };
+}
+
+/**
+ * Append one example to training/waiting.jsonl, one commit. The source must
+ * name a theory or proof grow.json lists now; its title is stored with it.
+ */
+export function addTrainingExample(author: GrowAuthor, input: TrainingInput): Promise<CommitResult & { id: string }> {
+  return withLock(async () => {
+    await initRepo();
+    await assertSafeRepo(); // before any file is written, not only before git runs
+    const file = parseGrowJson((await readTexts([GROW_JSON]))[GROW_JSON]);
+    let title: string | undefined;
+    if (input.source.kind === "theory") {
+      title = file.theories.find((t) => t.id === input.source.id)?.title;
+    } else if (file.theories.some((t) => t.proofs.includes(input.source.id))) {
+      title = parseProof((await readTexts([proofDoc(input.source.id)]))[proofDoc(input.source.id)]).title || input.source.id;
+    }
+    if (title === undefined) throw new GrowInputError(`there is no ${input.source.kind} with id ${input.source.id}`);
+    const id = newProofId();
+    const example: TrainingExample = {
+      id,
+      messages: [
+        { role: "user", content: input.question },
+        { role: "assistant", content: input.answer },
+      ],
+      source: { ...input.source, title },
+      author,
+      added: new Date().toISOString(),
+    };
+    const { lines: byStatus, base } = await readTrainingFiles();
+    const rel = trainingFile("waiting");
+    const plan: Planned[] = [{ rel, text: joinLines([...byStatus.waiting, JSON.stringify(example)]) }];
+    const result = await commitWrites(author, { [rel]: base[rel] }, plan, shortSubject("Add training example: ", input.question));
+    return { ...result, id };
+  });
+}
+
+/**
+ * Approve a waiting example (it moves to approved.jsonl) or discard it (it
+ * leaves waiting.jsonl; the history keeps it). One commit. Other lines,
+ * unreadable ones included, are kept exactly as they were.
+ */
+export function moveTrainingExample(
+  author: GrowAuthor,
+  id: string,
+  action: "approve" | "discard",
+): Promise<CommitResult> {
+  return withLock(async () => {
+    await assertSafeRepo();
+    const { lines: byStatus, base } = await readTrainingFiles();
+    const at = byStatus.waiting.findIndex((l) => parseTrainingLine(l)?.id === id);
+    if (at < 0) throw new GrowInputError(`there is no waiting training example with id ${id}`);
+    const line = byStatus.waiting[at];
+    const question = parseTrainingLine(line)?.messages.find((m) => m.role === "user")?.content ?? id;
+    const waiting = trainingFile("waiting");
+    const approved = trainingFile("approved");
+    const plan: Planned[] = [{ rel: waiting, text: joinLines(byStatus.waiting.filter((_, k) => k !== at)) }];
+    const used: Record<string, string | null> = { [waiting]: base[waiting] };
+    if (action === "approve") {
+      plan.push({ rel: approved, text: joinLines([...byStatus.approved, line]) });
+      used[approved] = base[approved];
+    }
+    const subject = shortSubject(action === "approve" ? "Approve training example: " : "Discard training example: ", question);
+    return commitWrites(author, used, plan, subject);
+  });
 }
