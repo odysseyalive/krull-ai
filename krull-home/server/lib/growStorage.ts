@@ -210,9 +210,15 @@ function main(op) {
     if (!st || (!st.isDirectory() && !st.isSymbolicLink())) continue;
     const m = st.isDirectory() && !st.isSymbolicLink() ? json(path.join(dataReal, "models", e, "krull-model.json")) : null;
     const h = m && m.heretic && typeof m.heretic === "object" ? m.heretic : null;
+    // An imported model's README often names its Hugging Face repo in its own
+    // download command ("hf download org/name ..."); that is where to get it again.
+    // (No backslashes in this regex: the worker is a template string.)
+    const readme = m ? readSmall(path.join(dataReal, "models", e, "README.md"), 256 << 10) : null;
+    const dl = readme && /(?:^|[^A-Za-z0-9_-])(?:hf|huggingface-cli) download[ \t]+([A-Za-z0-9][A-Za-z0-9._-]*[/][A-Za-z0-9][A-Za-z0-9._-]*)/m.exec(readme);
     add("model", "models", e, { manifest: m ? {
       format: String(m.format || ""), engine: String(m.engine || ""), source: String(m.source || ""),
       heretic: h && h.source && typeof h.source === "object" ? { repo: String(h.source.repo || ""), revision: String(h.source.revision || ""), method: String(h.method || "") } : null,
+      hfRepo: dl ? dl[1] : "",
     } : null });
   }
   for (const e of names("heretic/work/src")) add("heretic-src", "heretic/work/src", e);
@@ -260,6 +266,8 @@ interface Found {
     engine: string;
     source: string;
     heretic: { repo: string; revision: string; method: string } | null;
+    /** The Hugging Face repo the model's README downloads it from, or "". */
+    hfRepo?: string;
   } | null;
   provenance?: { repo: string; revision: string; method: string } | null;
 }
@@ -365,6 +373,8 @@ function describe(f: Found, use: InUse): StorageItem {
         again = m.heretic?.repo
           ? { can: false, how: `No. It was made here. It can be made again with ./krull heretic from ${m.heretic.repo}${m.heretic.revision ? `@${m.heretic.revision.slice(0, 12)}` : ""}, which takes hours and needs that download to still exist.` }
           : { can: false, how: "No. It was made here, and its recipe doesn't name a downloadable source." };
+      } else if (m?.hfRepo && /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(m.hfRepo)) {
+        again = { can: true, how: `Yes, from Hugging Face (${m.hfRepo}, named in the model's README), while that repository is still published. Download it to a folder, then import it again on the Settings page.` };
       } else if (m) {
         again = { can: false, how: "No. It was imported from a folder, so Krull doesn't know where to download it. Keep a copy somewhere else if you may want it back." };
       } else {
