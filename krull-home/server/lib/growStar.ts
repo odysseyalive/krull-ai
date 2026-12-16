@@ -19,12 +19,17 @@
  * waiting in training/preferences-waiting.jsonl for the user to approve.
  * Only a clear "fail" counts as rejected, never "unclear" or an error.
  *
+ * Nothing is added twice: an answer whose (proof, normalised answer) is
+ * already a waiting or approved example is skipped, and so is a pair whose
+ * (proof, normalised chosen, normalised rejected) is already a waiting or
+ * approved pair. Running self-training again only adds what is new.
+ *
  * One job at a time, in the background, cancellable, and never while
  * scoring runs (they share the engine slot in growScore.ts). Each proof's
  * passing answers are one commit, so a cancel keeps what was already saved.
  */
 import { readEngineConfig } from "./models.js";
-import { GrowInputError, addPreferences, addTrainingExamples, type Proof } from "./grow.js";
+import { GrowInputError, addPreferences, addTrainingExamples, readAllPreferencePairs, readOpenExamples, type Proof } from "./grow.js";
 import {
   ANSWER_TOKENS,
   ScoreError,
@@ -59,6 +64,8 @@ export interface StarProof {
   passed: number;
   /** Passing answers added to waiting.jsonl (identical answers are kept once). */
   saved: number;
+  /** Passing answers left out because the same answer to this proof is already waiting or approved. */
+  known?: number;
   /** A pass-and-fail preference pair was added (pairs on, and both happened). */
   pair: boolean;
   errors: number;
@@ -99,6 +106,26 @@ function clean(answer: string): string {
   return answer.replace(/\s+$/g, "").slice(0, CAP.answer);
 }
 
+/** Two answers that differ only in case or spacing are the same answer. */
+function norm(answer: string): string {
+  return answer.toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+/** The keys of what is already waiting or approved, so a rerun adds only new answers and pairs. */
+async function knownKeys(): Promise<{ examples: Set<string>; pairs: Set<string> }> {
+  const examples = new Set<string>();
+  for (const e of await readOpenExamples()) {
+    if (e.source.kind !== "proof") continue;
+    const a = e.messages.find((m) => m.role === "assistant")?.content;
+    if (a !== undefined) examples.add(`${e.source.id}\0${norm(a)}`);
+  }
+  const pairs = new Set<string>();
+  for (const p of await readAllPreferencePairs()) {
+    if (p.source.kind === "proof") pairs.add(`${p.source.id}\0${norm(p.chosen)}\0${norm(p.rejected)}`);
+  }
+  return { examples, pairs };
+}
+
 export async function startStar(input: StarInput): Promise<StarJob> {
   const k = input.k ?? 4;
   const temperature = input.temperature ?? 0.7;
@@ -125,6 +152,7 @@ export async function startStar(input: StarInput): Promise<StarJob> {
   job = { state: "running", k, temperature, done: 0, total: proofs.length, startedAt: new Date().toISOString(), proofs: [], saved: 0, pairs: 0, model: eng.model };
   void (async () => {
     try {
+      const known = await knownKeys();
       for (const p of proofs) {
         const { method } = methodOf(p);
         const row: StarProof = { id: p.id, title: p.title || p.id, method, tries: 0, passed: 0, saved: 0, pair: false, errors: 0 };
@@ -138,44 +166,53 @@ export async function startStar(input: StarInput): Promise<StarJob> {
             const answer = await complete(eng, answerMessages(p), ANSWER_TOKENS, signal, temperature);
             if (!answer.trim()) continue;
             const g = await gradeAnswer(eng, p, answer, signal);
-            if (g.verdict === "fail" && !fails.includes(clean(answer))) fails.push(clean(answer));
+            const a = clean(answer);
+            if (g.verdict === "fail" && !fails.some((f) => norm(f) === norm(a))) fails.push(a);
             if (g.verdict !== "pass") continue;
             row.passed++;
-            const a = clean(answer);
-            if (!passes.includes(a)) passes.push(a);
+            if (!passes.some((x) => norm(x) === norm(a))) passes.push(a);
           } catch (err) {
             if (signal.aborted) throw err;
             row.errors++;
           }
         }
-        if (passes.length) {
-          const question = starQuestion(p);
+        const question = starQuestion(p);
+        const fresh = passes.filter((a) => !known.examples.has(`${p.id}\0${norm(a)}`));
+        row.known = passes.length - fresh.length;
+        if (fresh.length) {
           await addTrainingExamples(
             "krull",
             { kind: "proof", id: p.id },
-            passes.map((answer) => ({ question, answer })),
+            fresh.map((answer) => ({ question, answer })),
             eng.model,
             { method: "star", grade: method === "exact" ? "exact" : "self" },
           );
-          row.saved = passes.length;
-          job = { ...job, saved: job.saved + passes.length };
-          if (wantPairs && fails.length) {
-            await addPreferences(
-              "krull",
-              "waiting",
-              [{
-                prompt: [{ role: "user", content: question }],
-                chosen: passes[0],
-                rejected: fails[0],
-                source: { kind: "proof", id: p.id },
-                method: "star",
-                grade: method === "exact" ? "exact" : "self",
-              }],
-              eng.model,
-            );
-            row.pair = true;
-            job = { ...job, pairs: job.pairs + 1 };
-          }
+          for (const a of fresh) known.examples.add(`${p.id}\0${norm(a)}`);
+          row.saved = fresh.length;
+          job = { ...job, saved: job.saved + fresh.length };
+        }
+        // The first pass-and-fail combination not already waiting or approved.
+        const pairKey = (c: string, r: string): string => `${p.id}\0${norm(c)}\0${norm(r)}`;
+        const pick = wantPairs
+          ? passes.flatMap((c) => fails.map((r) => [c, r] as const)).find(([c, r]) => !known.pairs.has(pairKey(c, r)))
+          : undefined;
+        if (pick) {
+          await addPreferences(
+            "krull",
+            "waiting",
+            [{
+              prompt: [{ role: "user", content: question }],
+              chosen: pick[0],
+              rejected: pick[1],
+              source: { kind: "proof", id: p.id },
+              method: "star",
+              grade: method === "exact" ? "exact" : "self",
+            }],
+            eng.model,
+          );
+          known.pairs.add(pairKey(pick[0], pick[1]));
+          row.pair = true;
+          job = { ...job, pairs: job.pairs + 1 };
         }
         job = { ...job, done: job.done + 1 };
       }

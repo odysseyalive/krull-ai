@@ -1955,6 +1955,12 @@ export async function readApprovedExamples(): Promise<TrainingExample[]> {
   return byStatus.approved.map(parseTrainingLine).filter((e): e is TrainingExample => !!e);
 }
 
+/** Every waiting and approved example, in file order. Self-training (growStar.ts) skips answers already here. */
+export async function readOpenExamples(): Promise<TrainingExample[]> {
+  const { lines: byStatus } = await readTrainingFiles();
+  return [...byStatus.waiting, ...byStatus.approved].map(parseTrainingLine).filter((e): e is TrainingExample => !!e);
+}
+
 /* ---------- Preference pairs: training/preferences*.jsonl (DPO) ---------- */
 
 /**
@@ -2056,6 +2062,12 @@ export async function readPreferences(): Promise<PreferenceSet> {
     set.pairs.push(...good.slice(-TRAINING_LIST_MAX).reverse().map((p) => ({ ...p, status: s })));
   }
   return set;
+}
+
+/** Every waiting and approved pair, in file order. Self-training (growStar.ts) skips pairs already here. */
+export async function readAllPreferencePairs(): Promise<PreferencePair[]> {
+  const { lines: byStatus } = await readPreferenceFiles();
+  return [...byStatus.waiting, ...byStatus.approved].map(parsePreferenceLine).filter((p): p is PreferencePair => !!p);
 }
 
 export type PreferenceInput = Omit<PreferencePair, "id" | "added" | "model" | "author" | "source"> & {
