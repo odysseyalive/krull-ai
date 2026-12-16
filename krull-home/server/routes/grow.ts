@@ -55,9 +55,9 @@ const MAX = {
 /** A library package name, as `requires` lists it (e.g. wikipedia_en_all_maxi). */
 const PACKAGE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 
-class BadInput extends Error {}
+export class BadInput extends Error {}
 
-function text(v: unknown, field: string, max: number, required = false): string {
+export function text(v: unknown, field: string, max: number, required = false): string {
   if (v === undefined || v === null) {
     if (required) throw new BadInput(`${field} is required`);
     return "";
@@ -70,20 +70,20 @@ function text(v: unknown, field: string, max: number, required = false): string 
 }
 
 /** text(), for a value that lands on one line (a title, a front-matter value). */
-function line(v: unknown, field: string, max: number, required = false): string {
+export function line(v: unknown, field: string, max: number, required = false): string {
   const s = text(v, field, max, required);
   if (/[\r\n]/.test(s)) throw new BadInput(`${field} must be a single line`);
   return s;
 }
 
-function arr(v: unknown, field: string, max: number): unknown[] {
+export function arr(v: unknown, field: string, max: number): unknown[] {
   if (v === undefined) return [];
   if (!Array.isArray(v)) throw new BadInput(`${field} must be a list`);
   if (v.length > max) throw new BadInput(`${field} has more than ${max} entries`);
   return v;
 }
 
-function obj(v: unknown, field: string): Record<string, unknown> {
+export function obj(v: unknown, field: string): Record<string, unknown> {
   if (!v || typeof v !== "object" || Array.isArray(v)) throw new BadInput(`${field} must be an object`);
   return v as Record<string, unknown>;
 }
@@ -95,7 +95,7 @@ function statusOf(v: unknown, field: string): GrowStatus {
   return v as GrowStatus;
 }
 
-function idOf(v: unknown, field: string): string | undefined {
+export function idOf(v: unknown, field: string): string | undefined {
   if (v === undefined || v === null || v === "") return undefined;
   if (typeof v !== "string" || !ID_RE.test(v)) {
     throw new BadInput(`${field} must be lowercase letters, digits and dashes (at most 64)`);
@@ -103,7 +103,7 @@ function idOf(v: unknown, field: string): string | undefined {
   return v;
 }
 
-function authorOf(v: unknown): GrowAuthor {
+export function authorOf(v: unknown): GrowAuthor {
   if (!(AUTHORS as readonly unknown[]).includes(v)) {
     throw new BadInput(`author must be one of ${AUTHORS.join(", ")}`);
   }
@@ -244,7 +244,9 @@ function stagesInput(body: Record<string, unknown>): StagesInput {
 /** One training example: a question, Krull's answer, and the theory or proof it comes from. */
 function trainingInput(body: Record<string, unknown>): TrainingInput {
   const src = obj(body.source, "source");
-  if (src.kind !== "theory" && src.kind !== "proof") throw new BadInput("source.kind must be theory or proof");
+  if (src.kind !== "theory" && src.kind !== "proof" && src.kind !== "discovery") {
+    throw new BadInput("source.kind must be theory, proof or discovery");
+  }
   const id = idOf(src.id, "source.id");
   if (!id) throw new BadInput("source.id is required");
   return {
@@ -254,7 +256,7 @@ function trainingInput(body: Record<string, unknown>): TrainingInput {
   };
 }
 
-function fail(res: Response, err: unknown): void {
+export function fail(res: Response, err: unknown): void {
   if (err instanceof StorageError) {
     if (err.status >= 500) console.error("[grow-storage]", err.message);
     res.status(err.status).json({ error: err.message });

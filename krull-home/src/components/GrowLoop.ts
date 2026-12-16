@@ -17,6 +17,8 @@ export type EngineState = "running" | "stopped" | "starting" | "stopping" | "mis
 
 export interface LoopState {
   theories: number;
+  /** Papers on the research shelf; null or absent while unknown. */
+  papers?: number | null;
   /** null while the training set loads or when it can't be read. */
   training: { waiting: number; approved: number; used: number } | null;
   engine: EngineState;
@@ -76,14 +78,14 @@ function stateOf(n: number, s: LoopState): { works: Works; detail: string } {
     case 1:
       return { works: "works", detail: "Open the chat and ask" };
     case 2:
-      return { works: "partly", detail: "Library works; PDF → text isn't set up" };
+      return { works: "works", detail: s.papers ? `${plural(s.papers, "paper")} on the research shelf` : "Library, arXiv, research shelf" };
     case 3:
       return { works: "works", detail: s.theories ? plural(s.theories, "theory", "theories") : "No theories yet" };
     case 4: {
-      if (!s.training) return { works: "partly", detail: "Krull proposes, you approve" };
+      if (!s.training) return { works: "works", detail: "Krull drafts, you approve" };
       const total = s.training.waiting + s.training.approved + s.training.used;
       return {
-        works: "partly",
+        works: "works",
         detail: total ? `${s.training.waiting} waiting · ${s.training.approved} approved` : "No examples yet",
       };
     }

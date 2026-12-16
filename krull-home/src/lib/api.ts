@@ -647,9 +647,36 @@ export interface GrowTheory {
   what: string;
   why: string;
   proofs: GrowProof[];
+  /** Something new found while researching it (docs/discoveries/<id>.md). */
+  discoveries?: GrowDiscovery[];
 }
-/** A theory as a project save sends it: no proofs (the server keeps those), and no id when new. */
-export type GrowTheoryDraft = Omit<GrowTheory, "id" | "proofs"> & { id?: string };
+export interface GrowDiscovery {
+  id: string;
+  theory: string;
+  title: string;
+  what: string;
+  why: string;
+  sources: string[];
+  added: string;
+  missing?: boolean;
+}
+/** A paper on the research shelf (docs/papers/<id>.md; its PDF and text are in data/grow-papers/<id>/). */
+export interface GrowPaper {
+  id: string;
+  arxiv: string;
+  title: string;
+  authors: string[];
+  published: string;
+  abs: string;
+  pdf: string;
+  theory: string;
+  why: string;
+  abstract: string;
+  saved: string;
+  missing?: boolean;
+}
+/** A theory as a project save sends it: no proofs or discoveries (the server keeps those), and no id when new. */
+export type GrowTheoryDraft = Omit<GrowTheory, "id" | "proofs" | "discoveries"> & { id?: string };
 export interface GrowItem {
   id: string;
   title: string;
@@ -667,7 +694,7 @@ export interface GrowStage {
   items: GrowItem[];
 }
 export interface GrowPayload {
-  project: { paperUrl: string; paperCopyPath?: string; theories: GrowTheory[] };
+  project: { paperUrl: string; paperCopyPath?: string; theories: GrowTheory[]; papers?: GrowPaper[] };
   stages: GrowStage[];
   /** sha256 of each file the state was read from; sent back on save. */
   versions: Record<string, string | null>;
@@ -750,11 +777,14 @@ export async function fetchGrowHistory(): Promise<GrowCommit[]> {
 /* ---------- Grow training set and storage (server/lib/grow.ts, growStorage.ts) ---------- */
 
 export type GrowTrainingStatus = "waiting" | "approved" | "used";
+export type GrowExampleSourceKind = "theory" | "proof" | "discovery";
 export interface GrowTrainingExample {
   id: string;
   messages: Array<{ role: "user" | "assistant"; content: string }>;
-  source: { kind: "theory" | "proof"; id: string; title: string };
+  source: { kind: GrowExampleSourceKind; id: string; title: string };
   author: GrowAuthor;
+  /** For an example Krull wrote: the model that wrote it. */
+  model?: string;
   added: string;
   status: GrowTrainingStatus;
 }
@@ -763,6 +793,9 @@ export interface GrowTrainingSet {
   /** Waiting and approved examples, newest first (the server caps each list). */
   examples: GrowTrainingExample[];
   unreadable: number;
+  /** Each file's size, and the most the server reads of one (it warns near that). */
+  bytes?: Record<GrowTrainingStatus, number>;
+  max?: number;
 }
 
 export async function fetchGrowTraining(): Promise<GrowTrainingSet> {
@@ -776,7 +809,7 @@ export async function addGrowTrainingExample(body: {
   author: GrowAuthor;
   question: string;
   answer: string;
-  source: { kind: "theory" | "proof"; id: string };
+  source: { kind: GrowExampleSourceKind; id: string };
 }): Promise<GrowSaveResult & { id: string }> {
   const res = await fetch("/api/grow/training", {
     method: "PUT",
@@ -800,9 +833,79 @@ export async function moveGrowTrainingExample(id: string, action: "approve" | "d
   return (await res.json()) as GrowSaveResult;
 }
 
+/* ---------- Grow research shelf, discoveries, drafted examples (server/routes/growResearch.ts) ---------- */
+
+/** A paper's files on disk and any download running (server/lib/growPapers.ts). */
+export interface GrowPaperFiles {
+  pdf: number | null;
+  text: number | null;
+  pages?: number;
+  textChars?: number;
+  converter?: string;
+  error?: string;
+  stage?: "queued" | "fetching" | "converting";
+}
+export type GrowShelfPaper = GrowPaper & { theoryTitle: string; files: GrowPaperFiles };
+
+async function sendJson<T>(url: string, method: "PUT" | "POST", body: unknown, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(url, {
+    method,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (res.status === 409) throw new GrowConflict(await errorText(res));
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as T;
+}
+
+export async function fetchGrowShelf(): Promise<GrowShelfPaper[]> {
+  const res = await fetch("/api/grow/shelf");
+  if (!res.ok) throw new Error(await errorText(res));
+  return ((await res.json()) as { papers: GrowShelfPaper[] }).papers;
+}
+
+/** Save an arXiv paper to the shelf (the server looks it up on arXiv), then download and convert it. */
+export function saveGrowPaper(body: { author: GrowAuthor; arxiv: string; why: string; theory?: string }): Promise<GrowSaveResult & { id: string }> {
+  return sendJson("/api/grow/papers", "PUT", body);
+}
+
+/** Download a shelf paper's PDF again and turn it into text. */
+export function refetchGrowPaper(id: string): Promise<{ ok: true; started: boolean }> {
+  return sendJson(`/api/grow/papers/${encodeURIComponent(id)}/fetch`, "POST", {});
+}
+
+export function saveGrowDiscovery(body: {
+  author: GrowAuthor;
+  theory: string;
+  title: string;
+  what: string;
+  why: string;
+  sources: string[];
+}): Promise<GrowSaveResult & { id: string }> {
+  return sendJson("/api/grow/discovery", "PUT", body);
+}
+
+/** Several examples from one source, one commit to training/waiting.jsonl. */
+export function addGrowTrainingExamples(body: {
+  author: GrowAuthor;
+  source: { kind: GrowExampleSourceKind; id: string };
+  examples: Array<{ question: string; answer: string }>;
+}): Promise<GrowSaveResult & { ids: string[] }> {
+  return sendJson("/api/grow/training-batch", "PUT", body);
+}
+
+/** The running model drafts `n` examples from a supported proof or a discovery; they land as waiting. */
+export function draftGrowExamples(
+  body: { kind: "proof" | "discovery"; id: string; n: number },
+  signal?: AbortSignal,
+): Promise<GrowSaveResult & { ids: string[]; asked: number }> {
+  return sendJson("/api/grow/draft", "POST", body, signal);
+}
+
 export interface GrowStorageItem {
   id: string;
-  group: "models" | "heretic" | "training";
+  group: "models" | "heretic" | "training" | "papers";
   label: string;
   path: string;
   what: string;

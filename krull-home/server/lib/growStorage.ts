@@ -11,6 +11,7 @@
  *   data/heretic/calibration/<name>/       the calibration text a quant read
  *   data/heretic/cache/                    datasets and models a Heretic config reads
  *   data/grow/training/                    the training set (listed, never deleted here)
+ *   data/grow-papers/<id>/                 a research-shelf paper's PDF and text (growPapers.ts)
  *
  * The folders are tens of GB, so a listing with sizes is kept for a short
  * while; the page can ask for a fresh one.
@@ -36,6 +37,7 @@ import { readEngineConfig, isImported, HGN_DIR } from "./models.js";
 import { freeBytes } from "./modelImport.js";
 import { docker } from "./docker.js";
 import { type Owner, OwnerError, dropTo, repoOwner } from "./repoOwner.js";
+import { ARXIV_ID_RE, isPaperBusy } from "./growPapers.js";
 
 const REPO = process.env.KRULL_REPO ?? "/workspace";
 const DATA = path.join(REPO, "data");
@@ -52,7 +54,7 @@ const DELETE_TIMEOUT_MS = 10 * 60_000;
 /** Compose services of the ./krull heretic tool (docker-compose.yml, profile heretic). */
 const HERETIC_SERVICES = new Set(["heretic", "heretic-gpu", "halogen-quant"]);
 
-export type StorageGroup = "models" | "heretic" | "training";
+export type StorageGroup = "models" | "heretic" | "training" | "papers";
 
 export interface StorageItem {
   /** "model:<name>", "heretic-src:<dir>", "heretic-bf16:<name>", ...: the only thing a delete names. */
@@ -233,6 +235,10 @@ function main(op) {
   for (const e of names("heretic/calibration")) add("heretic-calibration", "heretic/calibration", e);
   add("heretic-cache", "heretic", "cache");
   add("training", "grow", "training");
+  for (const e of names("grow-papers")) {
+    const m = json(path.join(dataReal, "grow-papers", e, "paper.json"));
+    add("paper", "grow-papers", e, { arxiv: m && typeof m.arxiv === "string" ? m.arxiv.slice(0, 40) : "" });
+  }
   return { items, warnings };
 }
 
@@ -252,7 +258,7 @@ process.stdin.on("end", () => {
 `;
 
 interface Found {
-  kind: "model" | "heretic-src" | "heretic-bf16" | "heretic-run" | "heretic-pack" | "heretic-calibration" | "heretic-cache" | "training";
+  kind: "model" | "heretic-src" | "heretic-bf16" | "heretic-run" | "heretic-pack" | "heretic-calibration" | "heretic-cache" | "training" | "paper";
   parent: string;
   name: string;
   link: boolean;
@@ -270,6 +276,8 @@ interface Found {
     hfRepo?: string;
   } | null;
   provenance?: { repo: string; revision: string; method: string } | null;
+  /** A shelf paper's arXiv id, from its paper.json. */
+  arxiv?: string;
 }
 
 async function owner(): Promise<Owner> {
@@ -352,7 +360,7 @@ function describe(f: Found, use: InUse): StorageItem {
   switch (f.link ? "link" : f.kind) {
     case "link":
       item = {
-        group: f.kind === "model" ? "models" : f.kind === "training" ? "training" : "heretic",
+        group: f.kind === "model" ? "models" : f.kind === "training" ? "training" : f.kind === "paper" ? "papers" : "heretic",
         label: f.name,
         what: "A symbolic link where a folder belongs. It points somewhere else, and Krull doesn't look inside it.",
         why: "Krull didn't make it. Someone put it here by hand, or a tool did.",
@@ -463,12 +471,28 @@ function describe(f: Found, use: InUse): StorageItem {
         again: { can: false, how: "Not from the internet, but every version is in the Grow history and in your saved copies." },
       };
       break;
+    case "paper": {
+      const id = ARXIV_ID_RE.test(f.arxiv ?? "") ? f.arxiv : "";
+      item = {
+        group: "papers",
+        label: id ? `arXiv ${id} (research shelf)` : `${f.name} (research shelf)`,
+        what: "A paper Krull saved to the research shelf: the PDF from arXiv and the text taken from it, page by page.",
+        why: "The text is what Krull searches and cites offline. Its record (title, why it was saved) is in your Grow documents, so deleting this keeps the paper on the shelf, without its text.",
+        again: id
+          ? { can: true, how: `Yes, from arXiv (${id}), with Download again on the research shelf, while arXiv still has it.` }
+          : { can: false, how: "Krull can't tell which arXiv paper this was." },
+      };
+      break;
+    }
   }
 
   let keep: string | undefined;
   if (f.link) keep = "This is a symbolic link. Krull never follows or deletes one. Remove it by hand after checking where it points.";
   else if (!f.dir) keep = "This isn't a folder, so it isn't deleted from here.";
   else if (f.kind === "training") keep = "Manage the training set in its own panel. It's part of your Grow documents.";
+  else if (f.kind === "paper") {
+    if (isPaperBusy(f.name)) keep = "This paper is being downloaded or turned into text right now. Try again when it's done.";
+  }
   else if (f.kind === "model" && use.configured.has(f.name)) keep = "This is the version Krull is set to run. Switch to another version first.";
   else if (f.kind === "model" && use.loaded === null) keep = "Krull couldn't ask Docker whether the engine has it loaded, so it isn't deleted.";
   else if (f.kind === "model" && use.loaded?.has(f.name)) keep = "The engine has this version loaded right now.";
@@ -592,7 +616,7 @@ export async function readStorage(fresh = false): Promise<StorageListing> {
 
 /** Ids as the listing makes them; anything else is refused before any listing runs. */
 export const STORAGE_ID_RE =
-  /^(?:(?:model|heretic-src|heretic-bf16|heretic-run|heretic-calibration):[A-Za-z0-9_@-][A-Za-z0-9._@-]{0,127}|heretic-pack|heretic-cache|training)$/;
+  /^(?:(?:model|heretic-src|heretic-bf16|heretic-run|heretic-calibration|paper):[A-Za-z0-9_@-][A-Za-z0-9._@-]{0,127}|heretic-pack|heretic-cache|training)$/;
 
 let deleting: Promise<unknown> = Promise.resolve();
 

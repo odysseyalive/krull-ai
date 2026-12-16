@@ -537,8 +537,13 @@ services:
   # krull-home resolves to, so nothing on web-internal can connect to it; it
   # connects to nothing but the broker's fixed URL (no proxy, no redirects),
   # so nothing can make it call krull-home. The broker's URL guard and
-  # krull-egress-proxy still judge every page it asks for. Standard-library
-  # Python, read-only, nobody, no capabilities. See web-relay/relay.py.
+  # krull-egress-proxy still judge every page it asks for. Two more requests
+  # serve the Autopoiesis paper search and research shelf: POST /arxiv/query
+  # and POST /arxiv/pdf, each one GET to a URL the relay builds itself on
+  # export.arxiv.org or arxiv.org (checked words or ids only), sent through
+  # krull-egress-proxy, never directly; a PDF is size-capped and must be one.
+  # Standard-library Python, read-only, nobody, no capabilities. See
+  # web-relay/relay.py.
   web-relay:
     build: ./web-relay
     container_name: krull-web-relay
@@ -547,11 +552,14 @@ services:
     restart: "no"
     depends_on:
       - web-broker
+      - egress-proxy
     networks:
       - web-internal
       - home-web
     environment:
       - RELAY_BROKER_URL=http://krull-web-broker:8130
+      - RELAY_EGRESS_URL=http://krull-egress-proxy:4750
+      - RELAY_MAX_PDF_BYTES=${RELAY_MAX_PDF_BYTES:-41943040}
       - RELAY_CLIENT_HOST=krull-home
       - RELAY_PORT=8140
       - RELAY_TIMEOUT_S=${RELAY_TIMEOUT_S:-120}

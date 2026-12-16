@@ -3,6 +3,7 @@ import { Nav } from "../components/Nav";
 import { toast } from "../components/Toast";
 import { GrowChat, openGrowChat } from "../components/GrowChat";
 import { GrowLoop, type EngineState } from "../components/GrowLoop";
+import { DraftExamples, GOOD_EXAMPLE, ResearchShelf } from "../components/GrowShelf";
 import {
   GROW_EXPORT_MAX_BYTES,
   GROW_STATUSES,
@@ -141,6 +142,7 @@ export async function GrowPage(): Promise<HTMLElement> {
   let chatBusy = false;
 
   /* Panels refilled on their own; render() puts the same nodes back in place. */
+  const shelf = ResearchShelf(load);
   const trainingSlot = el("div", "grow-slot");
   const runsSlot = el("div", "grow-slot");
   const versionsSlot = el("div", "grow-slot");
@@ -181,6 +183,7 @@ export async function GrowPage(): Promise<HTMLElement> {
     renderRuns();
     renderVersions();
     renderStorage();
+    shelf.update(data);
     body.replaceChildren(
       askPanel(),
       paperPanel(data),
@@ -209,6 +212,7 @@ export async function GrowPage(): Promise<HTMLElement> {
         : null;
     loop.update({
       theories: data?.project.theories.length ?? 0,
+      papers: data?.project.papers?.length ?? null,
       training: t ? t.counts : null,
       engine: engineState,
       versions: onDisk,
@@ -273,14 +277,14 @@ export async function GrowPage(): Promise<HTMLElement> {
     ask.append(
       askTop,
       proseList([
-        ["What this is", "The chat in the corner. Krull searches the web through SearXNG, reads pages with the web reader, and suggests theories, proofs and training examples as cards you can accept."],
+        ["What this is", "The chat in the corner. Krull searches the web through SearXNG and arXiv, reads pages with the web reader, and suggests theories, proofs, papers, discoveries and training examples as cards you can accept."],
         ["Why it matters", "It's how new ideas and papers get in. Krull keeps up with what's being published and brings you what's worth testing."],
       ]),
     );
     const gather = el("li", "grow-card");
     gather.id = "grow-gather";
     const gatherTop = el("div", "grow-card__top");
-    gatherTop.append(el("h3", "grow-card__title", "2 · Gather sources"), statusBadge("partly works", "partly"));
+    gatherTop.append(el("h3", "grow-card__title", "2 · Gather sources"), statusBadge("works today", "works"));
     const lib = document.createElement("a");
     lib.href = "/library";
     lib.className = "btn btn--ghost btn--sm grow-card__action";
@@ -289,10 +293,10 @@ export async function GrowPage(): Promise<HTMLElement> {
     gather.append(
       gatherTop,
       proseList([
-        ["What this is", "The Library (Kiwix books you install, readable offline) and papers from arXiv. Krull cites what it reads, so every claim can be checked."],
-        ["Why it matters", "Knowledge in the Library is usable right away, with no training at all. It's the fastest way Krull gets smarter."],
-        ["Not set up yet", "Turning a PDF paper into text Krull can search. For now, papers are read on the web."],
+        ["What this is", "The Library (Kiwix books you install, readable offline) and papers from arXiv. A paper you save is downloaded and turned into text on this machine, with no network, so Krull can search it and cite the page. Krull cites what it reads, so every claim can be checked."],
+        ["Why it matters", "Knowledge in the Library and on the shelf is usable right away, with no training at all. It's the fastest way Krull gets smarter."],
       ]),
+      shelf.el,
     );
     list.append(ask, gather);
     panel.append(list);
@@ -314,7 +318,7 @@ export async function GrowPage(): Promise<HTMLElement> {
   function renderTraining(): void {
     const panel = panelShell(
       "Training set",
-      "These are the examples Krull would learn from: a question, and the answer it should give, each drawn from one of your theories or proofs. They live in your Grow documents, in training/, so every change is a commit you can look back on.",
+      "These are the examples Krull would learn from: a question, and the answer it should give, each drawn from one of your theories, proofs or discoveries. They live in your Grow documents, in training/, so every change is a commit you can look back on.",
     );
     panel.id = "grow-training";
     trainingSlot.replaceChildren(panel);
@@ -342,11 +346,23 @@ export async function GrowPage(): Promise<HTMLElement> {
         el("p", "grow-empty", `${t.unreadable} line${t.unreadable === 1 ? "" : "s"} in training/ ${t.unreadable === 1 ? "isn't an example" : "aren't examples"} this page can read. ${t.unreadable === 1 ? "It's" : "They're"} kept as ${t.unreadable === 1 ? "it is" : "they are"}.`),
       );
     }
+    const bytes = t.bytes?.waiting ?? 0;
+    if (t.max && bytes > t.max * 0.8) {
+      const cap = el("p", "form-status grow-training__cap", `The waiting list is ${formatBytes(bytes)} of the ${formatBytes(t.max)} this page can read. Approve or discard some examples before adding more; past that, new ones are refused.`);
+      cap.setAttribute("role", "note");
+      panel.append(cap);
+    }
+    const guide = proseList([
+      ["What makes a good example", GOOD_EXAMPLE],
+      ["Where they come from", "Krull proposes them in the chat, or writes a few on its own when you press Draft examples on a supported proof or a discovery. Each one waits here until you approve or discard it."],
+    ]);
+    guide.classList.add("grow-training__guide");
+    panel.append(guide);
     const total = t.counts.waiting + t.counts.approved + t.counts.used;
     if (!total) {
       panel.append(
         proseList([
-          ["What goes here", "When Krull finds something worth learning as a skill, not just a fact, it offers an example in the chat. Accept it and it lands here, waiting for your approval."],
+          ["What goes here", "When Krull finds something worth learning as a skill, not just a fact, it offers an example in the chat, or drafts some from a supported proof or a discovery. They land here, waiting for your approval."],
           ["Why it matters", "Facts go in the Library and help right away. Skills, like how to reason through a kind of problem, only stick when they're trained in. A training run reads the approved examples from here."],
         ]),
       );
@@ -380,8 +396,8 @@ export async function GrowPage(): Promise<HTMLElement> {
       proseList([
         ["Question", q],
         ["Answer", a],
-        ["From", `${e.source.kind === "theory" ? "Theory" : "Proof"}: ${e.source.title || e.source.id}`],
-        ["Added", `${e.author === "krull" ? "Krull" : "You"} · ${formatDate(e.added)}`],
+        ["From", `${{ theory: "Theory", proof: "Proof", discovery: "Discovery" }[e.source.kind]}: ${e.source.title || e.source.id}`],
+        ["Added", `${e.author === "krull" ? `Krull${e.model ? ` (${e.model})` : ""}` : "You"} · ${formatDate(e.added)}`],
       ]),
     );
     if (actions) {
@@ -634,6 +650,7 @@ export async function GrowPage(): Promise<HTMLElement> {
       ["models", "Models (data/models)", "No models on disk yet."],
       ["heretic", "Heretic work (data/heretic)", "Nothing from ./krull heretic yet."],
       ["training", "Training set (data/grow/training)", "No training examples yet."],
+      ["papers", "Research shelf (data/grow-papers)", "No papers downloaded yet."],
     ];
     for (const [group, title, empty] of groups) {
       panel.append(el("h3", "grow-subhead__title", title));
@@ -946,6 +963,7 @@ export async function GrowPage(): Promise<HTMLElement> {
         ["Sources", p.sources.join("\n"), "None yet. These get added once it's been run."],
       ]),
     );
+    if (p.status === "supported") li.append(DraftExamples("proof", p.id, p.title || p.id, load));
     return li;
   }
 

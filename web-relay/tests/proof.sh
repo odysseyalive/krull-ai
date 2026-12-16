@@ -93,7 +93,7 @@ post() { # post <container> <json body> [path]: status line + body, from inside 
 
 echo "--- 0. the offline suite, inside the relay image"
 out="$(docker run --rm --network none -w /app "$P-relay" python tests/run.py 2>&1 | tail -1)"; echo "$out"
-check "offline suite" "10/10 passed" "$out"
+check "offline suite" "22/22 passed" "$out"
 
 echo "--- 1. krull-home reads a public page through the relay"
 out="$(post "$P-home" '{"url":"https://example.com/"}')"; echo "$out"

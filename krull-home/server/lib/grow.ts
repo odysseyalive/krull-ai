@@ -8,7 +8,10 @@
  *   docs/theories/<id>.md        "## What" and "## Why" for one theory
  *   docs/stages/<id>.md          "## What" and "## Why" for one stage
  *   docs/stages/<id>/<item>.md   "## What" and "## Why" for one stage item
- *   docs/discoveries/            empty for now
+ *   docs/proofs/<id>.md          one proof: front matter, a title, five sections
+ *   docs/discoveries/<id>.md     one discovery under a theory: front matter, What, Why, Sources
+ *   docs/papers/<id>.md          one paper on the research shelf (its PDF and text are
+ *                                in data/grow-papers/<id>/, outside git: growPapers.ts)
  *   training/<status>.jsonl      training examples: waiting, approved, used
  *
  * Everything is read fresh from disk on every call, so edits made directly
@@ -59,6 +62,8 @@ export interface TheoryRecord {
   paperAnchor?: string;
   /** Ids of this theory's proofs, in order: docs/proofs/<id>.md. */
   proofs: string[];
+  /** Ids of this theory's discoveries, in order: docs/discoveries/<id>.md. Written only when there are some. */
+  discoveries?: string[];
 }
 export interface ItemRecord {
   id: string;
@@ -77,6 +82,8 @@ export interface GrowFile {
   paperCopyPath?: string;
   theories: TheoryRecord[];
   stages: StageRecord[];
+  /** Ids of the papers on the research shelf, in the order saved: docs/papers/<id>.md. Written only when there are some. */
+  papers?: string[];
 }
 
 /* ---------- API shapes: records joined with their docs ---------- */
@@ -105,7 +112,36 @@ export interface Proof extends ProofFields {
   /** Filled in by readGrow; absent for a missing file. */
   size?: ProofSize;
 }
-export type Theory = Omit<TheoryRecord, "proofs"> & Prose & { proofs: Proof[] };
+/** Something new to the project, found while researching a theory: docs/discoveries/<id>.md. */
+export interface DiscoveryFields extends Prose {
+  title: string;
+  sources: string[];
+  added: string;
+}
+export interface Discovery extends DiscoveryFields {
+  id: string;
+  theory: string;
+  missing?: boolean;
+}
+/** A paper on the research shelf: docs/papers/<id>.md (the PDF and its text live outside git). */
+export interface PaperFields {
+  arxiv: string;
+  title: string;
+  authors: string[];
+  published: string;
+  abs: string;
+  pdf: string;
+  /** The theory it was saved for, or "". */
+  theory: string;
+  why: string;
+  abstract: string;
+  saved: string;
+}
+export interface Paper extends PaperFields {
+  id: string;
+  missing?: boolean;
+}
+export type Theory = Omit<TheoryRecord, "proofs" | "discoveries"> & Prose & { proofs: Proof[]; discoveries: Discovery[] };
 export type Item = ItemRecord & Prose;
 export interface Stage extends Prose {
   id: string;
@@ -116,6 +152,7 @@ export interface Project {
   paperUrl: string;
   paperCopyPath?: string;
   theories: Theory[];
+  papers: Paper[];
 }
 export interface GrowState {
   project: Project;
@@ -150,6 +187,12 @@ export function itemDoc(stageId: string, itemId: string): string {
 export function proofDoc(id: string): string {
   return `docs/proofs/${id}.md`;
 }
+export function discoveryDoc(id: string): string {
+  return `docs/discoveries/${id}.md`;
+}
+export function paperDoc(id: string): string {
+  return `docs/papers/${id}.md`;
+}
 
 /**
  * The only paths a client may name in `base`: grow.json and the docs whose
@@ -159,7 +202,7 @@ export function isDocPath(rel: string): boolean {
   if (rel === GROW_JSON) return true;
   const p = rel.split("/");
   const md = (s: string): boolean => s.endsWith(".md") && ID_RE.test(s.slice(0, -3));
-  if (p.length === 3) return p[0] === "docs" && ["theories", "stages", "proofs"].includes(p[1]) && md(p[2]);
+  if (p.length === 3) return p[0] === "docs" && ["theories", "stages", "proofs", "discoveries", "papers"].includes(p[1]) && md(p[2]);
   if (p.length === 4) return p[0] === "docs" && p[1] === "stages" && ID_RE.test(p[2]) && md(p[3]);
   return false;
 }
@@ -743,12 +786,18 @@ interface CommitIdentity {
   trailer: string;
 }
 
-async function commitIdentity(who: GrowAuthor | "krull-home"): Promise<CommitIdentity> {
+/** The model the engine is set to run, as commits and Krull's training examples name it. */
+export async function krullModel(): Promise<string> {
   const cfg = await readEngineConfig();
   // readEngineConfig substitutes a default model for an empty KRULL_MODEL;
   // an unset model is named as such instead.
   const raw = getValue(await readEnvFile(path.join(REPO, ".env")), "KRULL_MODEL") ?? "";
-  const model = raw.trim() ? cfg.model : "local model";
+  return raw.trim() ? cfg.model : "local model";
+}
+
+async function commitIdentity(who: GrowAuthor | "krull-home"): Promise<CommitIdentity> {
+  const cfg = await readEngineConfig();
+  const model = await krullModel();
   const parts = [model, cfg.variant, cfg.backend ?? ""].filter(Boolean);
   const name =
     who === "user" ? "You (Grow page)" : who === "krull" ? `Krull (${model})` : "Krull Home";
@@ -818,6 +867,8 @@ export function normalizeGrowFile(raw: unknown): GrowFile {
     if (str(t.paperAnchor)) rec.paperAnchor = str(t.paperAnchor);
     // Only plain ids name a file; a duplicate is listed once.
     rec.proofs = [...new Set(list(t.proofs).filter((p): p is string => typeof p === "string" && ID_RE.test(p)))];
+    const found = [...new Set(list(t.discoveries).filter((d): d is string => typeof d === "string" && ID_RE.test(d)))];
+    if (found.length) rec.discoveries = found;
     return rec;
   });
   out.stages = list(r.stages).map((s0) => {
@@ -835,10 +886,12 @@ export function normalizeGrowFile(raw: unknown): GrowFile {
       }),
     };
   });
+  const papers = [...new Set(list(r.papers).filter((p): p is string => typeof p === "string" && ID_RE.test(p)))];
+  if (papers.length) out.papers = papers;
   return out;
 }
 
-function serializeGrowFile(g: GrowFile): string {
+export function serializeGrowFile(g: GrowFile): string {
   return JSON.stringify(normalizeGrowFile(g), null, 2) + "\n";
 }
 
@@ -846,7 +899,7 @@ function serializeGrowFile(g: GrowFile): string {
  * grow.json's text (null = absent) as a GrowFile. The error never carries
  * JSON.parse's message, which quotes a piece of the file.
  */
-function parseGrowJson(raw: string | null): GrowFile {
+export function parseGrowJson(raw: string | null): GrowFile {
   if (raw === null) return EMPTY;
   try {
     return normalizeGrowFile(JSON.parse(raw));
@@ -1008,6 +1061,76 @@ export function proofText(prev: string | null, id: string, theory: string, p: Pr
   return `---\n${head.join("\n")}\n---\n\n${text}`;
 }
 
+/* ---------- Discovery and paper docs: front matter, a title, sections ---------- */
+
+function bullets(lines: string[], name: string): string[] {
+  return sectionBody(lines, name)
+    .split("\n")
+    .map((l) => l.replace(/^\s*[-*]\s+/, "").trim())
+    .filter(Boolean);
+}
+
+/** A discovery file as the page shows it. Pure: the id and theory come from grow.json. */
+export function parseDiscovery(md: string | null): DiscoveryFields {
+  const { fm, body } = splitFrontMatter(md ?? "");
+  const lines = body.split(/\r?\n/);
+  const h1 = lines.find((l) => /^#\s+\S/.test(l));
+  return {
+    title: h1 ? h1.replace(/^#\s+/, "").trim() : "",
+    what: sectionBody(lines, "What"),
+    why: sectionBody(lines, "Why"),
+    sources: bullets(lines, "Sources"),
+    added: str(fmValue(fm, "added")),
+  };
+}
+
+/** A new discovery's file: front matter (id, theory, added), "# title", What, Why, Sources. */
+export function discoveryText(id: string, theory: string, d: DiscoveryFields): string {
+  const head = [`id: ${JSON.stringify(id)}`, `theory: ${JSON.stringify(theory)}`, `added: ${JSON.stringify(d.added)}`];
+  const text = writeSections(`# ${d.title}`, d.title, [
+    ["What", d.what],
+    ["Why", d.why],
+    ["Sources", d.sources.map((s) => `- ${s}`).join("\n")],
+  ]);
+  return `---\n${head.join("\n")}\n---\n\n${text}`;
+}
+
+/** A paper's record as the shelf shows it. Pure. */
+export function parsePaper(md: string | null): PaperFields {
+  const { fm, body } = splitFrontMatter(md ?? "");
+  const lines = body.split(/\r?\n/);
+  const h1 = lines.find((l) => /^#\s+\S/.test(l));
+  const authors = fmValue(fm, "authors");
+  return {
+    arxiv: str(fmValue(fm, "arxiv")),
+    title: h1 ? h1.replace(/^#\s+/, "").trim() : "",
+    authors: Array.isArray(authors) ? authors.filter((a): a is string => typeof a === "string") : [],
+    published: str(fmValue(fm, "published")),
+    abs: str(fmValue(fm, "abs")),
+    pdf: str(fmValue(fm, "pdf")),
+    theory: str(fmValue(fm, "theory")),
+    why: sectionBody(lines, "Why"),
+    abstract: sectionBody(lines, "Abstract"),
+    saved: str(fmValue(fm, "saved")),
+  };
+}
+
+/** A paper's record file: front matter (one JSON value per line), "# title", "## Why", "## Abstract". */
+export function paperText(id: string, p: PaperFields): string {
+  const head: Array<[string, unknown]> = [
+    ["id", id],
+    ["arxiv", p.arxiv],
+    ["theory", p.theory],
+    ["published", p.published],
+    ["authors", p.authors],
+    ["abs", p.abs],
+    ["pdf", p.pdf],
+    ["saved", p.saved],
+  ];
+  const text = writeSections(`# ${p.title}`, p.title, [["Why", p.why], ["Abstract", p.abstract]]);
+  return `---\n${head.filter(([k, v]) => k === "authors" || v !== "").map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join("\n")}\n---\n\n${text}`;
+}
+
 /** The doc to write: the file as it is when its prose already matches. */
 function docText(prev: string | null, title: string, prose: Prose): string {
   const cur = parseProse(prev);
@@ -1039,11 +1162,24 @@ all edit these files, and every change is a commit.
   theory in grow.json lists its proofs' ids in \`proofs\`. A proof should
   fit in an eighth of the smallest context Krull supports (4096 tokens);
   the page flags a bigger one with "split this proof".
-- \`docs/discoveries/\`: empty for now.
+- \`docs/discoveries/<id>.md\`: one discovery, something new to the
+  project found while researching a theory. Front matter (id, theory,
+  added), a "# title", then "## What", "## Why" and "## Sources". Each
+  theory in grow.json lists its discoveries' ids in \`discoveries\`.
+- \`docs/papers/<id>.md\`: one paper on the research shelf (from arXiv).
+  Front matter (id, arxiv, theory, published, authors, abs, pdf, saved),
+  a "# title", then "## Why" (one line on why it was saved) and
+  "## Abstract". grow.json lists the shelf's ids in \`papers\`. The PDF
+  and the text taken from it are not in git: they are in
+  \`data/grow-papers/<id>/\` (paper.pdf, paper.txt, paper.json), and can
+  be downloaded again from arXiv with "Download again" on the shelf.
 - \`training/waiting.jsonl\`, \`training/approved.jsonl\` and
   \`training/used.jsonl\`: training examples, one JSON object per line
   with \`id\`, \`messages\` (a user question and the assistant's answer),
-  \`source\` (the theory or proof it comes from), \`author\` and \`added\`.
+  \`source\` (the theory, proof or discovery it comes from), \`author\`,
+  \`model\` (for one Krull wrote: the model that wrote it) and \`added\`.
+  The page reads each file up to 1 MB, so it warns as waiting.jsonl
+  nears that and refuses to add past it.
   The file is the status: an example waits until you approve it, and moves
   to \`used\` once a training run has taken it.
 
@@ -1079,7 +1215,7 @@ export function initGrowRepo(): Promise<boolean> {
   return withLock(initRepo);
 }
 
-async function initRepo(): Promise<boolean> {
+export async function initRepo(): Promise<boolean> {
   if (await hasRepo()) return false;
   await writeFiles([]); // data/grow itself, made by the owner
   await git(["init", "-q", "-b", "main"]);
@@ -1087,7 +1223,7 @@ async function initRepo(): Promise<boolean> {
     ["README.md", README],
     [".gitignore", GITIGNORE],
     [GROW_JSON, serializeGrowFile(EMPTY)],
-    ...["theories", "stages", "proofs", "discoveries"].map((d): [string, string] => [`docs/${d}/.gitkeep`, ""]),
+    ...["theories", "stages", "proofs", "discoveries", "papers"].map((d): [string, string] => [`docs/${d}/.gitkeep`, ""]),
   ];
   const have = (await snapshot([...seeds.map(([rel]) => rel), ".gitkeep"], "none", "hash")).files;
   await writeFiles(seeds.filter(([rel]) => !have[rel]).map(([rel, text]) => ({ rel, text })));
@@ -1128,7 +1264,9 @@ async function readState(): Promise<GrowState & { repo: boolean; proofTexts: Rec
   for (const t of file.theories) {
     if (ID_RE.test(t.id)) rels.push(theoryDoc(t.id));
     for (const p of t.proofs) rels.push(proofDoc(p));
+    for (const d of t.discoveries ?? []) rels.push(discoveryDoc(d));
   }
+  for (const p of file.papers ?? []) rels.push(paperDoc(p));
   for (const s of file.stages) {
     if (!ID_RE.test(s.id)) continue;
     rels.push(stageDoc(s.id));
@@ -1153,8 +1291,19 @@ async function readState(): Promise<GrowState & { repo: boolean; proofTexts: Rec
       proofTexts[id] = f.text ?? "";
       return { id, theory: t.id, ...parseProof(f.text ?? "") };
     });
-    theories.push({ ...t, ...prose, proofs });
+    const discoveries: Discovery[] = (t.discoveries ?? []).map((id) => {
+      const f = docs[discoveryDoc(id)] ?? null;
+      versions[discoveryDoc(id)] = f?.hash ?? null;
+      return f ? { id, theory: t.id, ...parseDiscovery(f.text ?? "") } : { id, theory: t.id, missing: true, ...parseDiscovery(null) };
+    });
+    const { discoveries: _ids, ...record } = t;
+    theories.push({ ...record, ...prose, proofs, discoveries });
   }
+  const papers: Paper[] = (file.papers ?? []).map((id) => {
+    const f = docs[paperDoc(id)] ?? null;
+    versions[paperDoc(id)] = f?.hash ?? null;
+    return f ? { id, ...parsePaper(f.text ?? "") } : { id, missing: true, ...parsePaper(null) };
+  });
   const stages: Stage[] = [];
   for (const s of file.stages) {
     const ok = ID_RE.test(s.id);
@@ -1167,7 +1316,7 @@ async function readState(): Promise<GrowState & { repo: boolean; proofTexts: Rec
     stages.push({ id: s.id, title: s.title, ...prose, items });
   }
 
-  const project: Project = { paperUrl: file.paperUrl, theories };
+  const project: Project = { paperUrl: file.paperUrl, theories, papers };
   if (file.paperCopyPath) project.paperCopyPath = file.paperCopyPath;
   return { project, stages, versions, repo: first.repo, proofTexts };
 }
@@ -1181,7 +1330,7 @@ export interface CommitResult {
   paths: string[];
 }
 
-interface Planned {
+export interface Planned {
   rel: string;
   /** null: remove the file in the same commit (git rm when tracked). */
   text: string | null;
@@ -1192,7 +1341,7 @@ interface Planned {
  * against the disk, write the ones whose content changed, remove the ones
  * planned for removal that exist, and commit exactly those.
  */
-async function commitWrites(
+export async function commitWrites(
   author: GrowAuthor,
   base: Record<string, string | null>,
   plan: Planned[],
@@ -1301,7 +1450,11 @@ export function saveProject(
     // is on disk now, under the lock; only plain ids name a path.
     // Its proofs go with it in that commit (they stay in the history), so no
     // proof file is left that no theory lists.
-    for (const r of records) r.proofs = current.theories.find((t) => t.id === r.id)?.proofs ?? [];
+    for (const r of records) {
+      const was = current.theories.find((t) => t.id === r.id);
+      r.proofs = was?.proofs ?? [];
+      if (was?.discoveries?.length) r.discoveries = was.discoveries;
+    }
     const keep = new Set(records.map((r) => r.id));
     for (const t of current.theories) {
       if (!ID_RE.test(t.id) || keep.has(t.id)) continue;
@@ -1309,6 +1462,7 @@ export function saveProject(
       changes.push(`Remove theory: ${t.title}${n ? ` and its ${n} proof${n === 1 ? "" : "s"}` : ""}`);
       plan.push({ rel: theoryDoc(t.id), text: null });
       for (const p of t.proofs) plan.push({ rel: proofDoc(p), text: null });
+      for (const d of t.discoveries ?? []) plan.push({ rel: discoveryDoc(d), text: null });
     }
     const next: GrowFile = { ...current, paperUrl: input.paperUrl, theories: records };
     if (input.paperCopyPath) next.paperCopyPath = input.paperCopyPath;
@@ -1411,6 +1565,65 @@ export function saveStages(
   });
 }
 
+/* ---------- Discoveries and the research shelf ---------- */
+
+export interface DiscoveryInput {
+  theory: string;
+  title: string;
+  what: string;
+  why: string;
+  sources: string[];
+}
+
+/** Add one discovery under a theory: its file and grow.json, one commit. */
+export function saveDiscovery(author: GrowAuthor, input: DiscoveryInput): Promise<CommitResult & { id: string }> {
+  return withLock(async () => {
+    await initRepo();
+    await assertSafeRepo(); // before any file is written, not only before git runs
+    const texts = await readTexts([GROW_JSON]);
+    const file = parseGrowJson(texts[GROW_JSON]);
+    const target = file.theories.find((t) => t.id === input.theory);
+    if (!target) throw new GrowInputError(`there is no theory with id ${input.theory}`);
+    const id = newProofId();
+    target.discoveries = [...(target.discoveries ?? []), id];
+    const base = { [GROW_JSON]: texts[GROW_JSON] === null ? null : sha256(texts[GROW_JSON] as string), [discoveryDoc(id)]: null };
+    const plan: Planned[] = [
+      { rel: GROW_JSON, text: serializeGrowFile(file) },
+      { rel: discoveryDoc(id), text: discoveryText(id, target.id, { ...input, added: new Date().toISOString() }) },
+    ];
+    const result = await commitWrites(author, base, plan, shortSubject("Add discovery: ", input.title));
+    return { ...result, id };
+  });
+}
+
+/**
+ * Put a paper on the research shelf: its record file and grow.json, one
+ * commit. A paper already there is refused (the shelf's "Download again"
+ * fetches it anew). The PDF and its text are written by growPapers.ts,
+ * outside git.
+ */
+export function savePaper(author: GrowAuthor, id: string, input: PaperFields): Promise<CommitResult & { id: string }> {
+  return withLock(async () => {
+    if (!ID_RE.test(id)) throw new GrowInputError(`${id} is not a paper id`);
+    await initRepo();
+    await assertSafeRepo(); // before any file is written, not only before git runs
+    const texts = await readTexts([GROW_JSON]);
+    const file = parseGrowJson(texts[GROW_JSON]);
+    if (file.papers?.includes(id)) throw new GrowInputError(`"${input.title}" is already on the research shelf`);
+    if (input.theory && !file.theories.some((t) => t.id === input.theory)) {
+      throw new GrowInputError(`there is no theory with id ${input.theory}`);
+    }
+    file.papers = [...(file.papers ?? []), id];
+    const base = { [GROW_JSON]: texts[GROW_JSON] === null ? null : sha256(texts[GROW_JSON] as string), [paperDoc(id)]: null };
+    const plan: Planned[] = [
+      { rel: GROW_JSON, text: serializeGrowFile(file) },
+      { rel: paperDoc(id), text: paperText(id, input) },
+    ];
+    const result = await commitWrites(author, base, plan, shortSubject("Save paper: ", input.title));
+    return { ...result, id };
+  });
+}
+
 /* ---------- History ---------- */
 
 export interface HistoryEntry {
@@ -1466,11 +1679,15 @@ export function isTrainingPath(rel: string): boolean {
 export interface TrainingExample {
   id: string;
   messages: Array<{ role: "user" | "assistant"; content: string }>;
-  /** The theory or proof the example comes from, as it was titled when added. */
-  source: { kind: "theory" | "proof"; id: string; title: string };
+  /** The theory, proof or discovery the example comes from, as it was titled when added. */
+  source: { kind: TrainingSourceKind; id: string; title: string };
   author: GrowAuthor;
+  /** For an example Krull wrote: the model that wrote it ("Krull (<model>)" on the page). */
+  model?: string;
   added: string;
 }
+
+export type TrainingSourceKind = "theory" | "proof" | "discovery";
 
 export interface TrainingSet {
   counts: Record<TrainingStatus, number>;
@@ -1478,9 +1695,14 @@ export interface TrainingSet {
   examples: Array<TrainingExample & { status: TrainingStatus }>;
   /** Lines that are not an example (edited by hand, say). They are kept as they are. */
   unreadable: number;
+  /** Each file's size: the page reads a file up to TRAINING_FILE_MAX bytes, so it warns near that. */
+  bytes: Record<TrainingStatus, number>;
+  max: number;
 }
 
 const TRAINING_LIST_MAX = 50;
+/** The reader child's per-file cap (1 MB), less a margin: waiting.jsonl never grows past it. */
+export const TRAINING_FILE_MAX = 1024 * 1024 - 16 * 1024;
 
 /** One line as an example, or null. Pure, so a hand-edited line never breaks the page. */
 export function parseTrainingLine(line: string): TrainingExample | null {
@@ -1503,8 +1725,13 @@ export function parseTrainingLine(line: string): TrainingExample | null {
   return {
     id: r.id,
     messages,
-    source: { kind: src.kind === "theory" ? "theory" : "proof", id: str(src.id), title: str(src.title) },
+    source: {
+      kind: src.kind === "theory" || src.kind === "discovery" ? src.kind : "proof",
+      id: str(src.id),
+      title: str(src.title),
+    },
     author: r.author === "user" ? "user" : "krull",
+    ...(typeof r.model === "string" && r.model ? { model: r.model.slice(0, 200) } : {}),
     added: str(r.added),
   };
 }
@@ -1531,8 +1758,15 @@ async function readTrainingFiles(): Promise<{
 /** Read-only: no repo or no training folder yet is an empty set. */
 export async function readTraining(): Promise<TrainingSet> {
   const { lines: byStatus } = await readTrainingFiles();
-  const set: TrainingSet = { counts: { waiting: 0, approved: 0, used: 0 }, examples: [], unreadable: 0 };
+  const set: TrainingSet = {
+    counts: { waiting: 0, approved: 0, used: 0 },
+    examples: [],
+    unreadable: 0,
+    bytes: { waiting: 0, approved: 0, used: 0 },
+    max: TRAINING_FILE_MAX,
+  };
   for (const s of TRAINING_STATUSES) {
+    set.bytes[s] = Buffer.byteLength(joinLines(byStatus[s]));
     const parsed = byStatus[s].map(parseTrainingLine);
     set.unreadable += parsed.filter((e) => !e).length;
     const good = parsed.filter((e): e is TrainingExample => !!e);
@@ -1557,41 +1791,76 @@ function shortSubject(prefix: string, text: string): string {
 export interface TrainingInput {
   question: string;
   answer: string;
-  source: { kind: "theory" | "proof"; id: string };
+  source: { kind: TrainingSourceKind; id: string };
 }
 
 /**
  * Append one example to training/waiting.jsonl, one commit. The source must
- * name a theory or proof grow.json lists now; its title is stored with it.
+ * name a theory, proof or discovery grow.json lists now; its title is stored with it.
  */
-export function addTrainingExample(author: GrowAuthor, input: TrainingInput): Promise<CommitResult & { id: string }> {
+export async function addTrainingExample(author: GrowAuthor, input: TrainingInput): Promise<CommitResult & { id: string }> {
+  const r = await addTrainingExamples(author, input.source, [{ question: input.question, answer: input.answer }]);
+  return { ...r, id: r.ids[0] };
+}
+
+/**
+ * Append several examples from one source to training/waiting.jsonl, one
+ * commit: a chat card that proposed a batch, or "Draft examples". Refused
+ * when waiting.jsonl would pass TRAINING_FILE_MAX, which the page could then
+ * no longer read. An example Krull wrote names the model that wrote it.
+ */
+export function addTrainingExamples(
+  author: GrowAuthor,
+  source: { kind: TrainingSourceKind; id: string },
+  pairs: Array<{ question: string; answer: string }>,
+  model?: string,
+): Promise<CommitResult & { ids: string[] }> {
   return withLock(async () => {
+    if (!pairs.length) throw new GrowInputError("there are no examples to add");
     await initRepo();
     await assertSafeRepo(); // before any file is written, not only before git runs
     const file = parseGrowJson((await readTexts([GROW_JSON]))[GROW_JSON]);
     let title: string | undefined;
-    if (input.source.kind === "theory") {
-      title = file.theories.find((t) => t.id === input.source.id)?.title;
-    } else if (file.theories.some((t) => t.proofs.includes(input.source.id))) {
-      title = parseProof((await readTexts([proofDoc(input.source.id)]))[proofDoc(input.source.id)]).title || input.source.id;
+    if (source.kind === "theory") {
+      title = file.theories.find((t) => t.id === source.id)?.title;
+    } else if (source.kind === "proof" && file.theories.some((t) => t.proofs.includes(source.id))) {
+      title = parseProof((await readTexts([proofDoc(source.id)]))[proofDoc(source.id)]).title || source.id;
+    } else if (source.kind === "discovery" && file.theories.some((t) => t.discoveries?.includes(source.id))) {
+      title = parseDiscovery((await readTexts([discoveryDoc(source.id)]))[discoveryDoc(source.id)]).title || source.id;
     }
-    if (title === undefined) throw new GrowInputError(`there is no ${input.source.kind} with id ${input.source.id}`);
-    const id = newProofId();
-    const example: TrainingExample = {
-      id,
-      messages: [
-        { role: "user", content: input.question },
-        { role: "assistant", content: input.answer },
-      ],
-      source: { ...input.source, title },
-      author,
-      added: new Date().toISOString(),
-    };
+    if (title === undefined) throw new GrowInputError(`there is no ${source.kind} with id ${source.id}`);
+    const by = author === "krull" ? (model ?? (await krullModel())) : undefined;
+    const added = new Date().toISOString();
+    const ids: string[] = [];
+    const rows = pairs.map((pair) => {
+      const id = newProofId();
+      ids.push(id);
+      const example: TrainingExample = {
+        id,
+        messages: [
+          { role: "user", content: pair.question },
+          { role: "assistant", content: pair.answer },
+        ],
+        source: { ...source, title },
+        author,
+        ...(by ? { model: by } : {}),
+        added,
+      };
+      return JSON.stringify(example);
+    });
     const { lines: byStatus, base } = await readTrainingFiles();
     const rel = trainingFile("waiting");
-    const plan: Planned[] = [{ rel, text: joinLines([...byStatus.waiting, JSON.stringify(example)]) }];
-    const result = await commitWrites(author, { [rel]: base[rel] }, plan, shortSubject("Add training example: ", input.question));
-    return { ...result, id };
+    const text = joinLines([...byStatus.waiting, ...rows]);
+    if (Buffer.byteLength(text) > TRAINING_FILE_MAX) {
+      throw new GrowInputError(
+        `training/waiting.jsonl would pass ${Math.round(TRAINING_FILE_MAX / 1024)} KB, the most the page can read. Approve or discard some waiting examples first`,
+      );
+    }
+    const subject = pairs.length === 1
+      ? shortSubject("Add training example: ", pairs[0].question)
+      : shortSubject(`Add ${pairs.length} training examples from `, title);
+    const result = await commitWrites(author, { [rel]: base[rel] }, [{ rel, text }], subject);
+    return { ...result, ids };
   });
 }
 

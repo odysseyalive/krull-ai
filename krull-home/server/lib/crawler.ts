@@ -239,7 +239,7 @@ async function checkBindSource(owner: Owner, key: string): Promise<string> {
 }
 
 /** The host path of the repo, from krull-home's own /workspace mount. */
-async function hostRepo(): Promise<string> {
+export async function hostRepo(): Promise<string> {
   const self = await docker.getContainer(SELF_CONTAINER).inspect();
   const mount = self.Mounts.find((m) => m.Destination === REPO && m.Type === "bind");
   if (!mount || !path.isAbsolute(mount.Source)) {
@@ -274,7 +274,7 @@ const num = (v: unknown): number => (typeof v === "number" && Number.isFinite(v)
 /* ---------- Images ---------- */
 
 /** A one-file tar (the Dockerfile) for the Docker build API. */
-function dockerfileTar(text: string): Buffer {
+export function dockerfileTar(text: string): Buffer {
   const body = Buffer.from(text, "utf8");
   const header = Buffer.alloc(512, 0);
   const put = (s: string, off: number, len: number) => header.write(s, off, len, "ascii");
@@ -295,7 +295,7 @@ function dockerfileTar(text: string): Buffer {
   return Buffer.concat([header, body, pad, Buffer.alloc(1024, 0)]);
 }
 
-async function imageExists(name: string): Promise<boolean> {
+export async function imageExists(name: string): Promise<boolean> {
   try {
     await docker.getImage(name).inspect();
     return true;

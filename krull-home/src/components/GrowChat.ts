@@ -3,10 +3,14 @@ import { toast } from "./Toast";
 import {
   GrowConflict,
   addGrowTrainingExample,
+  addGrowTrainingExamples,
   fetchGrow,
+  saveGrowDiscovery,
+  saveGrowPaper,
   saveGrowProject,
   saveGrowProof,
   type GrowAuthor,
+  type GrowExampleSourceKind,
   type GrowPayload,
   type GrowSaveResult,
 } from "../lib/api";
@@ -17,7 +21,10 @@ import {
  * the sources it found and any additions it proposes. A proposal is a card:
  * nothing is written until the user presses Accept, which calls the same
  * PUT /api/grow/* routes the page's own forms use (committed as Krull). A
- * proposed training example goes to PUT /api/grow/training, as waiting.
+ * proposed training example goes to PUT /api/grow/training, as waiting; a
+ * batch to PUT /api/grow/training-batch. A paper goes to PUT
+ * /api/grow/papers, which looks it up on arXiv, saves its record and then
+ * downloads it; a discovery to PUT /api/grow/discovery.
  *
  * The conversation lasts for the browser tab: it survives leaving the page
  * and coming back, and a reload (sessionStorage), but is not kept on disk.
@@ -27,7 +34,7 @@ import {
 
 interface ChatSource {
   n: number;
-  kind: "web" | "library";
+  kind: "web" | "library" | "paper";
   title: string;
   url: string;
   book?: string;
@@ -50,13 +57,24 @@ type Proposal =
     }
   | { id: string; kind: "sources"; proof: string; proofTitle: string; sources: string[] }
   | { id: string; kind: "step"; stage?: string; stageTitle: string; title: string; what: string; why: string }
+  | { id: string; kind: "training"; question: string; answer: string; source: ExampleSource }
+  | { id: string; kind: "training-batch"; examples: Array<{ question: string; answer: string }>; source: ExampleSource }
   | {
       id: string;
-      kind: "training";
-      question: string;
-      answer: string;
-      source: { kind: "theory" | "proof"; id: string; title: string };
-    };
+      kind: "paper";
+      arxiv: string;
+      title: string;
+      authors: string[];
+      published: string;
+      abs: string;
+      why: string;
+      theory: string;
+      theoryTitle: string;
+      onShelf: boolean;
+    }
+  | { id: string; kind: "discovery"; theory: string; theoryTitle: string; title: string; what: string; why: string; sources: string[] };
+
+type ExampleSource = { kind: GrowExampleSourceKind; id: string; title: string };
 
 type ChatEvent =
   | { type: "text"; delta: string }
@@ -213,6 +231,15 @@ async function acceptProposal(p: Proposal): Promise<GrowSaveResult> {
       answer: p.answer,
       source: { kind: p.source.kind, id: p.source.id },
     });
+  }
+  if (p.kind === "training-batch") {
+    return addGrowTrainingExamples({ author, source: { kind: p.source.kind, id: p.source.id }, examples: p.examples });
+  }
+  if (p.kind === "paper") {
+    return saveGrowPaper({ author, arxiv: p.arxiv, why: p.why, ...(p.theory ? { theory: p.theory } : {}) });
+  }
+  if (p.kind === "discovery") {
+    return saveGrowDiscovery({ author, theory: p.theory, title: p.title, what: p.what, why: p.why, sources: p.sources });
   }
   const d: GrowPayload = await fetchGrow();
   if (p.kind === "theory") {
@@ -507,7 +534,9 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
         a.target = "_blank";
         a.rel = "noopener noreferrer";
       }
-      li.append(a, el("span", "grow-chat__source-kind", s.kind === "library" ? `Library${s.book ? ` · ${s.book}` : ""}` : hostOf(s.url)));
+      const kind =
+        s.kind === "library" ? `Library${s.book ? ` · ${s.book}` : ""}` : s.kind === "paper" ? s.book ?? "arXiv" : hostOf(s.url);
+      li.append(a, el("span", "grow-chat__source-kind", kind));
       list.append(li);
     }
     details.append(summary, list);
@@ -523,9 +552,12 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
       sources: `Proposed sources · ${p.kind === "sources" ? p.proofTitle : ""}`,
       step: `Proposed next step · ${p.kind === "step" ? (p.stage ? p.stageTitle : `new stage: ${p.stageTitle}`) : ""}`,
       training: `Proposed training example · from ${p.kind === "training" ? p.source.title : ""}`,
+      "training-batch": `Proposed training examples · ${p.kind === "training-batch" ? `${p.examples.length} from ${p.source.title}` : ""}`,
+      paper: `Save to the research shelf${p.kind === "paper" && p.theoryTitle ? ` · for ${p.theoryTitle}` : ""}`,
+      discovery: `Proposed discovery · ${p.kind === "discovery" ? p.theoryTitle : ""}`,
     }[p.kind];
     card.append(el("p", "grow-chat__card-label", label));
-    if (p.kind !== "sources" && p.kind !== "training") card.append(el("h3", "grow-chat__card-title", p.title));
+    if (p.kind !== "sources" && p.kind !== "training" && p.kind !== "training-batch") card.append(el("h3", "grow-chat__card-title", p.title));
     const rows: Array<[string, string]> = [];
     if (p.kind === "proof") rows.push(["Claim", p.claim]);
     if (p.kind === "training") {
@@ -535,7 +567,22 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
         ["Why it matters", "Accepting adds it to the training set as waiting. You approve it there before any training run can use it, and it changes Krull's weights only after a run."],
       );
     }
-    if (p.kind !== "sources" && p.kind !== "training") rows.push(["What this is", p.what], ["Why it matters", p.why]);
+    if (p.kind === "training-batch") {
+      p.examples.forEach((e, k) => rows.push([`Question ${k + 1}`, e.question], [`Answer ${k + 1}`, e.answer]));
+      rows.push(["Why it matters", "Accepting adds them all to the training set as waiting. You approve or discard each one there."]);
+    }
+    if (p.kind === "paper") {
+      rows.push(
+        ["Authors", `${p.authors.slice(0, 6).join(", ")}${p.authors.length > 6 ? " et al." : ""}${p.published ? ` · ${p.published}` : ""}`],
+        ["arXiv", `${p.arxiv} · ${p.abs}`],
+        ["Why it matters", p.why],
+        ["What Accept does", p.onShelf
+          ? "It's already on the research shelf, so there's nothing to save."
+          : "Saves its record in your Grow documents, downloads the PDF from arXiv and turns it into text Krull can search and cite offline."],
+      );
+    }
+    if (p.kind === "discovery") rows.push(["What was found", p.what], ["Why it matters", p.why], ["Sources", p.sources.join("\n")]);
+    if (p.kind === "theory" || p.kind === "proof" || p.kind === "step") rows.push(["What this is", p.what], ["Why it matters", p.why]);
     if (p.kind === "proof") {
       rows.push(["How it is checked", p.check]);
       if (p.requires.length) rows.push(["Library needed", p.requires.join(", ")]);
@@ -549,7 +596,9 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
     card.append(dl);
 
     const actions = el("div", "grow-chat__card-actions");
-    if (entry.state === "accepted" || entry.state === "dismissed") {
+    if (p.kind === "paper" && p.onShelf && entry.state === "open") {
+      actions.append(el("span", "grow-chat__card-note", "Already on the research shelf."));
+    } else if (entry.state === "accepted" || entry.state === "dismissed") {
       actions.append(el("span", "grow-chat__card-note", entry.note ?? (entry.state === "accepted" ? "Saved." : "Dismissed.")));
     } else {
       const accept = button(entry.state === "saving" ? "Saving…" : "Accept", "btn btn--primary btn--sm");
