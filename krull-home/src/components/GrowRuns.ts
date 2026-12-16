@@ -8,6 +8,11 @@
  * that stays disabled with its reason until every item passes, the run's
  * live progress from its progress file with Cancel, and the runs on disk.
  * It says plainly what has run on this machine and what never has.
+ *
+ * Two methods (the trainer's --method): Examples (sft) learns the approved
+ * training examples; Preferences (dpo) learns the approved preference pairs,
+ * leaning toward the better answer of each. A run keeps the method it started
+ * with.
  */
 import { toast } from "./Toast";
 import type { EngineState } from "./GrowLoop";
@@ -16,9 +21,16 @@ import {
   fetchTrainLog,
   fetchTrainStatus,
   startTrainRun,
+  type TrainMethod,
   type TrainRun,
   type TrainStatus,
 } from "../lib/api";
+
+/** The trainer's defaults per method (train/krull_train.py DEFAULTS). */
+const METHOD_DEFAULTS: Record<TrainMethod, { epochs: string; lr: string }> = {
+  sft: { epochs: "3", lr: "0.0001" },
+  dpo: { epochs: "1", lr: "0.000005" },
+};
 
 /** What the loop diagram needs to know about training. */
 export interface TrainSummary {
@@ -59,7 +71,9 @@ export function GrowRuns(onSummary: (s: TrainSummary | null) => void): {
     ),
   );
   const intro = proseList([
-    ["What this is", "A LoRA run. It trains a small set of extra weights (an adapter) on top of Krull's full-precision BF16 weights, using the approved examples from the training set. Then the adapter is merged in, and halogen quant turns the result into a new .hgn version for the scoreboard below."],
+    ["What this is", "A LoRA run. It trains a small set of extra weights (an adapter) on top of Krull's full-precision BF16 weights. Then the adapter is merged in, and halogen quant turns the result into a new .hgn version for the scoreboard below."],
+    ["Two ways to train", "Examples teaches Krull to give answers like your approved examples (supervised fine-tuning). Preferences teaches it to lean toward the better of two answers, from your approved preference pairs (DPO); the untouched model is its yardstick, so no second copy of the weights is loaded. Examples suit a new skill or format; preferences suit what's easier to judge than to write."],
+    ["The score to beat", "Before training, score the current version with examples in the prompt on the Scoreboard. That's what Krull already does with no training at all; a trained version that can't beat it hasn't earned its hours."],
     ["The recipe", "Standard LoRA on the BF16 weights with PEFT and TRL on PyTorch for ROCm, not QLoRA. It trains the attention layers (both kinds) and the shared expert in every layer. Qwen4's 256 routed experts are one fused tensor per layer that ordinary LoRA can't reach; --experts on the command line tries PEFT's newer way of wrapping them, which has only run on a tiny test model."],
     ["Krull sleeps while it trains", "The engine has to be off for the whole run, because training needs the memory it holds. Chat, Open WebUI and krull-claude get no answers until you turn the engine back on with the switch in the top bar. A run takes hours."],
     ["What has been tested", "The trainer and the merge ran end to end on the CPU with a tiny random model of the same architecture (resume after a stop included). The training image builds on this machine, and its PyTorch lists this GPU (gfx1151). Nothing has run on the real 35B model or on the GPU: not a run, not the merge, not halogen quant on the result."],
@@ -73,6 +87,7 @@ export function GrowRuns(onSummary: (s: TrainSummary | null) => void): {
   let nameTouched = false;
   let busy: "start" | "cancel" | null = null;
   let log: { run: string; text: string } | null = null;
+  let method: TrainMethod = "sft";
   const settings = { epochs: "3", rank: "16", alpha: "32", lr: "0.0001", maxLen: "4096" };
   let timer: number | null = null;
   let settingsOpen = false;
@@ -113,6 +128,8 @@ export function GrowRuns(onSummary: (s: TrainSummary | null) => void): {
     }
     const st = status;
     const run = st.runs.find((r) => r.name === name) ?? null;
+    // A run that already started keeps its method.
+    if (run?.copied != null && run.method && run.method !== method) setMethod(run.method);
 
     if (st.active) body.append(activeBlock(st, st.runs.find((r) => r.name === st.active?.name) ?? null));
 
@@ -139,8 +156,10 @@ export function GrowRuns(onSummary: (s: TrainSummary | null) => void): {
       command(`./krull train prepare --name ${name || "NAME"}`),
     );
 
-    // Step B: the checklist and Start.
-    body.append(el("h3", "grow-subhead__title", "2. Check, then start"));
+    // Step B: the method, the checklist and Start.
+    body.append(el("h3", "grow-subhead__title", "2. Choose how, check, then start"));
+    body.append(methodChoice(st, run));
+    const dataCheck = method === "dpo" ? "preferences" : "examples";
     const checks = [
       {
         ok: !!run?.base && run.baseOk,
@@ -151,11 +170,13 @@ export function GrowRuns(onSummary: (s: TrainSummary | null) => void): {
             ? `data/heretic/work/${run.base.base}${run.base.heretic ? " (with the Heretic edit)" : ""}.`
             : `data/heretic/work/${run.base.base} is missing or incomplete; run prepare again.`,
       },
-      ...st.checks.map((c) =>
-        c.id === "examples" && run?.copied != null
-          ? { ok: true, label: c.label, detail: `This run already has its own copy of ${run.copied} examples, so it resumes with those.` }
-          : c,
-      ),
+      ...st.checks
+        .filter((c) => (c.id !== "examples" && c.id !== "preferences") || c.id === dataCheck)
+        .map((c) =>
+          c.id === dataCheck && run?.copied != null
+            ? { ok: true, label: c.label, detail: `This run already has its own copy of ${run.copied} ${method === "dpo" ? "pairs" : "examples"}, so it resumes with those.` }
+            : c,
+        ),
     ];
     const list = el("ul", "grow-train__checks");
     for (const c of checks) {
@@ -266,7 +287,7 @@ export function GrowRuns(onSummary: (s: TrainSummary | null) => void): {
     li.append(top);
     const facts: string[] = [];
     if (r.base) facts.push(`base ${r.base.source}${r.base.heretic ? " + Heretic" : ""}`);
-    if (r.copied !== null) facts.push(`${r.copied} examples`);
+    if (r.copied !== null) facts.push(r.method === "dpo" ? `preferences: ${r.copied} pairs` : `${r.copied} examples`);
     if (r.run?.steps) facts.push(`${r.run.steps} steps`);
     if (typeof r.run?.finalLoss === "number") facts.push(`final loss ${r.run.finalLoss.toFixed(3)}`);
     if (r.run?.startedAt) facts.push(`started ${time(r.run.startedAt)}`);
@@ -295,6 +316,46 @@ export function GrowRuns(onSummary: (s: TrainSummary | null) => void): {
       if (log?.run === r.name) li.append(el("pre", "grow-train__log", log.text));
     }
     return li;
+  }
+
+  function setMethod(m: TrainMethod): void {
+    // Settings still at the old method's defaults follow the new one's.
+    for (const k of ["epochs", "lr"] as const) if (settings[k] === METHOD_DEFAULTS[method][k]) settings[k] = METHOD_DEFAULTS[m][k];
+    method = m;
+  }
+
+  function methodChoice(st: TrainStatus, run: TrainRun | null): HTMLElement {
+    const fs = document.createElement("fieldset");
+    fs.className = "grow-train__method";
+    const legend = document.createElement("legend");
+    legend.className = "env-field__label";
+    legend.textContent = "Train on";
+    fs.append(legend);
+    const locked = run?.copied != null;
+    const opts: Array<[TrainMethod, string, string]> = [
+      ["sft", "Examples", `${st.approved} approved; at least ${st.minExamples} needed. Krull learns to answer like them.`],
+      ["dpo", "Preferences", `${st.preferences} approved pairs; at least ${st.minPreferences} needed. Krull learns to lean toward the better answer of each pair. A pair says less than a whole example, so it takes more of them before the model learns what made an answer better rather than something that just happened to differ, like length.`],
+    ];
+    for (const [value, label, why] of opts) {
+      const row = el("label", "grow-train__method-opt");
+      const input = document.createElement("input");
+      input.type = "radio";
+      input.name = "grow-train-method";
+      input.value = value;
+      input.checked = method === value;
+      input.disabled = locked && run?.method !== value;
+      input.addEventListener("change", () => {
+        if (!input.checked) return;
+        setMethod(value);
+        render();
+      });
+      const text = el("span", "grow-train__method-text");
+      text.append(el("strong", "", label), el("span", "", ` ${why}`));
+      row.append(input, text);
+      fs.append(row);
+    }
+    if (locked) fs.append(el("p", "grow-train__note", `This run started with ${run?.method === "dpo" ? "preferences" : "examples"} and keeps that method when it resumes.`));
+    return fs;
   }
 
   function settingsBlock(): HTMLElement {
@@ -335,14 +396,16 @@ export function GrowRuns(onSummary: (s: TrainSummary | null) => void): {
   }
 
   function cliSettings(): string {
+    const d = METHOD_DEFAULTS[method];
     const flags: Array<[string, string, string]> = [
-      ["--epochs", settings.epochs, "3"],
+      ["--method", method, "sft"],
+      ["--epochs", settings.epochs, d.epochs],
       ["--rank", settings.rank, "16"],
       ["--alpha", settings.alpha, "32"],
-      ["--lr", settings.lr, "0.0001"],
+      ["--lr", settings.lr, d.lr],
       ["--max-len", settings.maxLen, "4096"],
     ];
-    return flags.filter(([, v, d]) => v && v !== d).map(([f, v]) => ` ${f} ${v}`).join("");
+    return flags.filter(([, v, def]) => v && v !== def).map(([f, v]) => ` ${f} ${v}`).join("");
   }
 
   async function onStart(): Promise<void> {
@@ -352,6 +415,7 @@ export function GrowRuns(onSummary: (s: TrainSummary | null) => void): {
     try {
       const r = await startTrainRun({
         name,
+        method,
         epochs: n(settings.epochs),
         rank: n(settings.rank),
         alpha: n(settings.alpha),

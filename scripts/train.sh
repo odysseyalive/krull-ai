@@ -14,22 +14,26 @@
 #       model's behaviour; --no-heretic trains on the plain download
 #       (./krull heretic download). A base is shared by every run that uses
 #       the same SRC. Downloads about 72 GB the first time.
-#   run --name NAME [--epochs N] [--rank N] [--alpha N] [--lr X] [--max-len N]
-#       [--batch N] [--grad-accum N] [--save-steps N] [--experts]
-#       [--min-examples N] [--yes]
-#       LoRA (PEFT + TRL SFTTrainer) on data/grow/training/approved.jsonl, on
-#       the GPU with the engine unloaded. The approved file is copied into
-#       data/train/runs/NAME/ on the first start; checkpoints go there too,
-#       and the same command resumes from the newest one with the first
-#       start's settings. Krull Home's Training runs panel starts the same
-#       step with its Start button.
+#   run --name NAME [--method sft|dpo] [--epochs N] [--rank N] [--alpha N]
+#       [--lr X] [--max-len N] [--batch N] [--grad-accum N] [--save-steps N]
+#       [--beta X] [--experts] [--min-examples N] [--yes]
+#       LoRA on the GPU with the engine unloaded, one of two ways:
+#         sft (default): TRL SFTTrainer on data/grow/training/approved.jsonl,
+#           the approved examples (at least 50).
+#         dpo: TRL DPOTrainer on data/grow/training/preferences.jsonl, the
+#           approved preference pairs (at least 100); the reference is the
+#           base with the adapter disabled. --beta (default 0.1) is DPO's.
+#       The file is copied into data/train/runs/NAME/data/ on the first
+#       start; checkpoints go there too, and the same command resumes from
+#       the newest one with the first start's settings and method. Krull
+#       Home's Training runs panel starts the same step with its Start button.
 #   merge --name NAME [--yes]
 #       Fold the adapter into the BF16 base (PEFT merge_and_unload, CPU,
 #       about 70 GB of memory) -> data/train/work/NAME-merged/.
 #   quant --name NAME [--text FILE ...] [--yes]
 #       ./krull heretic quant on the merged model -> data/models/NAME/
 #       (krull-model.json source "train" with the recipe). Calibration text
-#       defaults to the run's approved examples. Strix Halo only, ~1.5 h.
+#       defaults to the run's own examples (or pairs). Strix Halo only, ~1.5 h.
 #   build
 #       Build the krull-train image (prepare does this too).
 #   status
@@ -54,6 +58,7 @@ HERETIC_DIR="$PROJECT_DIR/data/heretic"
 HWORK="$HERETIC_DIR/work"
 MODELS="$PROJECT_DIR/data/models"
 GROW_APPROVED="$PROJECT_DIR/data/grow/training/approved.jsonl"
+GROW_PREFERENCES="$PROJECT_DIR/data/grow/training/preferences.jsonl"
 ENV_FILE="${KRULL_ENV_FILE:-$PROJECT_DIR/.env}"
 HERETIC="$SCRIPT_DIR/heretic.sh"
 # shellcheck source=lib/krull-backend.sh
@@ -63,11 +68,15 @@ TRAINER=/opt/krull-train/krull_train.py
 # Below this many approved examples a LoRA mostly learns noise (and the page
 # keeps Start disabled); --min-examples lowers it for a test run.
 MIN_EXAMPLES=50
+# A preference pair teaches only the difference between two answers, and
+# with few of them DPO latches onto whatever happens to separate them
+# (length, a phrase). Same page rule: krull-home/server/lib/train.ts.
+MIN_PREFERENCES=100
 GB_RUN=5       # checkpoints (adapter + optimizer state, two kept)
 GB_MERGED=72   # merged BF16 copy
 
 die() { echo "ERROR: $*" >&2; exit 1; }
-usage() { sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; }
 
 ASSUME_YES=0
 confirm() {
@@ -236,11 +245,12 @@ cmd_prepare() {
 }
 
 cmd_run() {
-    local name="" min=$MIN_EXAMPLES args=() given=0
+    local name="" min="" method=sft args=() given=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --name) name="${2:-}"; shift 2 ;;
-            --epochs|--rank|--alpha|--lr|--max-len|--batch|--grad-accum|--save-steps)
+            --method) [[ "${2:-}" =~ ^(sft|dpo)$ ]] || die "--method is sft (examples) or dpo (preference pairs)"; method="$2"; given=1; shift 2 ;;
+            --epochs|--rank|--alpha|--lr|--max-len|--batch|--grad-accum|--save-steps|--beta)
                 [[ "${2:-}" =~ ^[0-9]+([.][0-9]+)?([eE]-?[0-9]+)?$ ]] || die "$1 needs a number"
                 args+=("$1" "$2"); given=1; shift 2 ;;
             --experts) args+=(--experts); given=1; shift ;;
@@ -255,26 +265,45 @@ cmd_run() {
     refuse_if_training
     check_owner
     base_of "$name"
-    local run="$RUNS/$name" copy="$RUNS/$name/data/approved.jsonl"
+    local run="$RUNS/$name" copy
     no_links "$RUNS" "$run"
-    if [ -f "$copy" ]; then
-        echo "[=] Resuming run $name with its own copy of the training set ($(grep -c . "$copy") examples)"
+    if [ -f "$run/data/approved.jsonl" ] || [ -f "$run/data/preferences.jsonl" ]; then
+        # A resumed run keeps its first start's settings and method (command.json).
         if [ -f "$run/command.json" ]; then
             [ "$given" = 0 ] || echo "    A resumed run keeps its first start's settings; the options given now are ignored."
             mapfile -t args < <(python3 -I -c 'import json,sys; [print(x) for x in json.load(open(sys.argv[1]))["args"]]' "$run/command.json")
+            method=sft
+            local i
+            for ((i = 0; i + 1 < ${#args[@]}; i++)); do [ "${args[$i]}" = --method ] && method="${args[$((i + 1))]}"; done
+        elif [ -f "$run/data/preferences.jsonl" ]; then
+            method=dpo
+        else
+            method=sft
         fi
+        if [ "$method" = dpo ]; then copy="$run/data/preferences.jsonl"; else copy="$run/data/approved.jsonl"; fi
+        [ -f "$copy" ] || die "run $name started as $method but has no data/$(basename "$copy"); start a new run instead"
+        echo "[=] Resuming run $name ($method) with its own copy ($(grep -c . "$copy") $([ "$method" = dpo ] && echo pairs || echo examples))"
     else
+        local src what
+        if [ "$method" = dpo ]; then
+            src="$GROW_PREFERENCES" copy="$run/data/preferences.jsonl" what="approved preference pairs"
+            min="${min:-$MIN_PREFERENCES}"
+        else
+            src="$GROW_APPROVED" copy="$run/data/approved.jsonl" what="approved examples"
+            min="${min:-$MIN_EXAMPLES}"
+        fi
         # The Grow repo is the repo owner's; still, never through a link.
-        no_links "$PROJECT_DIR/data" "$GROW_APPROVED" path
-        [ -f "$GROW_APPROVED" ] || die "data/grow/training/approved.jsonl does not exist; approve training examples on the Autopoiesis page first"
-        local n; n="$(grep -c . "$GROW_APPROVED" || true)"
+        no_links "$PROJECT_DIR/data" "$src" path
+        [ -f "$src" ] || die "data/grow/training/$(basename "$src") does not exist; approve $what on the Autopoiesis page first"
+        local n; n="$(grep -c . "$src" || true)"
         if [ "$n" -lt "$min" ]; then
-            die "only $n approved examples (at least $min wanted; a LoRA on fewer mostly learns noise). Approve more, or pass --min-examples N for a test run"
+            die "only $n $what (at least $min wanted; a LoRA on fewer mostly learns noise). Approve more, or pass --min-examples N for a test run"
         fi
         mkdir -p "$run/data"
-        cp --remove-destination -- "$GROW_APPROVED" "$copy"
+        cp --remove-destination -- "$src" "$copy"
+        [ "$method" = sft ] || args=(--method "$method" "${args[@]}")
         write_json "$run/command.json" '{"args": a, "startedBy": "./krull train run", "at": now}' "${args[@]}"
-        echo "[=] Run $name: $n approved examples copied into data/train/runs/$name/data/"
+        echo "[=] Run $name ($method): $n $what copied into data/train/runs/$name/data/"
     fi
     echo "    Base data/heretic/work/$BASE_REL (BF16, about 70 GB loaded into GPU memory). Hours, not minutes."
     echo "    Progress: data/train/runs/$name/progress.json, also shown on the Autopoiesis page."
@@ -348,25 +377,30 @@ cmd_quant() {
         mv -- "$dest.partial" "$dest"
     fi
     if [ ${#texts[@]} -eq 0 ]; then
-        # The run's own approved examples as calibration text: only their
-        # messages, one {"messages": [...]} per line.
-        local calib="$TWORK/$name-calibration.jsonl"
+        # The run's own examples as calibration text: only their messages,
+        # one {"messages": [...]} per line. A DPO run's are its pairs'
+        # prompts with the chosen answer.
+        local calib="$TWORK/$name-calibration.jsonl" data="$RUNS/$name/data/approved.jsonl"
+        [ -f "$data" ] || data="$RUNS/$name/data/preferences.jsonl"
         no_links "$TWORK" "$calib" path
-        no_links "$RUNS" "$RUNS/$name/data/approved.jsonl" path
+        no_links "$RUNS" "$data" path
         python3 -I -c '
 import json, sys
 src, out = sys.argv[1:3]
 n = 0
 with open(out, "w") as o:
     for line in open(src, encoding="utf-8"):
-        try: m = json.loads(line).get("messages")
+        try: ex = json.loads(line)
         except ValueError: continue
+        m = ex.get("messages")
+        if not m and isinstance(ex.get("prompt"), list) and isinstance(ex.get("chosen"), str):
+            m = ex["prompt"] + [{"role": "assistant", "content": ex["chosen"]}]
         if isinstance(m, list) and m:
             o.write(json.dumps({"messages": m}, ensure_ascii=False) + "\n"); n += 1
 print(n)
-' "$RUNS/$name/data/approved.jsonl" "$calib" >/dev/null
+' "$data" "$calib" >/dev/null
         texts=("$calib")
-        echo "[=] Calibration text: the run's approved examples (data/train/work/$name-calibration.jsonl)."
+        echo "[=] Calibration text: the run's own examples or pairs (data/train/work/$name-calibration.jsonl)."
         echo "    That is likely far less than the 262,144 tokens the published file used; pass --text FILE for more."
     fi
     local targs=() f

@@ -21,6 +21,7 @@ import {
   fetchModels,
   formatBytes,
   initGrow,
+  moveGrowPreference,
   moveGrowTrainingExample,
   saveGrowSettings,
   useImportedModel,
@@ -39,6 +40,7 @@ import {
   type GrowTheoryDraft,
   type GrowStorage,
   type GrowStorageItem,
+  type GrowPreferencePair,
   type GrowTrainingExample,
   type GrowTrainingSet,
   type ImportedModel,
@@ -391,6 +393,7 @@ export async function GrowPage(): Promise<HTMLElement> {
           ["Why it matters", "Facts go in the Library and help right away. Skills, like how to reason through a kind of problem, only stick when they're trained in. A training run reads the approved examples from here."],
         ]),
       );
+      panel.append(preferencesBlock(t));
       return;
     }
     const waiting = t.examples.filter((e) => e.status === "waiting");
@@ -411,6 +414,95 @@ export async function GrowPage(): Promise<HTMLElement> {
       details.append(summary, list);
       panel.append(details);
     }
+    panel.append(preferencesBlock(t));
+  }
+
+  /** Preference pairs for a DPO run: what they are, the waiting ones to approve, the approved ones. */
+  function preferencesBlock(t: GrowTrainingSet): HTMLElement {
+    const box = el("div", "grow-training__prefs");
+    box.append(el("h3", "grow-subhead__title", "Preference pairs (for preference training)"));
+    const p = t.preferences ?? { counts: { waiting: 0, approved: 0 }, pairs: [], unreadable: 0, bytes: { waiting: 0, approved: 0 } };
+    box.append(
+      proseList([
+        ["What this is", "Two answers to the same question, and which one is better. A preference run (DPO) trains Krull to lean toward the better kind of answer, instead of copying one answer word for word. It suits things that are easier to judge than to write: tone, how much to say, when to admit it doesn't know."],
+        ["Where they come from", "In the chat, press Compare two answers under a reply: Krull writes a second one and you pick the better. Your pick is the approval, so it goes straight to the approved pairs. Self-training also offers a right-vs-wrong pair for each proof that got both; those wait here for you."],
+      ]),
+    );
+    const tiles = el("div", "grow-counts");
+    for (const [n, label, why] of [
+      [p.counts.waiting, "Waiting", "pairs Krull made, for you to check"],
+      [p.counts.approved, "Approved", "ready for a preference run"],
+    ] as Array<[number, string, string]>) {
+      const d = el("div", "grow-count");
+      d.append(el("span", "grow-count__n", String(n)), el("span", "grow-count__label", label), el("span", "grow-count__why", why));
+      tiles.append(d);
+    }
+    box.append(tiles);
+    if (p.unreadable) box.append(el("p", "grow-empty", `${p.unreadable} line${p.unreadable === 1 ? "" : "s"} in the preference files can't be read here; kept as they are.`));
+    const waiting = p.pairs.filter((x) => x.status === "waiting");
+    const approved = p.pairs.filter((x) => x.status === "approved");
+    if (waiting.length) {
+      const list = el("ul", "grow-list");
+      for (const x of waiting) list.append(pairCard(x, true));
+      box.append(list);
+    }
+    if (approved.length) {
+      const details = document.createElement("details");
+      details.className = "grow-details";
+      const summary = document.createElement("summary");
+      summary.textContent = `Approved pairs (${p.counts.approved})`;
+      const list = el("ul", "grow-list");
+      for (const x of approved) list.append(pairCard(x, false));
+      details.append(summary, list);
+      box.append(details);
+    }
+    return box;
+  }
+
+  function pairCard(x: GrowPreferencePair, actions: boolean): HTMLElement {
+    const li = el("li", "grow-card");
+    const q = x.prompt[x.prompt.length - 1]?.content ?? "";
+    const rows: Array<[string, string]> = [
+      ["Question", q],
+      ["Better answer", x.chosen],
+      ["Worse answer", x.rejected],
+      [
+        "Who chose",
+        x.method === "compare"
+          ? `You, comparing two of Krull's answers in the chat · ${formatDate(x.added)}`
+          : x.grade === "exact"
+            ? `The proof's check: the better answer matched its expected result and the worse one didn't · ${formatDate(x.added)}`
+            : `Krull grading itself (self-graded, weak), on ${x.source.title || "a proof"} · ${formatDate(x.added)}`,
+      ],
+    ];
+    if (x.prompt.length > 1) rows.splice(1, 0, ["Earlier in the conversation", `${x.prompt.length - 1} turn${x.prompt.length === 2 ? "" : "s"} before this question are kept with the pair.`]);
+    li.append(proseList(rows));
+    if (actions) {
+      const row = el("div", "env-form__actions");
+      const busy = movingExample === x.id;
+      const approve = button(busy ? "Saving…" : "Approve", "btn btn--primary btn--sm");
+      const discard = button("Discard", "btn btn--ghost btn--sm");
+      approve.disabled = discard.disabled = movingExample !== null;
+      approve.setAttribute("aria-label", `Approve pair: ${q.slice(0, 80)}`);
+      discard.setAttribute("aria-label", `Discard pair: ${q.slice(0, 80)}`);
+      const move = async (action: "approve" | "discard"): Promise<void> => {
+        movingExample = x.id;
+        renderTraining();
+        try {
+          const r = await moveGrowPreference(x.id, action);
+          toast(r.committed ? `Saved: ${r.subject ?? "changes"}` : "No changes to save.", r.committed ? "success" : "info");
+        } catch (err) {
+          toast(`Couldn't save it: ${(err as Error).message}`, "error", 7000);
+        }
+        movingExample = null;
+        await load();
+      };
+      approve.addEventListener("click", () => void move("approve"));
+      discard.addEventListener("click", () => void move("discard"));
+      row.append(approve, discard);
+      li.append(row);
+    }
+    return li;
   }
 
   /** The switch for examples in the prompt: approved examples shown to Krull before it answers, no training. */

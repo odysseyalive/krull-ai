@@ -22,6 +22,7 @@ export function GrowStar(onSaved: () => void): { el: HTMLElement; setEngine: (s:
   let k = "4";
   let temperature = "0.7";
   let exactOnly: boolean | null = null;
+  let pairs = true;
   let timer: number | null = null;
   let loads = 0;
   let savedSeen = -1;
@@ -35,8 +36,9 @@ export function GrowStar(onSaved: () => void): { el: HTMLElement; setEngine: (s:
     if (!(status instanceof Error)) {
       if (exactOnly === null) exactOnly = status.available.exact > 0;
       // New examples reached the waiting list: the panel reloads to show them.
-      if (savedSeen >= 0 && status.saved > savedSeen) onSaved();
-      savedSeen = status.saved;
+      const made = status.saved + status.pairs;
+      if (savedSeen >= 0 && made > savedSeen) onSaved();
+      savedSeen = made;
     }
     const focused = document.activeElement;
     if (!(focused instanceof HTMLInputElement && box.contains(focused))) render();
@@ -54,6 +56,7 @@ export function GrowStar(onSaved: () => void): { el: HTMLElement; setEngine: (s:
         ["What this is", "Krull learning from its own successes. It answers each of your proofs with a check several times, a little differently each time. The answers that pass the same check \"Score this version\" uses are added to the waiting list below, as examples of reasoning that worked."],
         ["Which passes to trust", "Only a proof whose Check names the expected result (\"Expected: 42\") gives an exact grade, and only those passes are trustworthy. Without one, Krull grades its own answer, which is weak: it can approve its own mistakes. Each example says which it got, and you approve or discard every one."],
         ["When it gets one wrong every time", "That proof is listed when the run ends. It's a good candidate for an example you write by hand."],
+        ["Preference pairs too", "When a proof gets both a right and a wrong answer, the two can be kept as a pair: the right one preferred over the wrong one. Pairs are what a preference (DPO) training run learns from, and they wait for your approval like examples do."],
       ]),
     );
     if (status === null) {
@@ -86,6 +89,15 @@ export function GrowStar(onSaved: () => void): { el: HTMLElement; setEngine: (s:
       });
       only.append(cb, el("span", "", `Only proofs with an Expected line (${exact} of ${exact + judge})`));
       box.append(only);
+      const pl = el("label", "grow-training__switch");
+      const pc = document.createElement("input");
+      pc.type = "checkbox";
+      pc.checked = pairs;
+      pc.addEventListener("change", () => {
+        pairs = pc.checked;
+      });
+      pl.append(pc, el("span", "", "Also keep a right-vs-wrong pair per proof, for preference training"));
+      box.append(pl);
     }
 
     const total = exactOnly ? exact : exact + judge;
@@ -121,7 +133,7 @@ export function GrowStar(onSaved: () => void): { el: HTMLElement; setEngine: (s:
     if (running) {
       const st = el("div", "grow-card grow-train__active");
       st.setAttribute("role", "status");
-      st.append(el("p", "grow-train__facts", `Self-training: ${s.done} of ${s.total} proofs done · ${s.saved} passing answer${s.saved === 1 ? "" : "s"} saved${s.current ? ` · now: ${s.current}` : ""}`));
+      st.append(el("p", "grow-train__facts", `Self-training: ${s.done} of ${s.total} proofs done · ${s.saved} passing answer${s.saved === 1 ? "" : "s"} saved${s.pairs ? ` · ${s.pairs} pair${s.pairs === 1 ? "" : "s"}` : ""}${s.current ? ` · now: ${s.current}` : ""}`));
       const stop = button("Cancel self-training", "btn btn--ghost btn--sm");
       stop.addEventListener("click", async () => {
         await cancelStar().catch(() => undefined);
@@ -142,7 +154,7 @@ export function GrowStar(onSaved: () => void): { el: HTMLElement; setEngine: (s:
         el(
           "p",
           "grow-train__note",
-          `${running ? "So far" : s.state === "cancelled" ? "Before it was cancelled" : "Last run"}: ${s.saved} passing answer${s.saved === 1 ? "" : "s"} from ${good.length} proof${good.length === 1 ? "" : "s"} added to the waiting list (${s.k} tries each, temperature ${s.temperature}).`,
+          `${running ? "So far" : s.state === "cancelled" ? "Before it was cancelled" : "Last run"}: ${s.saved} passing answer${s.saved === 1 ? "" : "s"} from ${good.length} proof${good.length === 1 ? "" : "s"} added to the waiting list${s.pairs ? `, and ${s.pairs} preference pair${s.pairs === 1 ? "" : "s"}` : ""} (${s.k} tries each, temperature ${s.temperature}).`,
         ),
       );
       if (never.length) {
@@ -161,7 +173,7 @@ export function GrowStar(onSaved: () => void): { el: HTMLElement; setEngine: (s:
     busy = true;
     render();
     try {
-      await startStar({ k: Number(k), temperature: Number(temperature), exactOnly: !!exactOnly });
+      await startStar({ k: Number(k), temperature: Number(temperature), exactOnly: !!exactOnly, pairs });
       savedSeen = 0;
     } catch (err) {
       toast(`Self-training didn't start: ${(err as Error).message}`, "error", 9000);

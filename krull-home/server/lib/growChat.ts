@@ -1132,8 +1132,8 @@ ${shapeText(shape, eng.context, eng.model)}
 3. Theories & proofs: the Grow documents, kept in git; you test each proof. Works today.
 4. Build a training set: findings turned into examples (JSONL). Works today: you propose examples here, "Draft examples" on a supported proof or a discovery has you write a few on your own, and "Self-train from proofs" keeps the answers of yours that passed a proof's check (STaR). Every example waits until the user approves it. Approved examples can also be shown to you before you answer, with no training ("Use approved examples in Krull's answers" on the Training set panel); when that is on, they come first below.
 5. Unload Krull: the engine stops, which frees the memory training needs. The user does it with the Engine switch in the top bar.
-6. Train a LoRA: PyTorch on ROCm, with PEFT and TRL. Not set up yet.
-7. Merge & convert: merge the LoRA into the BF16 weights, then halogen quant to a new .hgn. Not set up yet.
+6. Train a LoRA: PyTorch on ROCm, with PEFT and TRL, one of two ways: from the approved examples (supervised fine-tuning), or from approved preference pairs, two answers to one question with the better one marked (DPO, with the untouched model as the yardstick). The user collects pairs with "Compare two answers" under your latest reply, and self-training offers right-vs-wrong pairs from proofs. Set up, never run on this machine.
+7. Merge & convert: merge the LoRA into the BF16 weights, then halogen quant to a new .hgn. Set up, never run on this machine.
 8. Wake & score: load the new version and score it on the proofs. Works today: "Score this version" runs every proof with a check against the loaded version, plain or with the approved examples in the prompt; that second score is the baseline a trained version has to beat. lm-eval is not set up.
 9. Keep or roll back: the user decides; every version stays on disk, and switching between them works today.
 

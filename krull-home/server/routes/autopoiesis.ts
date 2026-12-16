@@ -3,14 +3,14 @@
  * kept apart from routes/grow.ts:
  *
  *   GET  /api/grow/train          checklist, active run, runs on disk (lib/train.ts)
- *   POST /api/grow/train/start    {name, epochs?, rank?, alpha?, lr?, maxLen?}
+ *   POST /api/grow/train/start    {name, method?: "sft" | "dpo", epochs?, rank?, alpha?, lr?, maxLen?}
  *   POST /api/grow/train/cancel   stop the page's run (the checkpoint stays)
  *   GET  /api/grow/train/log      the page's run container's last lines
  *   GET  /api/grow/scores         scores per version, the scoring job (lib/growScore.ts)
  *   POST /api/grow/scores/run     {prompt?: "plain" | "examples"} score the loaded version on the proof suite
  *   POST /api/grow/scores/cancel
  *   GET  /api/grow/star           self-training's job and the proofs it could ask (lib/growStar.ts)
- *   POST /api/grow/star/run       {k?, temperature?, exactOnly?} ask each proof K times, keep the passes
+ *   POST /api/grow/star/run       {k?, temperature?, exactOnly?, pairs?} ask each proof K times, keep the passes
  *   POST /api/grow/star/cancel
  */
 import { Router, type Response } from "express";
@@ -51,8 +51,10 @@ router.post("/grow/train/start", async (req, res) => {
   try {
     const b = (req.body ?? {}) as Record<string, unknown>;
     if (typeof b.name !== "string") throw new TrainError(400, "name is required");
+    if (b.method !== undefined && b.method !== "sft" && b.method !== "dpo") throw new TrainError(400, "method must be sft or dpo");
     const input: StartInput = {
       name: b.name,
+      method: b.method as StartInput["method"],
       epochs: num(b.epochs, "epochs"),
       rank: num(b.rank, "rank"),
       alpha: num(b.alpha, "alpha"),
@@ -119,8 +121,18 @@ router.post("/grow/star/run", async (req, res) => {
       if (typeof v !== "number") throw new ScoreError(400, `${field} must be a number`);
       return v;
     };
-    if (b.exactOnly !== undefined && typeof b.exactOnly !== "boolean") throw new ScoreError(400, "exactOnly must be true or false");
-    res.json({ ok: true, job: await startStar({ k: n(b.k, "k"), temperature: n(b.temperature, "temperature"), exactOnly: b.exactOnly as boolean | undefined }) });
+    for (const f of ["exactOnly", "pairs"]) {
+      if (b[f] !== undefined && typeof b[f] !== "boolean") throw new ScoreError(400, `${f} must be true or false`);
+    }
+    res.json({
+      ok: true,
+      job: await startStar({
+        k: n(b.k, "k"),
+        temperature: n(b.temperature, "temperature"),
+        exactOnly: b.exactOnly as boolean | undefined,
+        pairs: b.pairs as boolean | undefined,
+      }),
+    });
   } catch (err) {
     fail(res, err);
   }

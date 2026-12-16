@@ -53,7 +53,7 @@ const STEPS: Step[] = [
   { n: 3, title: "Theories & proofs", tools: "Grow documents in git · Krull tests each proof", col: 3, row: 1, arrow: "right" },
   { n: 4, title: "Build a training set", tools: "Findings → examples · STaR from proofs · or shown in the prompt", col: 4, row: 1, arrow: "none" },
   { n: 5, title: "Unload Krull", tools: "Engine stop · frees memory", col: 5, row: 3, arrow: "left" },
-  { n: 6, title: "Train a LoRA", tools: "PyTorch ROCm · PEFT, TRL", col: 4, row: 3, arrow: "left" },
+  { n: 6, title: "Train a LoRA", tools: "PEFT, TRL · from examples (SFT) or preferences (DPO)", col: 4, row: 3, arrow: "left" },
   { n: 7, title: "Merge & convert", tools: "PEFT merge · halogen quant → .hgn", col: 3, row: 3, arrow: "left" },
   { n: 8, title: "Wake & score", tools: "New version loaded · proofs, lm-eval", col: 2, row: 3, arrow: "left" },
   { n: 9, title: "Keep or roll back", tools: "You decide · versions kept on disk", col: 1, row: 3, arrow: "none" },
@@ -107,7 +107,7 @@ function stateOf(n: number, s: LoopState): { works: Works; detail: string } {
       if (s.train?.running) return { works: s.train.trained ? "works" : "ready", detail: "Training now; Krull is asleep" };
       return s.train?.trained
         ? { works: "works", detail: "A run finished on this machine" }
-        : { works: "ready", detail: "Set up; never run on this machine" };
+        : { works: "ready", detail: "Examples or preferences · set up, never run on this machine" };
     case 7:
       if (s.train?.converted) return { works: "works", detail: "A trained version reached data/models" };
       return { works: "ready", detail: s.train?.trained ? "Merge & quant are next" : "Set up; never run on this machine" };

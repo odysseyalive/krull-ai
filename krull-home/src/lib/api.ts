@@ -791,7 +791,27 @@ export interface GrowTrainingExample {
   added: string;
   status: GrowTrainingStatus;
 }
+export interface GrowPreferencePair {
+  id: string;
+  prompt: Array<{ role: "user" | "assistant"; content: string }>;
+  chosen: string;
+  rejected: string;
+  source: { kind: "chat" | "proof"; id: string; title: string };
+  author: GrowAuthor;
+  model?: string;
+  method: "compare" | "star";
+  grade?: "exact" | "self";
+  added: string;
+  status: "waiting" | "approved";
+}
 export interface GrowTrainingSet {
+  /** Preference pairs for a DPO run (training/preferences*.jsonl). */
+  preferences?: {
+    counts: { waiting: number; approved: number };
+    pairs: GrowPreferencePair[];
+    unreadable: number;
+    bytes: { waiting: number; approved: number };
+  };
   counts: Record<GrowTrainingStatus, number>;
   /** Waiting and approved examples, newest first (the server caps each list). */
   examples: GrowTrainingExample[];
@@ -829,6 +849,34 @@ export async function addGrowTrainingExample(body: {
 /** Approve (move to approved.jsonl) or discard one waiting example. One commit. */
 export async function moveGrowTrainingExample(id: string, action: "approve" | "discard"): Promise<GrowSaveResult> {
   const res = await fetch(`/api/grow/training/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ author: "user", action }),
+  });
+  if (res.status === 409) throw new GrowConflict(await errorText(res));
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as GrowSaveResult;
+}
+
+/** The user's pick in the chat's "Compare two answers": straight to training/preferences.jsonl. One commit. */
+export async function addGrowPreference(body: {
+  prompt: Array<{ role: "user" | "assistant"; content: string }>;
+  chosen: string;
+  rejected: string;
+}): Promise<GrowSaveResult & { id: string }> {
+  const res = await fetch("/api/grow/preferences", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ author: "user", ...body }),
+  });
+  if (res.status === 409) throw new GrowConflict(await errorText(res));
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as GrowSaveResult & { id: string };
+}
+
+/** Approve or discard one waiting preference pair (from self-training). One commit. */
+export async function moveGrowPreference(id: string, action: "approve" | "discard"): Promise<GrowSaveResult> {
+  const res = await fetch(`/api/grow/preferences/${encodeURIComponent(id)}`, {
     method: "PUT",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ author: "user", action }),
@@ -1158,6 +1206,8 @@ export interface TrainRun {
     args?: Record<string, unknown>;
   } | null;
   command: { args: string[]; startedBy?: string; at?: string } | null;
+  /** The method of the run's first start (sft: examples, dpo: preference pairs), or null before it. */
+  method: TrainMethod | null;
   copied: number | null;
   adapter: boolean;
   merged: boolean;
@@ -1172,10 +1222,14 @@ export interface TrainCheck {
   detail: string;
 }
 
+export type TrainMethod = "sft" | "dpo";
+
 export interface TrainStatus {
   checks: TrainCheck[];
   approved: number;
   minExamples: number;
+  preferences: number;
+  minPreferences: number;
   image: { name: string; built: boolean };
   engine: { backend: string | null; state: string };
   free: number;
@@ -1185,6 +1239,7 @@ export interface TrainStatus {
 
 export interface TrainStartInput {
   name: string;
+  method?: TrainMethod;
   epochs?: number;
   rank?: number;
   alpha?: number;
@@ -1302,6 +1357,7 @@ export interface StarProof {
   tries: number;
   passed: number;
   saved: number;
+  pair: boolean;
   errors: number;
 }
 
@@ -1317,6 +1373,7 @@ export interface StarJob {
   error?: string;
   proofs: StarProof[];
   saved: number;
+  pairs: number;
   model?: string;
 }
 
@@ -1326,7 +1383,7 @@ export async function fetchStar(): Promise<StarJob & { available: { exact: numbe
   return (await res.json()) as StarJob & { available: { exact: number; judge: number } };
 }
 
-export async function startStar(input: { k: number; temperature: number; exactOnly: boolean }): Promise<StarJob> {
+export async function startStar(input: { k: number; temperature: number; exactOnly: boolean; pairs: boolean }): Promise<StarJob> {
   const res = await fetch("/api/grow/star/run", {
     method: "POST",
     headers: { "content-type": "application/json" },

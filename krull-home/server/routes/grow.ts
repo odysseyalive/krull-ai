@@ -6,8 +6,10 @@ import {
   GrowUnsafeRepoError,
   ID_RE,
   STATUSES,
+  addPreferences,
   addTrainingExample,
   initGrowRepo,
+  movePreference,
   isDocPath,
   moveTrainingExample,
   readGrow,
@@ -365,6 +367,45 @@ router.put("/grow/training/:id", async (req, res) => {
     if (!id) throw new BadInput("id is required");
     if (body.action !== "approve" && body.action !== "discard") throw new BadInput("action must be approve or discard");
     res.json({ ok: true, ...(await moveTrainingExample(authorOf(body.author), id, body.action)) });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+/* The caps a preference pair gets: the chat's turns and characters (CHAT below). */
+const PAIR = { turns: 12, chars: 8000 };
+
+/**
+ * A preference pair the user picked in the chat's "Compare two answers":
+ * {prompt: the conversation up to the question, chosen, rejected}. The pick
+ * is the approval, so it goes straight to training/preferences.jsonl. One commit.
+ */
+router.put("/grow/preferences", async (req, res) => {
+  try {
+    const body = obj(req.body, "body");
+    const prompt = arr(body.prompt, "prompt", PAIR.turns).map((m0, n) => {
+      const m = obj(m0, `prompt[${n}]`);
+      if (m.role !== "user" && m.role !== "assistant") throw new BadInput(`prompt[${n}].role must be user or assistant`);
+      return { role: m.role, content: text(m.content, `prompt[${n}].content`, PAIR.chars, true) } as { role: "user" | "assistant"; content: string };
+    });
+    if (!prompt.length || prompt[prompt.length - 1].role !== "user") throw new BadInput("prompt must end with the user's question");
+    const chosen = text(body.chosen, "chosen", PAIR.chars, true);
+    const rejected = text(body.rejected, "rejected", PAIR.chars, true);
+    const result = await addPreferences(authorOf(body.author), "approved", [{ prompt, chosen, rejected, source: { kind: "chat" }, method: "compare" }]);
+    res.json({ ok: true, ...result, id: result.ids[0] });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+/** Approve or discard one waiting preference pair (from self-training). One commit. */
+router.put("/grow/preferences/:id", async (req, res) => {
+  try {
+    const body = obj(req.body, "body");
+    const id = idOf(req.params.id, "id");
+    if (!id) throw new BadInput("id is required");
+    if (body.action !== "approve" && body.action !== "discard") throw new BadInput("action must be approve or discard");
+    res.json({ ok: true, ...(await movePreference(authorOf(body.author), id, body.action)) });
   } catch (err) {
     fail(res, err);
   }
