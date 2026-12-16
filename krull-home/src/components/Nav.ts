@@ -6,8 +6,8 @@ import { EngineToggle } from "./EngineToggle";
 const LINKS: Array<{ href: string; label: string }> = [
   { href: "/", label: "Home" },
   { href: "/library", label: "Library" },
-  { href: "/settings", label: "Settings" },
   { href: "/autopoiesis", label: "Autopoiesis" },
+  { href: "/settings", label: "Settings" },
   { href: "/about", label: "About" },
 ];
 
