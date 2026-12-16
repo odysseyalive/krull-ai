@@ -1,5 +1,6 @@
 import { UpdateButton } from "./UpdateButton";
 import { HardwarePill } from "./HardwarePill";
+import { EngineToggle } from "./EngineToggle";
 
 /** Persistent top navigation. Sticky, glassy. */
 const LINKS: Array<{ href: string; label: string }> = [
@@ -43,10 +44,12 @@ export function Nav(currentPath: string): HTMLElement {
 
   // Right-side actions: hardware status pill (GPU/CPU + free memory)
   // sits to the LEFT of the Update button so the user sees their
-  // available memory budget at a glance from anywhere in the app.
+  // available memory budget at a glance from anywhere in the app. The
+  // Engine switch sits right beside it, because unloading the model is
+  // what frees most of that memory.
   const actions = document.createElement("div");
   actions.className = "krull-nav__actions";
-  actions.append(HardwarePill(), UpdateButton());
+  actions.append(HardwarePill(), EngineToggle(), UpdateButton());
 
   inner.append(brand, center, actions);
   nav.append(inner);

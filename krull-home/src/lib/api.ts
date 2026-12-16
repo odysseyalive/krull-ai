@@ -1004,3 +1004,28 @@ export async function finishLibraryImport(
 export async function cancelLibraryImport(id: string): Promise<void> {
   await importJson(await fetch(`/api/library/import/${encodeURIComponent(id)}`, { method: "DELETE" }));
 }
+
+/* ---------- Model engine switch (top bar) ---------- */
+
+/** "external": Strata, on the host, has no switch here. "starting"/"stopping": a change is under way. */
+export type EngineState = "running" | "stopped" | "starting" | "stopping" | "missing" | "external" | "unknown";
+
+export interface EngineStatus {
+  backend: string | null;
+  container: string | null;
+  state: EngineState;
+  /** Docker's health check while running: "starting" while the model loads, then "healthy". */
+  health: string | null;
+}
+
+export async function fetchEngine(): Promise<EngineStatus> {
+  const res = await fetch("/api/engine");
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as EngineStatus;
+}
+
+export async function setEngine(action: "start" | "stop"): Promise<EngineStatus> {
+  const res = await fetch(`/api/engine/${action}`, { method: "POST" });
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as EngineStatus;
+}

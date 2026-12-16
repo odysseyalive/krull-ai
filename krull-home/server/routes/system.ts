@@ -1,6 +1,14 @@
 import { Router } from "express";
-import { isRestartable, restartContainer } from "../lib/docker.js";
+import {
+  engineContainerState,
+  isRestartable,
+  restartContainer,
+  startEngine,
+  stopEngine,
+  type EngineContainer,
+} from "../lib/docker.js";
 import { detectHardware } from "../lib/hardware.js";
+import { readEngineConfig } from "../lib/models.js";
 
 const router = Router();
 
@@ -17,6 +25,74 @@ router.get("/system/hardware", async (_req, res) => {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     res.status(500).json({ error: message });
+  }
+});
+
+/**
+ * The model engine's switch (the top bar's Engine toggle). It does what
+ * ./krull engine stop|start does for the container that holds the model:
+ * krull-halogen on Halogen, krull-llm on the CPU (krull-llm-relay is a
+ * socat forwarder that holds no memory and is left alone). Stopping frees
+ * the model's memory, for training or anything else, while the rest of
+ * Krull keeps running. Strata runs on the host, outside Docker, so it has
+ * no switch here. One change at a time: a second request while one is
+ * under way gets 409.
+ */
+function engineContainer(backend: string | null): EngineContainer | null {
+  if (backend === "halogen") return "krull-halogen";
+  if (backend === "llamacpp") return "krull-llm";
+  return null;
+}
+
+let engineBusy: "starting" | "stopping" | null = null;
+
+async function engineStatus(): Promise<Record<string, unknown>> {
+  const { backend } = await readEngineConfig();
+  const container = engineContainer(backend);
+  if (!container) return { backend, container: null, state: backend === "strata" ? "external" : "missing", health: null };
+  const { state, health } = await engineContainerState(container);
+  return { backend, container, state: engineBusy ?? state, health };
+}
+
+router.get("/engine", async (_req, res) => {
+  try {
+    res.json(await engineStatus());
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+router.post("/engine/:action", async (req, res) => {
+  const action = req.params.action;
+  if (action !== "start" && action !== "stop") {
+    res.status(404).json({ error: `unknown engine action: ${action}` });
+    return;
+  }
+  if (engineBusy) {
+    res.status(409).json({ error: `the engine is already ${engineBusy}` });
+    return;
+  }
+  try {
+    const { backend } = await readEngineConfig();
+    const container = engineContainer(backend);
+    if (!container) {
+      res.status(409).json({
+        error: backend === "strata"
+          ? "Strata runs on the host, outside Docker; stop or start it with Strata's own command"
+          : "no engine has been picked yet; run ./krull start",
+      });
+      return;
+    }
+    engineBusy = action === "start" ? "starting" : "stopping";
+    try {
+      if (action === "start") await startEngine(container);
+      else await stopEngine(container);
+    } finally {
+      engineBusy = null;
+    }
+    res.json(await engineStatus());
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
 

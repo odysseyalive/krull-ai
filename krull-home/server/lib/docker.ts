@@ -154,6 +154,41 @@ export async function stopEngine(name: EngineContainer): Promise<void> {
   }
 }
 
+/**
+ * Start an engine container that exists but is stopped (the top bar's
+ * Engine switch). A container that was never created needs compose
+ * (./krull engine start or ./krull start), which this server does not run.
+ */
+export async function startEngine(name: EngineContainer): Promise<void> {
+  if (!ENGINES.has(name)) throw new Error(`refusing to start non-engine container: ${name}`);
+  try {
+    await docker.getContainer(name).start();
+  } catch (err) {
+    const code = (err as { statusCode?: number }).statusCode;
+    if (code === 304) return; // already running
+    if (code === 404) throw new Error(`${name} has not been created yet; run ./krull engine start once from a shell`);
+    throw err;
+  }
+}
+
+export interface EngineContainerState {
+  state: "running" | "stopped" | "missing" | "unknown";
+  /** Docker's health check result while running ("starting", "healthy", "unhealthy"), else null. */
+  health: string | null;
+}
+
+/** Whether an engine container is up, and its health while it is. */
+export async function engineContainerState(name: EngineContainer): Promise<EngineContainerState> {
+  try {
+    const info = await docker.getContainer(name).inspect();
+    if (!info.State.Running) return { state: "stopped", health: null };
+    return { state: "running", health: info.State.Health?.Status ?? null };
+  } catch (err) {
+    if ((err as { statusCode?: number }).statusCode === 404) return { state: "missing", health: null };
+    return { state: "unknown", health: null };
+  }
+}
+
 async function recreate(
   name: string,
   makePatch: (info: Docker.ContainerInspectInfo) => RecreatePatch,
