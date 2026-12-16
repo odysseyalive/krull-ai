@@ -8,7 +8,7 @@
  *
  * Plain HTML and CSS (a grid; the arrows are pseudo-elements), so each step
  * is a real button: it scrolls to that step's panel. Each one says whether
- * it works today, partly, or is not set up yet, from the page's real state
+ * it works today, partly, is ready to try, or is not set up yet, from the page's real state
  * where there is one, and the step Krull is on is marked.
  */
 
@@ -26,9 +26,14 @@ export interface LoopState {
   versions: number | null;
   /** The step Krull is on, or null. */
   current: number | null;
+  /** Training runs on this machine (GrowRuns.ts); null while loading or unreadable. */
+  train: { trained: boolean; converted: boolean; running: boolean; runs: number } | null;
+  /** Whether any version has a proof-suite score; null while loading. */
+  scored: boolean | null;
 }
 
-type Works = "works" | "partly" | "not-yet" | "unknown";
+/** "ready": set up and can be tried, but has never run on this machine. */
+type Works = "works" | "partly" | "ready" | "not-yet" | "unknown";
 
 interface Step {
   n: number;
@@ -55,6 +60,7 @@ const STEPS: Step[] = [
 const WORKS_LABEL: Record<Works, string> = {
   works: "works today",
   partly: "partly works",
+  ready: "ready to try",
   "not-yet": "not set up yet",
   unknown: "unknown",
 };
@@ -95,10 +101,15 @@ function stateOf(n: number, s: LoopState): { works: Works; detail: string } {
         detail: `${ENGINE_LABEL[s.engine]} · use the Engine switch in the top bar`,
       };
     case 6:
+      if (s.train?.running) return { works: s.train.trained ? "works" : "ready", detail: "Training now; Krull is asleep" };
+      return s.train?.trained
+        ? { works: "works", detail: "A run finished on this machine" }
+        : { works: "ready", detail: "Set up; never run on this machine" };
     case 7:
-      return { works: "not-yet", detail: "Planned: the standard LoRA recipe" };
+      if (s.train?.converted) return { works: "works", detail: "A trained version reached data/models" };
+      return { works: "ready", detail: s.train?.trained ? "Merge & quant are next" : "Set up; never run on this machine" };
     case 8:
-      return { works: "not-yet", detail: "No scores yet" };
+      return { works: "works", detail: s.scored ? "Proof scores below" : "No scores yet" };
     default:
       return {
         works: "works",

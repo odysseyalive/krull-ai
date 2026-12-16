@@ -4,6 +4,8 @@ import { toast } from "../components/Toast";
 import { GrowChat, openGrowChat } from "../components/GrowChat";
 import { GrowLoop, type EngineState } from "../components/GrowLoop";
 import { DraftExamples, GOOD_EXAMPLE, ResearchShelf } from "../components/GrowShelf";
+import { GrowRuns, type TrainSummary } from "../components/GrowRuns";
+import { GrowScores } from "../components/GrowScores";
 import {
   GROW_EXPORT_MAX_BYTES,
   GROW_STATUSES,
@@ -140,6 +142,17 @@ export async function GrowPage(): Promise<HTMLElement> {
   let movingExample: string | null = null;
   /** A chat reply is streaming: Krull is on step 1. */
   let chatBusy = false;
+  /* Steps 5 to 8 run their own panels (components/GrowRuns.ts, GrowScores.ts). */
+  let trainSummary: TrainSummary | null = null;
+  const runs = GrowRuns((s) => {
+    trainSummary = s;
+    updateLoop();
+  });
+  const scores = GrowScores(() => {
+    renderVersions();
+    updateLoop();
+  });
+  scores.setEngine(engineState);
 
   /* Panels refilled on their own; render() puts the same nodes back in place. */
   const shelf = ResearchShelf(load);
@@ -216,7 +229,9 @@ export async function GrowPage(): Promise<HTMLElement> {
       training: t ? t.counts : null,
       engine: engineState,
       versions: onDisk,
-      current: data?.activity.step ?? (chatBusy ? 1 : null),
+      current: data?.activity.step ?? (trainSummary?.running ? 6 : null) ?? (chatBusy ? 1 : null),
+      train: trainSummary,
+      scored: scores.scored(),
     });
   }
 
@@ -431,46 +446,8 @@ export async function GrowPage(): Promise<HTMLElement> {
   /* ---------- Steps 5 to 7: training runs ---------- */
 
   function renderRuns(): void {
-    const panel = panelShell(
-      "Training runs",
-      "This is where a skill would really sink in: a short training run that changes Krull's own weights. None of it has run on this machine yet, so for now this panel shows the plan and what's missing.",
-    );
-    panel.id = "grow-runs";
-    const engine = {
-      running: "on. Krull is loaded and answering.",
-      stopped: "off. Krull is unloaded, so the memory is free.",
-      starting: "starting.",
-      stopping: "stopping.",
-      missing: "not set up on this machine.",
-      unknown: "unknown. The Engine switch in the top bar will show it.",
-    }[engineState];
-    panel.append(
-      proseList([
-        ["What this is", "A LoRA run. It trains a small set of extra weights (an adapter) on top of Krull's full-precision BF16 weights, using the approved examples from the training set. Then the adapter is merged in, and halogen quant turns the result into a new .hgn version."],
-        ["Why it matters", "Knowledge in the Library helps right away, but only training changes how Krull itself thinks and answers."],
-        ["The plan", "The standard LoRA recipe: BF16 weights, PEFT and TRL on PyTorch for ROCm. Not QLoRA, which trains on a 4-bit copy; the full-precision weights give the cleaner result."],
-        ["First, unload Krull", `Training needs the memory the engine holds, so Krull has to be switched off for the whole run. Use the Engine switch in the top bar. Right now the engine is ${engine}`],
-      ]),
-    );
-    const missing = el("ul", "grow-restore__notes");
-    for (const m of [
-      "A training container with PyTorch for ROCm that runs on this GPU (gfx1151). Not built or tested yet.",
-      "LoRA on Qwen4's fused expert weights. Not tested yet.",
-      "Merging the adapter, then halogen quant on the result. Not tested yet.",
-      "Scoring the new version on the proofs and lm-eval.",
-    ]) {
-      missing.append(el("li", "", m));
-    }
-    panel.append(el("h3", "grow-subhead__title", "Not set up yet"), missing);
-    const row = el("div", "grow-runs__start");
-    const start = button("Start a run", "btn btn--primary btn--sm");
-    start.disabled = true;
-    const why = el("p", "grow-runs__why", "Training isn't set up on this machine yet, so there's nothing to start. When it is, a run will start here, show its progress, and end with a new version in the scoreboard below.");
-    why.id = "grow-runs-why";
-    start.setAttribute("aria-describedby", why.id);
-    row.append(start, why);
-    panel.append(row, el("p", "grow-empty", "No runs yet."));
-    runsSlot.replaceChildren(panel);
+    runs.setEngine(engineState);
+    runsSlot.replaceChildren(runs.el);
   }
 
   /* ---------- Steps 8 and 9: scoreboard and versions ---------- */
@@ -514,14 +491,16 @@ export async function GrowPage(): Promise<HTMLElement> {
     const thead = document.createElement("thead");
     thead.append(head);
     const tbody = document.createElement("tbody");
-    const row = (name: string, kind: string, size: string, active: boolean, action: HTMLElement): void => {
+    const row = (name: string, kind: string, size: string, active: boolean, action: HTMLElement, scoreId = name): void => {
       const tr = document.createElement("tr");
       if (active) tr.className = "grow-versions__active";
       const th = document.createElement("th");
       th.scope = "row";
       th.append(document.createTextNode(name));
       if (active) th.append(" ", el("span", "grow-status grow-status--works", "running now"));
-      tr.append(th, el("td", "", kind), el("td", "", size), el("td", "grow-empty", "not scored yet"));
+      const score = document.createElement("td");
+      score.append(scores.cell(scoreId));
+      tr.append(th, el("td", "", kind), el("td", "", size), score);
       const td = document.createElement("td");
       td.append(action);
       tr.append(td);
@@ -536,6 +515,8 @@ export async function GrowPage(): Promise<HTMLElement> {
         v.shipped.files?.bytes ? formatBytes(v.shipped.files.bytes) : "",
         true,
         el("span", "grow-empty", "This is the one running."),
+        // Scores name the version the engine runs; that is the shipped one only while no import is active.
+        (!v.imported.some((m) => m.active) && scores.currentId()) || `shipped:${v.shipped.label}`,
       );
     }
     for (const m of v.imported) {
@@ -563,7 +544,7 @@ export async function GrowPage(): Promise<HTMLElement> {
       row(m.name, `${m.format === "hgn" ? "Halogen (.hgn)" : "GGUF"} · ${engines[m.engine] ?? m.engine}`, formatBytes(m.bytes), m.active, action);
     }
     if (!tbody.children.length) {
-      panel.append(el("p", "grow-empty", "No versions on disk yet. ./krull install-model downloads the shipped one."));
+      panel.append(el("p", "grow-empty", "No versions on disk yet. ./krull install-model downloads the shipped one."), scores.el);
       return;
     }
     table.append(thead, tbody);
@@ -575,9 +556,7 @@ export async function GrowPage(): Promise<HTMLElement> {
         el("p", "grow-empty", "To go back to the shipped model, clear KRULL_ACTIVE_MODEL in .env, then run ./krull start on the host."),
       );
     }
-    panel.append(
-      el("p", "grow-empty", "Scores come from step 8, which isn't set up yet: each proof run against the version, plus lm-eval benchmarks."),
-    );
+    panel.append(scores.el);
   }
 
   /** A disabled "Use this version" with its reason next to it. */
@@ -649,7 +628,7 @@ export async function GrowPage(): Promise<HTMLElement> {
     const groups: Array<[GrowStorageItem["group"], string, string]> = [
       ["models", "Models (data/models)", "No models on disk yet."],
       ["heretic", "Heretic work (data/heretic)", "Nothing from ./krull heretic yet."],
-      ["training", "Training set (data/grow/training)", "No training examples yet."],
+      ["training", "Training (data/train, data/grow/training)", "No training runs or examples yet."],
       ["papers", "Research shelf (data/grow-papers)", "No papers downloaded yet."],
     ];
     for (const [group, title, empty] of groups) {
@@ -1119,6 +1098,7 @@ export async function GrowPage(): Promise<HTMLElement> {
     // Only while this page is the one on screen.
     if (!root.isConnected) return;
     renderRuns();
+    scores.setEngine(engineState);
     updateLoop();
   };
 

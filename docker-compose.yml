@@ -353,6 +353,92 @@ services:
     environment:
       - HOME=/models/.home
 
+  # On-demand LoRA tool (./krull train, scripts/train.sh, and Krull Home's
+  # Training runs panel): trains a standard LoRA on the BF16 base that
+  # ./krull heretic made, merges it back to BF16, and leaves the .hgn step
+  # to ./krull heretic quant. Profile `train`, which nothing writes into
+  # COMPOSE_PROFILES, so start, update and the updater never build or start
+  # these two. Both run as the repo owner (`docker compose run --rm --user`),
+  # with network_mode none: third-party code next to the GPU and the model
+  # files gets no route anywhere, and the Hugging Face libraries are told to
+  # stay offline (everything is local; downloads happen in ./krull heretic).
+  # The BF16 bases (data/heretic/work) are read-only. See TECHNICAL.md
+  # "Training a LoRA for Krull".
+  #
+  # train: the CPU side (merge). Writes only data/train/work.
+  train:
+    profiles: ["train"]
+    build: ./train
+    image: krull-train:peft0.22-trl1.19
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges
+    volumes:
+      - type: bind
+        source: ./data/train/runs
+        target: /runs
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data/train/work
+        target: /work
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data/heretic/work
+        target: /bases
+        read_only: true
+        bind:
+          create_host_path: false
+    environment: &train-env
+      - HOME=/tmp
+      - HF_HOME=/tmp/huggingface
+      - HF_HUB_DISABLE_TELEMETRY=1
+      - HF_HUB_OFFLINE=1
+      - HF_DATASETS_OFFLINE=1
+      - TRANSFORMERS_OFFLINE=1
+    working_dir: /runs
+
+  # train-gpu: the LoRA run on the GPU (ROCm PyTorch on gfx1151). Devices,
+  # video/render groups and seccomp=unconfined as heretic-gpu has them
+  # (Halogen's docs/quantize.md, AMD's ROCm container docs), but every
+  # capability dropped, no-new-privileges, and a 16 GB /dev/shm in place of
+  # ipc: host. krull-home's Start button creates the same container through
+  # the Docker API (krull-home/server/lib/train.ts TRAIN_GPU_HOST); keep the
+  # two in step. Writes only data/train/runs.
+  train-gpu:
+    profiles: ["train"]
+    image: krull-train:peft0.22-trl1.19
+    pull_policy: never
+    network_mode: none
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    group_add:
+      - "${KRULL_VIDEO_GID:-video}"
+      - "${KRULL_RENDER_GID:-render}"
+    cap_drop: [ALL]
+    security_opt:
+      - seccomp=unconfined
+      - no-new-privileges
+    shm_size: "16gb"
+    volumes:
+      - type: bind
+        source: ./data/train/runs
+        target: /runs
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./data/heretic/work
+        target: /bases
+        read_only: true
+        bind:
+          create_host_path: false
+    environment: *train-env
+    working_dir: /runs
+
   open-webui:
     image: ghcr.io/open-webui/open-webui:main
     container_name: krull-webui

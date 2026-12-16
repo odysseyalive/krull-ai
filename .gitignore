@@ -37,6 +37,8 @@ data/downloads/
 data/crawl/
 # ./krull heretic work (BF16 intermediates, published Halogen pack, caches)
 data/heretic/
+# ./krull train work (LoRA runs, checkpoints, merged BF16 models)
+data/train/
 
 # Runtime state files tracked by mistake in earlier commits — untracked
 # with `git rm --cached` but kept on disk so the running stack keeps

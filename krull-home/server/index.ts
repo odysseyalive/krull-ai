@@ -10,6 +10,7 @@ import modelsRouter from "./routes/models.js";
 import updateRouter from "./routes/update.js";
 import growRouter from "./routes/grow.js";
 import growResearchRouter from "./routes/growResearch.js";
+import autopoiesisRouter from "./routes/autopoiesis.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -84,6 +85,7 @@ app.use("/api", modelsRouter);
 app.use("/api", updateRouter);
 app.use("/api", growRouter);
 app.use("/api", growResearchRouter);
+app.use("/api", autopoiesisRouter);
 
 // Serve the Vite-built frontend.
 // In dev (tsx watch), __dirname is .../server, so dist sits next to it.
