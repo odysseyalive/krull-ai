@@ -530,7 +530,7 @@ export async function GrowPage(): Promise<HTMLElement> {
     box.append(
       how,
       proseList([
-        ["Why it matters", "It's the quickest way to see whether your examples help: Krull answers in their style right away, with no training run and nothing changed in its weights. Turn it off and it answers as before. The Scoreboard can score a version this way too, and that score is the one a training run has to beat."],
+        ["Why it matters", "It's the quickest way to see whether your examples help. Krull answers in their style right away, with no training run and nothing changed in its weights. Turn it off and it answers as before. The Scoreboard can score a version this way too, and that score is the one a training run has to beat."],
         ["Where it works", "In the research chat on this page, in krull-claude and OpenCode, and in Open WebUI chats. Each one shows them only when this switch is on."],
         ["Kept with your documents", "The switch is saved in grow.json, so turning it on or off is a commit like any other change."],
       ]),
@@ -628,7 +628,7 @@ export async function GrowPage(): Promise<HTMLElement> {
   function renderVersions(): void {
     const panel = panelShell(
       "Scoreboard & versions",
-      "Every version of Krull on this machine. A new one from a training run would land here with its scores next to the others, and you decide whether it stays. Switching back is always one click, because the old versions stay on disk.",
+      "Every version of Krull on this machine. A new one from a training run would land here with its scores next to the others, and you decide whether it stays. Switching back takes one click, because the old versions stay on disk.",
     );
     panel.id = "grow-versions";
     versionsSlot.replaceChildren(panel);
@@ -764,7 +764,7 @@ export async function GrowPage(): Promise<HTMLElement> {
   function renderStorage(): void {
     const panel = panelShell(
       "Storage",
-      "Everything Krull keeps on disk for making new versions of itself: models, downloads and work in progress. Some of it is very big. Here you can see what's taking up the space, why it's kept, and delete what you don't need.",
+      "Everything Krull keeps on disk for making new versions of itself: models, downloads and work in progress. Some of it is very big. See what's taking up space and why, and delete what you don't need.",
     );
     panel.id = "grow-storage";
     storageSlot.replaceChildren(panel);
@@ -950,7 +950,7 @@ export async function GrowPage(): Promise<HTMLElement> {
   function paperPanel(d: GrowPayload): HTMLElement {
     const panel = panelShell(
       "Paper & theories",
-      "The paper is the living document behind all of this. Each theory is one claim the paper makes, something Krull can actually test against its library.",
+      "The paper is the working document behind all of this. Each theory is one claim the paper makes, something Krull can actually test against its library.",
     );
     panel.id = "grow-theories";
 
@@ -1479,7 +1479,7 @@ function isInstalled(m: ModelStatus): boolean {
 function stagesPanel(stages: GrowStage[]): HTMLElement {
   const panel = panelShell(
     "Stages",
-    "Autopoiesis means a system that makes and maintains itself. Think of a forest that reseeds its own clearings. Nobody plants the new growth; the forest does it with what's already there. That's the idea here. Krull keeps growing its own knowledge from the architecture it already has, without needing more copies of itself to do it. It edits its own documents, commits each discovery with its sources, re-tests its theories on whatever model it runs, and compiles what it learns into its library. Those mechanisms steer this work. Each stage below says what it is and why it's there, so you're never left guessing why something is happening.",
+    "Autopoiesis means a system that makes and maintains itself. Think of a forest that reseeds its own clearings. Nobody plants the new growth; the forest does it with what's already there. That's the idea here. Krull keeps growing its own knowledge from the architecture it already has, without needing more copies of itself to do it. It edits its own documents, commits each discovery with its sources, re-tests its theories on whatever model it runs, and compiles what it learns into its library. That's what drives this. Each stage below says what it is and why it's there, so you can follow what's happening.",
   );
   if (stages.length === 0) {
     panel.append(el("p", "grow-empty", "Stages load from the paper's blueprint"));

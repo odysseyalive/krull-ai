@@ -15,7 +15,7 @@ const OFFLINE_MATRIX: OfflineRow[] = [
   { component: "Geocoding (Photon)", status: "yes", notes: "OSM database runs locally." },
   { component: "Wikipedia & knowledge (Kiwix)", status: "yes", notes: "ZIM files served locally." },
   { component: "API gateway (LiteLLM)", status: "partial", notes: "Works for local models. Cloud APIs fail (and that's the point)." },
-  { component: "Web search (SearXNG)", status: "no", notes: "Returns empty results gracefully — nothing crashes." },
+  { component: "Web search (SearXNG)", status: "no", notes: "Returns empty results cleanly. Nothing crashes." },
 ];
 
 const STATUS_LABEL: Record<OfflineRow["status"], string> = {
@@ -34,7 +34,7 @@ export async function AboutPage(): Promise<HTMLElement> {
       eyebrow: "About",
       title: "Why Krull exists.",
       subtitle:
-        "An offline-first AI workstation built for the long power-out — and for anyone who doesn't want their tools dependent on someone else's servers.",
+        "An offline-first AI workstation built for the long power-out, and for anyone who doesn't want their tools dependent on someone else's servers.",
     }),
   );
 
@@ -45,15 +45,15 @@ export async function AboutPage(): Promise<HTMLElement> {
   section.append(
     block(
       "Knowledge survives the power-out.",
-      "Krull bundles a local language model, a beautiful map of the world, and the sum of human knowledge — Wikipedia, Project Gutenberg, Stack Exchange, dev docs, survival manuals — into a single self-hosted workstation that runs on your hardware. No cloud accounts. No API keys. No internet required after setup.",
+      "Krull bundles a local language model, a map of the world, and the sum of human knowledge (Wikipedia, Project Gutenberg, Stack Exchange, dev docs, survival manuals) into a self-hosted workstation that runs on your hardware. No cloud accounts, no API keys, no internet required after setup.",
     ),
     block(
       "It still works when nothing else does.",
-      "When the network is down, when the company is gone, when the API has been turned off, when the rain is sideways and the power is flickering — Krull keeps working. Local models answer questions. Local maps still show every road. Local Wikipedia still tells you how to splint a leg, ferment cabbage, identify a snake, or rebuild a carburetor.",
+      "When the network is down, when the company is gone, when the API has been turned off, when the rain is sideways and the power is flickering, Krull keeps working. Local models answer questions. Local maps still show every road. Local Wikipedia still tells you how to splint a leg, ferment cabbage, identify a snake, or rebuild a carburetor.",
     ),
     block(
       "Built for Claude Code, on your machine.",
-      "Krull plugs into Claude Code through a LiteLLM gateway and a small SSE proxy. Your existing skills, hooks, CLAUDE.md files, and workflows keep working — your brain is just local now.",
+      "Krull plugs into Claude Code through a LiteLLM gateway and a small SSE proxy. Your existing skills, hooks, CLAUDE.md files, and workflows keep working. Your brain is just local now.",
     ),
   );
 

@@ -218,7 +218,7 @@ function parseKnowledge(text: string): {
     "oxford-archaeology":
       "Field methodology talks plus LoC G primary texts for excavation history and theory",
     "oxford-history-of-art":
-      "Gutenberg LoC N — the canonical art history and criticism collection",
+      "Gutenberg LoC N, the canonical art history and criticism collection",
     "oxford-asian-middle-eastern-studies":
       "Regional TED collections, Gutenberg LoC D (world history including Asia/Middle East), and LoC PL (Eastern languages/literatures)",
     "oxford-classics":
@@ -240,7 +240,7 @@ function parseKnowledge(text: string): {
     "oxford-theology-religion":
       "Gutenberg LoC B (religion and philosophy) plus comparative-religion Stack Exchanges (Buddhism, Hinduism, Judaism) and TED religion talks",
     "oxford-fine-art":
-      "Gutenberg LoC N — canonical art, criticism and practice texts",
+      "Gutenberg LoC N, canonical art, criticism and practice texts",
     // Oxford University graduate-subject bundles (Mathematical, Physical and Life Sciences)
     "oxford-biology":
       "LibreTexts Biology, Biology Stack Exchange, Wikipedia molecular/cell biology subset, and Gutenberg science canon",

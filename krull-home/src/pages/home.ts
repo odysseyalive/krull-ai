@@ -50,7 +50,7 @@ export async function HomePage(): Promise<HTMLElement> {
       eyebrow: "Krull · Home",
       title: "The Library of Alexandria, rebuilt offline.",
       subtitle:
-        "Your self-hosted portal to AI, maps, and the sum of human knowledge — running entirely on your own machine.",
+        "AI, maps, and the sum of human knowledge, self-hosted and running on your own machine.",
     }),
   );
 

@@ -67,12 +67,12 @@ export function GrowRuns(onSummary: (s: TrainSummary | null) => void): {
     el(
       "p",
       "kind-panel__sub",
-      "This is where a skill really sinks in: a short training run that changes Krull's own weights. The pipeline is set up, but it has never run on this machine yet. Everything below says what has run and what hasn't.",
+      "This is where a skill really sinks in. A short training run changes Krull's own weights. The pipeline is set up, but it has never run on this machine yet. Everything below says what has run and what hasn't.",
     ),
   );
   const intro = proseList([
     ["What this is", "A LoRA run. It trains a small set of extra weights (an adapter) on top of Krull's full-precision BF16 weights. Then the adapter is merged in, and halogen quant turns the result into a new .hgn version for the scoreboard below."],
-    ["Two ways to train", "Examples teaches Krull to give answers like your approved examples (supervised fine-tuning). Preferences teaches it to lean toward the better of two answers, from your approved preference pairs (DPO); the untouched model is its yardstick, so no second copy of the weights is loaded. Examples suit a new skill or format; preferences suit what's easier to judge than to write."],
+    ["Two ways to train", "Examples teaches Krull to give answers like your approved examples (supervised fine-tuning). Preferences teaches it to lean toward the better of two answers, from your approved preference pairs (DPO); the untouched model is its yardstick, so no second copy of the weights is loaded. Examples work best for a new skill or format. Preferences work for things easier to judge than to write."],
     ["The score to beat", "Before training, score the current version with examples in the prompt on the Scoreboard. That's what Krull already does with no training at all; a trained version that can't beat it hasn't earned its hours."],
     ["The recipe", "Standard LoRA on the BF16 weights with PEFT and TRL on PyTorch for ROCm, not QLoRA. It trains the attention layers (both kinds) and the shared expert in every layer. Qwen4's 256 routed experts are one fused tensor per layer that ordinary LoRA can't reach; --experts on the command line tries PEFT's newer way of wrapping them, which has only run on a tiny test model."],
     ["Krull sleeps while it trains", "The engine has to be off for the whole run, because training needs the memory it holds. Chat, Open WebUI and krull-claude get no answers until you turn the engine back on with the switch in the top bar. A run takes hours."],

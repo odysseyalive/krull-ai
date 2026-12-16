@@ -42,7 +42,7 @@ export async function LibraryPage(): Promise<HTMLElement> {
       eyebrow: "Library of Alexandria",
       title: "Every book, every map, every ZIM.",
       subtitle:
-        "Browse, install, and curate Krull's offline knowledge collection. Knowledge survives the power-out.",
+        "Browse and install from Krull's offline knowledge collection. Knowledge survives the power-out.",
     }),
   );
 
@@ -1094,11 +1094,11 @@ function buildKindPanel(
 
     renderBundleSection(
       "Bundles",
-      "Curated package collections — installs everything in one click.",
+      "Package collections you can install in one click.",
       standardBundles,
     );
     renderBundleSection(
-      "Oxford University — Graduate Programme Bundles",
+      "Oxford University, Graduate Programme Bundles",
       "One bundle per Oxford graduate subject, built by the oxford-bundles pipeline. Members are selectable individually under their categories below.",
       oxfordBundles,
       "kind-panel__section--oxford",
@@ -1326,7 +1326,7 @@ function renderBundleMemberRow(
   const name = document.createElement("span");
   name.className = "bundle-member-row__name";
   // Strip the common "Brand — " prefix from the display name. Inside a
-  // bundle card whose title is already "Gutenberg — All English",
+  // bundle card whose title is already "Gutenberg, All English",
   // seeing "Gutenberg — Fiction" / "Gutenberg — Philosophy" wastes
   // every row's first 12 characters on the same redundant prefix.
   // Full name is retained in the tooltip so nothing is lost.
