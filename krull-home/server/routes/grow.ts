@@ -13,6 +13,7 @@ import {
   readGrow,
   readHistory,
   readTraining,
+  saveGrowSettings,
   saveProject,
   saveProof,
   saveStages,
@@ -23,6 +24,7 @@ import {
   type StagesInput,
   type TrainingInput,
 } from "../lib/grow.js";
+import { promptExamplesInfo } from "../lib/growExamples.js";
 import { STORAGE_ID_RE, StorageError, deleteStorageItem, readStorage } from "../lib/growStorage.js";
 import { ChatUnavailableError, runGrowChat, type ChatEvent, type ChatTurn } from "../lib/growChat.js";
 import { ArchiveError, MAX_ARCHIVE_BYTES } from "../lib/growArchive.js";
@@ -337,7 +339,8 @@ router.put("/grow/stages", async (req, res) => {
 
 router.get("/grow/training", async (_req, res) => {
   try {
-    res.json(await readTraining());
+    const [set, prompt] = await Promise.all([readTraining(), promptExamplesInfo()]);
+    res.json({ ...set, prompt });
   } catch (err) {
     fail(res, err);
   }
@@ -362,6 +365,21 @@ router.put("/grow/training/:id", async (req, res) => {
     if (!id) throw new BadInput("id is required");
     if (body.action !== "approve" && body.action !== "discard") throw new BadInput("action must be approve or discard");
     res.json({ ok: true, ...(await moveTrainingExample(authorOf(body.author), id, body.action)) });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+/**
+ * Page settings kept in grow.json, one commit: {author, base, promptExamples}.
+ * promptExamples turns "Use approved examples in Krull's answers" on or off.
+ */
+router.put("/grow/settings", async (req, res) => {
+  try {
+    const body = obj(req.body, "body");
+    if (typeof body.promptExamples !== "boolean") throw new BadInput("promptExamples must be true or false");
+    const result = await saveGrowSettings(authorOf(body.author), baseOf(body.base), { promptExamples: body.promptExamples });
+    res.json({ ok: true, ...result });
   } catch (err) {
     fail(res, err);
   }

@@ -84,6 +84,12 @@ export interface GrowFile {
   stages: StageRecord[];
   /** Ids of the papers on the research shelf, in the order saved: docs/papers/<id>.md. Written only when there are some. */
   papers?: string[];
+  /** Page settings kept with the documents, so a change is a commit. Written only when one is set. */
+  settings?: GrowSettings;
+}
+export interface GrowSettings {
+  /** Show approved training examples to Krull as worked examples before it answers (growExamples.ts). */
+  promptExamples?: boolean;
 }
 
 /* ---------- API shapes: records joined with their docs ---------- */
@@ -153,6 +159,7 @@ export interface Project {
   paperCopyPath?: string;
   theories: Theory[];
   papers: Paper[];
+  settings: GrowSettings;
 }
 export interface GrowState {
   project: Project;
@@ -888,6 +895,9 @@ export function normalizeGrowFile(raw: unknown): GrowFile {
   });
   const papers = [...new Set(list(r.papers).filter((p): p is string => typeof p === "string" && ID_RE.test(p)))];
   if (papers.length) out.papers = papers;
+  // Known settings only, each written only when set.
+  const st = (r.settings ?? {}) as Record<string, unknown>;
+  if (typeof st.promptExamples === "boolean") out.settings = { promptExamples: st.promptExamples };
   return out;
 }
 
@@ -1150,7 +1160,11 @@ all edit these files, and every change is a commit.
 ## Layout
 
 - \`grow.json\`: the paper link, the theories and the build stages. Ids,
-  titles, statuses and links only; no prose.
+  titles, statuses and links only; no prose. Also \`settings\`, the page
+  settings kept with the documents so changing one is a commit:
+  \`promptExamples\` (true or false) is "Use approved examples in Krull's
+  answers", which shows the approved examples closest to a question to
+  Krull before it answers in the research chat, with no training.
 - \`docs/theories/<id>.md\`: one theory, with a "## What" and a "## Why"
   section. The page shows both inline.
 - \`docs/stages/<id>.md\`: one build stage, with "## What" and "## Why".
@@ -1182,6 +1196,12 @@ all edit these files, and every change is a commit.
   nears that and refuses to add past it.
   The file is the status: an example waits until you approve it, and moves
   to \`used\` once a training run has taken it.
+- \`scores/<version>/<time>.json\`: one proof-suite score of a version
+  ("Score this version"), with each proof's answer and verdict. \`prompt\`
+  says how the proofs were asked: \`plain\`, or \`examples\`, with the
+  approved examples closest to each proof shown first. The second is what
+  the same weights do with no training, so it is the score a trained
+  version has to beat.
 
 Statuses are \`proposed\`, \`testing\`, \`supported\` or \`refuted\`.
 
@@ -1316,7 +1336,7 @@ async function readState(): Promise<GrowState & { repo: boolean; proofTexts: Rec
     stages.push({ id: s.id, title: s.title, ...prose, items });
   }
 
-  const project: Project = { paperUrl: file.paperUrl, theories, papers };
+  const project: Project = { paperUrl: file.paperUrl, theories, papers, settings: file.settings ?? {} };
   if (file.paperCopyPath) project.paperCopyPath = file.paperCopyPath;
   return { project, stages, versions, repo: first.repo, proofTexts };
 }
@@ -1891,6 +1911,44 @@ export function moveTrainingExample(
     }
     const subject = shortSubject(action === "approve" ? "Approve training example: " : "Discard training example: ", question);
     return commitWrites(author, used, plan, subject);
+  });
+}
+
+/** Every approved example, in file order. Read-only: no repo yet is none. */
+export async function readApprovedExamples(): Promise<TrainingExample[]> {
+  const { lines: byStatus } = await readTrainingFiles();
+  return byStatus.approved.map(parseTrainingLine).filter((e): e is TrainingExample => !!e);
+}
+
+/* ---------- Settings: grow.json's "settings" ---------- */
+
+/** grow.json's settings as they are on disk now. */
+export async function readGrowSettings(): Promise<GrowSettings> {
+  return parseGrowJson((await readTexts([GROW_JSON]))[GROW_JSON]).settings ?? {};
+}
+
+/**
+ * Change page settings kept in grow.json, one commit. `base` is grow.json's
+ * hash as the page read it, so a change made meanwhile is a conflict.
+ */
+export function saveGrowSettings(
+  author: GrowAuthor,
+  base: Record<string, string | null>,
+  change: GrowSettings,
+): Promise<CommitResult> {
+  return withLock(async () => {
+    await initRepo();
+    await assertSafeRepo(); // before any file is written, not only before git runs
+    const file = parseGrowJson((await readTexts([GROW_JSON]))[GROW_JSON]);
+    const settings: GrowSettings = { ...(file.settings ?? {}) };
+    const changes: string[] = [];
+    if (typeof change.promptExamples === "boolean" && change.promptExamples !== !!settings.promptExamples) {
+      settings.promptExamples = change.promptExamples;
+      changes.push(change.promptExamples ? "Use approved examples in Krull's answers" : "Stop using approved examples in Krull's answers");
+    }
+    if (!changes.length) return { committed: false, paths: [] };
+    const plan: Planned[] = [{ rel: GROW_JSON, text: serializeGrowFile({ ...file, settings }) }];
+    return commitWrites(author, { [GROW_JSON]: base[GROW_JSON] ?? null }, plan, subjectFrom(changes, "Change settings"));
   });
 }
 

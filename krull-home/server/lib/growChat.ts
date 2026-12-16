@@ -45,8 +45,9 @@ import crypto from "node:crypto";
 import { readEngineConfig, probeEngine, pickEngineModelId, isImported, HGN_DIR, MODEL_LABEL } from "./models.js";
 import { readEnvFile, getValue } from "./envFile.js";
 import { repoOwner, runNodeAsOwner } from "./repoOwner.js";
-import { ID_RE, readGrow, type Discovery, type GrowState, type Proof, type Stage, type Theory } from "./grow.js";
+import { ID_RE, readApprovedExamples, readGrow, type Discovery, type GrowState, type Proof, type Stage, type Theory } from "./grow.js";
 import { arxivIdOf, arxivQuery, paperIdFor, readShelf, searchShelf } from "./growPapers.js";
+import { exampleBudget, exampleTurns, examplesNote, pickExamples } from "./growExamples.js";
 
 const REPO = process.env.KRULL_REPO ?? "/workspace";
 /* Both on the compose default network, which krull-home is on. */
@@ -154,6 +155,8 @@ export type ChatEvent =
   | { type: "status"; message: string }
   | { type: "source"; source: ChatSource }
   | { type: "proposal"; proposal: Proposal }
+  /** The approved examples shown before the question (examples in the prompt), so the page can say so. */
+  | { type: "examples"; examples: Array<{ id: string; question: string; source: string }> }
   | { type: "error"; message: string }
   | { type: "done" };
 
@@ -1127,11 +1130,11 @@ ${shapeText(shape, eng.context, eng.model)}
 1. Ask & discover: talking with the user here, SearXNG and the web reader. Works today.
 2. Gather sources: the Library (Kiwix), arXiv (paper_search) and the research shelf. Works today: a paper the user saves is downloaded, turned into text and searchable offline (paper_search_local, paper_read).
 3. Theories & proofs: the Grow documents, kept in git; you test each proof. Works today.
-4. Build a training set: findings turned into examples (JSONL). Works today: you propose examples here, and "Draft examples" on a supported proof or a discovery has you write a few on your own. Every example waits until the user approves it.
+4. Build a training set: findings turned into examples (JSONL). Works today: you propose examples here, "Draft examples" on a supported proof or a discovery has you write a few on your own, and "Self-train from proofs" keeps the answers of yours that passed a proof's check (STaR). Every example waits until the user approves it. Approved examples can also be shown to you before you answer, with no training ("Use approved examples in Krull's answers" on the Training set panel); when that is on, they come first below.
 5. Unload Krull: the engine stops, which frees the memory training needs. The user does it with the Engine switch in the top bar.
 6. Train a LoRA: PyTorch on ROCm, with PEFT and TRL. Not set up yet.
 7. Merge & convert: merge the LoRA into the BF16 weights, then halogen quant to a new .hgn. Not set up yet.
-8. Wake & score: load the new version and score it on the proofs and lm-eval. Not set up yet.
+8. Wake & score: load the new version and score it on the proofs. Works today: "Score this version" runs every proof with a check against the loaded version, plain or with the approved examples in the prompt; that second score is the baseline a trained version has to beat. lm-eval is not set up.
 9. Keep or roll back: the user decides; every version stays on disk, and switching between them works today.
 
 The plan for training is the standard LoRA recipe: small adapter matrices trained on top of your BF16 weights (not a 4-bit QLoRA), with the engine unloaded the whole time. None of it has run on this machine yet. Never say a training run, merge or score happened; say what would have to happen.
@@ -1325,8 +1328,26 @@ export async function runGrowChat(
     readCap: Math.min(24_000, eng.context),
     webReads: 0,
   };
+  // Examples in the prompt (growExamples.ts): when the user turned it on,
+  // the approved examples closest to the question come first, as earlier turns.
+  const question = [...history].reverse().find((m) => m.role === "user")?.content ?? "";
+  const picked = grow.project.settings.promptExamples
+    ? pickExamples(question, await readApprovedExamples(), exampleBudget(eng.context))
+    : [];
+  if (picked.length) {
+    emit({
+      type: "examples",
+      examples: picked.map((e) => ({
+        id: e.id,
+        question: (e.messages.find((m) => m.role === "user")?.content ?? "").slice(0, 300),
+        source: e.source.title || e.source.id,
+      })),
+    });
+  }
+  const system = systemPrompt(grow, books, Math.min(60_000, eng.context), shape, eng);
   const messages: EngineMessage[] = [
-    { role: "system", content: systemPrompt(grow, books, Math.min(60_000, eng.context), shape, eng) },
+    { role: "system", content: picked.length ? `${system}\n\n## Worked examples\n\n${examplesNote(picked.length)}` : system },
+    ...exampleTurns(picked),
     ...history.map((m) => ({ role: m.role, content: m.content })),
   ];
 

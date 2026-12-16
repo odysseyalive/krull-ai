@@ -7,7 +7,7 @@
  *   POST /api/grow/train/cancel   stop the page's run (the checkpoint stays)
  *   GET  /api/grow/train/log      the page's run container's last lines
  *   GET  /api/grow/scores         scores per version, the scoring job (lib/growScore.ts)
- *   POST /api/grow/scores/run     score the loaded version on the proof suite
+ *   POST /api/grow/scores/run     {prompt?: "plain" | "examples"} score the loaded version on the proof suite
  *   POST /api/grow/scores/cancel
  */
 import { Router, type Response } from "express";
@@ -85,9 +85,11 @@ router.get("/grow/scores", async (_req, res) => {
   }
 });
 
-router.post("/grow/scores/run", async (_req, res) => {
+router.post("/grow/scores/run", async (req, res) => {
   try {
-    res.json({ ok: true, job: await startScoring() });
+    const prompt = (req.body ?? {}).prompt ?? "plain";
+    if (prompt !== "plain" && prompt !== "examples") throw new ScoreError(400, "prompt must be plain or examples");
+    res.json({ ok: true, job: await startScoring(prompt) });
   } catch (err) {
     fail(res, err);
   }

@@ -21,6 +21,7 @@ import {
   formatBytes,
   initGrow,
   moveGrowTrainingExample,
+  saveGrowSettings,
   useImportedModel,
   previewGrowRestore,
   restoreGrow,
@@ -140,6 +141,8 @@ export async function GrowPage(): Promise<HTMLElement> {
   let deleting: string | null = null;
   /** A training example being approved or discarded. */
   let movingExample: string | null = null;
+  /** "Use approved examples in Krull's answers" is being saved. */
+  let savingSetting = false;
   /** A chat reply is streaming: Krull is on step 1. */
   let chatBusy = false;
   /* Steps 5 to 8 run their own panels (components/GrowRuns.ts, GrowScores.ts). */
@@ -227,6 +230,7 @@ export async function GrowPage(): Promise<HTMLElement> {
       theories: data?.project.theories.length ?? 0,
       papers: data?.project.papers?.length ?? null,
       training: t ? t.counts : null,
+      promptExamples: !!t?.prompt?.on,
       engine: engineState,
       versions: onDisk,
       current: data?.activity.step ?? (trainSummary?.running ? 6 : null) ?? (chatBusy ? 1 : null),
@@ -373,6 +377,7 @@ export async function GrowPage(): Promise<HTMLElement> {
     ]);
     guide.classList.add("grow-training__guide");
     panel.append(guide);
+    if (t.prompt) panel.append(promptExamplesBlock(t.prompt));
     const total = t.counts.waiting + t.counts.approved + t.counts.used;
     if (!total) {
       panel.append(
@@ -401,6 +406,58 @@ export async function GrowPage(): Promise<HTMLElement> {
       details.append(summary, list);
       panel.append(details);
     }
+  }
+
+  /** The switch for examples in the prompt: approved examples shown to Krull before it answers, no training. */
+  function promptExamplesBlock(p: NonNullable<GrowTrainingSet["prompt"]>): HTMLElement {
+    const box = el("div", "grow-card grow-training__prompt");
+    box.append(el("h3", "grow-subhead__title", "Examples in the prompt (no training)"));
+    const label = el("label", "grow-training__switch");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.id = "grow-prompt-examples";
+    input.checked = p.on;
+    input.disabled = savingSetting || !data;
+    label.append(input, el("span", "", savingSetting ? "Saving…" : "Use approved examples in Krull's answers"));
+    box.append(label);
+    const n = Math.min(p.perQuestion, p.approved);
+    const how = el(
+      "p",
+      "grow-train__note",
+      p.approved
+        ? `${p.approved} approved example${p.approved === 1 ? "" : "s"} to pick from. Before each answer, up to ${n} of them, the ones that share the most words with your question, are shown to Krull as worked examples, within about ${p.budgetTokens.toLocaleString()} tokens of its ${p.context.toLocaleString()}-token context. A question they don't touch gets none.`
+        : "No approved examples yet, so there's nothing to show. Approve some below first.",
+    );
+    how.id = "grow-prompt-examples-how";
+    input.setAttribute("aria-describedby", how.id);
+    box.append(
+      how,
+      proseList([
+        ["Why it matters", "It's the quickest way to see whether your examples help: Krull answers in their style right away, with no training run and nothing changed in its weights. Turn it off and it answers as before. The Scoreboard can score a version this way too, and that score is the one a training run has to beat."],
+        ["Where it works", "In the research chat on this page. Open WebUI and krull-claude don't use these examples yet; they can't read your Grow documents."],
+        ["Kept with your documents", "The switch is saved in grow.json, so turning it on or off is a commit like any other change."],
+      ]),
+    );
+    input.addEventListener("change", async () => {
+      if (!data) return;
+      savingSetting = true;
+      renderTraining();
+      try {
+        const r = await saveGrowSettings({ base: { "grow.json": data.versions["grow.json"] ?? null }, promptExamples: input.checked });
+        toast(r.committed ? `Saved: ${r.subject ?? "changes"}` : "No changes to save.", r.committed ? "success" : "info");
+      } catch (err) {
+        toast(
+          err instanceof GrowConflict
+            ? "Your documents changed since the page loaded them. The page has reloaded; flip the switch again."
+            : `Couldn't save it: ${(err as Error).message}`,
+          "error",
+          8000,
+        );
+      }
+      savingSetting = false;
+      await load();
+    });
+    return box;
   }
 
   function exampleCard(e: GrowTrainingExample, actions: boolean): HTMLElement {
@@ -505,6 +562,18 @@ export async function GrowPage(): Promise<HTMLElement> {
       td.append(action);
       tr.append(td);
       tbody.append(tr);
+      // The same weights asked with the approved examples first: the score a trained version has to beat.
+      if (scores.hasExamples(scoreId)) {
+        const sub = document.createElement("tr");
+        sub.className = "grow-versions__variant";
+        const sth = document.createElement("th");
+        sth.scope = "row";
+        sth.textContent = `↳ ${name}, with examples in the prompt`;
+        const sscore = document.createElement("td");
+        sscore.append(scores.cell(`${scoreId} + examples`));
+        sub.append(sth, el("td", "", "Same weights, nothing trained"), el("td", "", ""), sscore, el("td", "grow-empty", "The score to beat"));
+        tbody.append(sub);
+      }
     };
     const engines: Record<string, string> = { llamacpp: "llama.cpp", halogen: "Halogen", strata: "Strata" };
     // /api/models describes the shipped model only while no import is active.

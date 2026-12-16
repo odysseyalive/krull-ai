@@ -81,8 +81,12 @@ type ChatEvent =
   | { type: "status"; message: string }
   | { type: "source"; source: ChatSource }
   | { type: "proposal"; proposal: Proposal }
+  | { type: "examples"; examples: ShownExample[] }
   | { type: "error"; message: string }
   | { type: "done" };
+
+/** An approved example shown to Krull before it answered (examples in the prompt). */
+type ShownExample = { id: string; question: string; source: string };
 
 type ProposalState = "open" | "saving" | "accepted" | "dismissed";
 
@@ -91,6 +95,8 @@ interface Message {
   content: string;
   sources: ChatSource[];
   proposals: Array<{ proposal: Proposal; state: ProposalState; note?: string }>;
+  /** The approved examples Krull saw first, when "Use approved examples in Krull's answers" is on. */
+  examples?: ShownExample[];
   error?: string;
 }
 
@@ -431,6 +437,7 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
         else if (ev.type === "status") liveStatus = ev.message;
         else if (ev.type === "source") reply.sources.push(ev.source);
         else if (ev.type === "proposal") reply.proposals.push({ proposal: ev.proposal, state: "open" });
+        else if (ev.type === "examples") reply.examples = ev.examples;
         else if (ev.type === "error") reply.error = ev.message;
         paint();
       }, ctrl.signal);
@@ -498,7 +505,8 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
     const sources = el("div", "grow-chat__sources-wrap");
     const cards = el("div", "grow-chat__cards");
     const error = el("p", "grow-chat__error");
-    node.append(statusLine, body, cards, sources, error);
+    const shown = el("div", "grow-chat__sources-wrap");
+    node.append(statusLine, shown, body, cards, sources, error);
 
     const update = (status?: string): void => {
       statusLine.hidden = status === undefined;
@@ -506,6 +514,7 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
       const byNumber = new Map(m.sources.map((s) => [s.n, s]));
       body.replaceChildren(...renderMarkdown(stripThinking(m.content), byNumber));
       sources.replaceChildren(...(m.sources.length ? [sourceList(m)] : []));
+      shown.replaceChildren(...(m.examples?.length ? [examplesList(m.examples)] : []));
       cards.replaceChildren(...m.proposals.map((p) => proposalCard(p)));
       error.hidden = !m.error;
       error.textContent = m.error ?? "";
@@ -513,6 +522,25 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
     };
     update(streaming);
     return { el: node, update: (s) => update(s) };
+  }
+
+  function examplesList(list: ShownExample[]): HTMLElement {
+    const details = document.createElement("details");
+    details.className = "grow-chat__sources";
+    const summary = document.createElement("summary");
+    summary.textContent = `Krull saw ${list.length} of your approved example${list.length === 1 ? "" : "s"} first`;
+    const ol = el("ol", "grow-chat__source-list");
+    for (const e of list) {
+      const li = el("li", "grow-chat__source");
+      li.append(el("span", "grow-chat__source-title", e.question), el("span", "grow-chat__source-kind", `from ${e.source}`));
+      ol.append(li);
+    }
+    details.append(
+      summary,
+      el("p", "grow-chat__card-note", "Shown as worked examples before your question, because they share words with it. Nothing was trained; turn this off on the Training set panel."),
+      ol,
+    );
+    return details;
   }
 
   function sourceList(m: Message): HTMLElement {

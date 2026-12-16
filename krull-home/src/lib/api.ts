@@ -796,6 +796,8 @@ export interface GrowTrainingSet {
   /** Each file's size, and the most the server reads of one (it warns near that). */
   bytes?: Record<GrowTrainingStatus, number>;
   max?: number;
+  /** "Use approved examples in Krull's answers" (server/lib/growExamples.ts). */
+  prompt?: { on: boolean; approved: number; perQuestion: number; budgetTokens: number; context: number };
 }
 
 export async function fetchGrowTraining(): Promise<GrowTrainingSet> {
@@ -827,6 +829,21 @@ export async function moveGrowTrainingExample(id: string, action: "approve" | "d
     method: "PUT",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ author: "user", action }),
+  });
+  if (res.status === 409) throw new GrowConflict(await errorText(res));
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as GrowSaveResult;
+}
+
+/** Turn "Use approved examples in Krull's answers" on or off: grow.json's settings, one commit. */
+export async function saveGrowSettings(body: {
+  base: Record<string, string | null>;
+  promptExamples: boolean;
+}): Promise<GrowSaveResult> {
+  const res = await fetch("/api/grow/settings", {
+    method: "PUT",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ author: "user", ...body }),
   });
   if (res.status === 409) throw new GrowConflict(await errorText(res));
   if (!res.ok) throw new Error(await errorText(res));
@@ -1202,9 +1219,12 @@ export async function fetchTrainLog(): Promise<string> {
 
 export type ScoreVerdict = "pass" | "fail" | "unclear" | "error";
 
+export type ScorePrompt = "plain" | "examples";
+
 export interface ScoreJob {
   state: "idle" | "running" | "done" | "failed" | "cancelled";
   version?: string;
+  prompt?: ScorePrompt;
   done: number;
   total: number;
   current?: string;
@@ -1221,6 +1241,8 @@ export interface ScoreRun {
   variant: string;
   backend: string;
   servedModel: string;
+  prompt: ScorePrompt;
+  examples?: { approved: number; note: string };
   startedAt: string;
   finishedAt: string;
   grader: { methods: string; note: string };
@@ -1233,9 +1255,16 @@ export interface GrowScores {
   current: { id: string; label: string } | null;
   proofsWithCheck: number;
   proofsTotal: number;
+  approved: number;
+  /** Keyed "<version>" (plain) or "<version> + examples". */
   versions: Record<
     string,
-    { runs: ScoreRun[]; latest: Array<{ id: string; title: string; verdict: ScoreVerdict; method: "exact" | "judge" }> }
+    {
+      version: string;
+      prompt: ScorePrompt;
+      runs: ScoreRun[];
+      latest: Array<{ id: string; title: string; verdict: ScoreVerdict; method: "exact" | "judge"; fromThisProof?: number }>;
+    }
   >;
 }
 
@@ -1245,8 +1274,12 @@ export async function fetchGrowScores(): Promise<GrowScores> {
   return (await res.json()) as GrowScores;
 }
 
-export async function startGrowScoring(): Promise<ScoreJob> {
-  const res = await fetch("/api/grow/scores/run", { method: "POST" });
+export async function startGrowScoring(prompt: ScorePrompt = "plain"): Promise<ScoreJob> {
+  const res = await fetch("/api/grow/scores/run", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ prompt }),
+  });
   if (!res.ok) throw new Error(await errorText(res));
   return ((await res.json()) as { job: ScoreJob }).job;
 }
