@@ -1628,6 +1628,188 @@ def test_project_context_snapshot_per_conversation() -> bool:
     return ok
 
 
+# ---------------------------------------------------------------------------
+# Library first, web fallback (tools-less inlet + /search for both clients)
+# ---------------------------------------------------------------------------
+def _library_xml(*items):
+    body = "".join(
+        f"<item><title>{t}</title><link>/content/wiki/A/{t}</link>"
+        f"<description>{d}</description><book><title>Wikipedia</title></book></item>"
+        for t, d in items)
+    return f"<rss><channel>{body}</channel></rss>"
+
+
+_LIB_STRONG = _library_xml(
+    ("Bread", "Bread is baked from a dough of flour and water."),
+    ("Sourdough", "Sourdough bread is baked with a fermented starter."),
+    ("Baking", "Baking bread needs an oven."))
+_LIB_THIN = _library_xml(("Toaster", "A small kitchen appliance."))
+
+
+def _library_fake_httpx(state, calls):
+    """httpx stand-in: Kiwix /search answers state["kiwix"], SearXNG
+    answers one result. `calls` records "kiwix" / "web" per request."""
+    class _Resp:
+        def __init__(self, url):
+            self.status_code = 200
+            self._url = url
+            self.text = state["kiwix"]
+        def json(self):
+            return {"results": [{"title": "Web Page", "url": "https://example.com/w",
+                                 "content": "web snippet"}]}
+
+    class _FakeClient:
+        def __init__(self, *a, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def get(self, url):
+            calls.append("kiwix" if url.startswith(sse_patch.KIWIX_URL) else "web")
+            return _Resp(url)
+
+    fake = types.ModuleType("httpx")
+    fake.AsyncClient = _FakeClient
+    return fake
+
+
+def test_library_first_inlet() -> bool:
+    """Tools-less apply_filters: the Library runs first; the web runs only
+    on recency/media intent or a thin Library; chit-chat gets neither;
+    with Kiwix disabled the web runs as before (every turn)."""
+    import asyncio
+    print("\n=== library first: tools-less inlet ===")
+    state = {"kiwix": _LIB_STRONG}
+    calls: list = []
+    names = ("httpx", "_KIWIX_ENG_BOOKS", "ENABLE_KIWIX", "ENABLE_WEB_SEARCH",
+             "ENABLE_MAP_SEARCH")
+    saved = {n: getattr(sse_patch, n) for n in names}
+    sse_patch.httpx = _library_fake_httpx(state, calls)
+    sse_patch._KIWIX_ENG_BOOKS = ["wiki"]
+    sse_patch.ENABLE_KIWIX = sse_patch.ENABLE_WEB_SEARCH = True
+    sse_patch.ENABLE_MAP_SEARCH = False
+
+    def run(text, kiwix=_LIB_STRONG):
+        state["kiwix"] = kiwix
+        calls.clear()
+        out = asyncio.run(sse_patch.apply_filters(
+            [{"role": "user", "content": text}], has_tools=False))
+        return out[-1]["content"], list(calls)
+
+    note = sse_patch.LIBRARY_SKIPPED_WEB_NOTE
+    ok = True
+    try:
+        out, c = run("how do I bake bread?")
+        ok = _check("strong library: web skipped", c, ["kiwix"]) and ok
+        ok = _check("strong library: note inside the Library block",
+                    note in out and out.index(note) < out.index("[End Offline Knowledge Base]"),
+                    True) and ok
+        out, c = run("how do I bake bread?", kiwix=_LIB_THIN)
+        ok = _check("thin library: falls back to web", c, ["kiwix", "web"]) and ok
+        ok = _check("thin library: web block, no note",
+                    ("[Web Search Results" in out, note in out), (True, False)) and ok
+        ok = _check("web block sits outside the Library block (Library closest)",
+                    out.index("[Web Search Results") < out.index("[Offline Knowledge Base"),
+                    True) and ok
+        out, c = run("what is the latest bread news today?")
+        ok = _check("recency: web even with a strong library", c, ["kiwix", "web"]) and ok
+        _, c = run("show me pictures of baked bread")
+        ok = _check("image intent: web", c, ["kiwix", "web"]) and ok
+        _, c = run(f"who won the bread baking cup in {sse_patch.datetime.now().year}?")
+        ok = _check("this year named: web", c, ["kiwix", "web"]) and ok
+        for text in ("thanks!", "ok?", "continue"):
+            out, c = run(text)
+            ok = _check(f"chit-chat {text!r}: neither", (c, out.endswith(text)), ([], True)) and ok
+        sse_patch.ENABLE_KIWIX = False
+        _, c = run("how do I bake bread?")
+        ok = _check("kiwix disabled: web as before", c, ["web"]) and ok
+    finally:
+        for n, v in saved.items():
+            setattr(sse_patch, n, v)
+    return ok
+
+
+def test_search_endpoint_library_first() -> bool:
+    """/search (the WebSearch / websearch rewrite target) for both client
+    profiles: Library alone when strong, Library then web when thin or
+    recent, web only with the "web:" prefix or web=1; footers name each
+    client's own tools. Also checks OpenCode's websearch reaches the
+    rewrite."""
+    import asyncio
+    print("\n=== library first: /search, both clients ===")
+    state = {"kiwix": _LIB_STRONG}
+    calls: list = []
+
+    class _Recorded:
+        def __init__(self, body, media_type=None, status_code=200):
+            self.body, self.media_type, self.status_code = body, media_type, status_code
+
+    class _Req:
+        headers = {"x-krull-session": "test-library-first"}
+
+    names = ("httpx", "_KIWIX_ENG_BOOKS", "ENABLE_KIWIX", "PlainTextResponse")
+    saved = {n: getattr(sse_patch, n) for n in names}
+    sse_patch.httpx = _library_fake_httpx(state, calls)
+    sse_patch._KIWIX_ENG_BOOKS = ["wiki"]
+    sse_patch.ENABLE_KIWIX = True
+    sse_patch.PlainTextResponse = _Recorded
+
+    def search(q, client="", web=0, kiwix=_LIB_STRONG):
+        state["kiwix"] = kiwix
+        calls.clear()
+        tok = sse_patch._current_client_profile.set("claude-code")
+        try:
+            r = asyncio.run(sse_patch.search_web(_Req(), q=q, client=client, web=web))
+        finally:
+            sse_patch._current_client_profile.reset(tok)
+        return r.body, list(calls)
+
+    host_link = f"{sse_patch.KIWIX_HOST_URL}/content/wiki/A/Bread"
+    ok = True
+    try:
+        for client, shell, ws in (("", "Bash", "WebSearch"),
+                                  ("opencode", "shell", "websearch")):
+            label = client or "claude-code"
+            body, c = search("bake bread", client=client)
+            ok = _check(f"{label}: strong library → no web", c, ["kiwix"]) and ok
+            ok = _check(f"{label}: host read link + library footer in client vocab",
+                        (host_link in body, "The web wasn't searched." in body,
+                         f"run {shell} with" in body, f"run {ws} again" in body,
+                         "krull-kiwix" in body),
+                        (True, True, True, True, False)) and ok
+            body, c = search("bake bread", client=client, kiwix=_LIB_THIN)
+            ok = _check(f"{label}: thin library → library then web", c, ["kiwix", "web"]) and ok
+            ok = _check(f"{label}: library section before web section",
+                        body.index("From the offline Library") < body.index("From the web"),
+                        True) and ok
+            _, c = search("latest bread news", client=client)
+            ok = _check(f"{label}: recency → web", c, ["kiwix", "web"]) and ok
+            body, c = search("web: bake bread", client=client)
+            ok = _check(f"{label}: web: prefix skips the library", c, ["web"]) and ok
+            ok = _check(f"{label}: prefix stripped from the query", "# Search: bake bread" in body,
+                        True) and ok
+            _, c = search("bake bread", client=client, web=1)
+            ok = _check(f"{label}: web=1 skips the library", c, ["web"]) and ok
+        sse_patch.ENABLE_KIWIX = False
+        _, c = search("bake bread")
+        ok = _check("kiwix disabled: web as before", c, ["web"]) and ok
+
+        # OpenCode's websearch (and Claude Code's name for it) reach the
+        # same /search rewrite.
+        tok = sse_patch._current_client_profile.set("opencode")
+        try:
+            for name in ("websearch", "WebSearch"):
+                tool, args = sse_patch.fix_tool_call_params(name, json.dumps({"query": "web: bake"}))
+                ok = _check(f"opencode {name} → shell curl /search",
+                            (tool, "/search?q=web%3A%20bake" in json.loads(args)["command"],
+                             "client=opencode" in json.loads(args)["command"]),
+                            ("shell", True, True)) and ok
+        finally:
+            sse_patch._current_client_profile.reset(tok)
+    finally:
+        for n, v in saved.items():
+            setattr(sse_patch, n, v)
+    return ok
+
+
 def main() -> int:
     results = [
         test_meta_question_detector(),
@@ -1641,6 +1823,8 @@ def main() -> int:
         test_fetch_host_guard(),
         test_fetch_guard_wiring(),
         test_inlet_twins_untrusted_label(),
+        test_library_first_inlet(),
+        test_search_endpoint_library_first(),
         test_openai_request_mapping(),
         test_openai_roundtrips(),
         test_openai_upstream_auth(),

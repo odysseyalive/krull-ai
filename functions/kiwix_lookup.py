@@ -70,25 +70,78 @@ def _is_junk_link(link: str) -> bool:
     return any(p.search(link) for p in _JUNK_URL_PATTERNS)
 
 
-# Knowledge lookup is appropriate for factual, reference, or how-to
-# questions — not for conversational follow-ups, code-fix requests, or
-# meta-discussion of files in the project. Firing on every turn forces
-# the model to reason over 3 long snippets it never needed, which on
-# small thinking-mode models compounds into multi-minute response times.
-_KNOWLEDGE_TRIGGERS = [
-    re.compile(r"\b(?:who|what|when|where|why|how)\b", re.I),
-    re.compile(r"\b(?:explain|define|definition|meaning of|history of)\b", re.I),
-    re.compile(r"\b(?:recipe|how to|tutorial|guide|reference)\b", re.I),
-    re.compile(r"\b(?:wikipedia|encyclopedia|stack ?overflow|stack ?exchange)\b", re.I),
-    re.compile(r"\b(?:learn|teach|tell me about)\b", re.I),
-    re.compile(r"\?\s*$"),
-]
+# Library first, web fallback: the Library is consulted on any
+# substantive turn, so it really is searched before the web. Not on
+# chit-chat or bare follow-ups ("thanks", "ok", "continue", "why?"):
+# firing on those forces the model to reason over 3 long snippets it never
+# needed, which on small thinking-mode models compounds into multi-minute
+# response times (PAT-2026-04-15). A turn is substantive when it is not
+# chit-chat and has at least one content word ("what is RAM?" has "ram";
+# "why?" has none). Same gate as proxy/sse_patch.py library_wants.
+_CHITCHAT = re.compile(
+    r"^\s*(?:thanks?(?: you)?|thank you(?: so much)?|thx|ty|ok(?:ay)?|k|cool|"
+    r"great|nice|good|perfect|awesome|got it|sounds good|sure|yes|yep|yeah|"
+    r"no|nope|hi|hello|hey|bye|goodbye|lol|haha|continue|go on|keep going|"
+    r"go ahead|more|tell me more|next|and\??|then\??|why\??|really\??)"
+    r"[\s.!?,]*$",
+    re.I,
+)
 
 
-def _wants_knowledge(text: str) -> bool:
-    if not text:
+def _keywords(text: str) -> list[str]:
+    tokens = re.findall(r"[A-Za-z][A-Za-z'-]*", (text or "").lower())
+    return [t for t in tokens if t not in _STOP_WORDS and len(t) > 1]
+
+
+def _wants_library(text: str) -> bool:
+    if not text or len(text.strip()) < 3 or _CHITCHAT.match(text):
         return False
-    return any(p.search(text) for p in _KNOWLEDGE_TRIGGERS)
+    return bool(_keywords(text))
+
+
+def _stem(word: str) -> str:
+    """Crude suffix strip so "bake", "baked" and "baking" all match."""
+    for suf in ("ing", "ed", "es", "s", "e"):
+        if word.endswith(suf) and len(word) - len(suf) >= 3:
+            return word[: -len(suf)]
+    return word
+
+
+# "Thin" — when the Library's answer is not enough on its own, so the web
+# filter (web_search.py) searches too.
+#
+# A result is STRONG when its title + snippet shares at least half
+# (rounded up, minimum 1) of the query's distinct content words, after a
+# crude suffix strip. The Library is STRONG when at least
+# LIBRARY_STRONG_MIN of the kept results (junk links removed) are strong;
+# otherwise it is THIN. Zero results is thin. Same definition as
+# proxy/sse_patch.py library_strength; keep them in sync.
+LIBRARY_STRONG_MIN = 2
+
+
+def _library_strength(query: str, items: list[tuple[str, str]]) -> int:
+    q = {_stem(w) for w in _keywords(query)}
+    if not q:
+        return 0
+    need = max(1, (len(q) + 1) // 2)
+    return sum(
+        1 for title, snippet in items
+        if len(q & {_stem(w) for w in _keywords(f"{title} {snippet}")}) >= need
+    )
+
+
+def _record(body: dict, query: str, items: list[tuple[str, str]]) -> None:
+    """Leave the lookup's outcome on the body for web_search.py, the way
+    _krull_original_query is shared. Open WebUI runs inlet filters in
+    priority order and hands each one the dict the previous one returned
+    (utils/filter.py process_filter_functions), so the web filter
+    (priority 2) sees what this filter (priority 1) wrote."""
+    strong = _library_strength(query, items)
+    body["_krull_library"] = {
+        "hits": len(items),
+        "strong": strong,
+        "thin": strong < LIBRARY_STRONG_MIN,
+    }
 
 
 class Filter:
@@ -189,11 +242,16 @@ class Filter:
         query = body.get("_krull_original_query")
         if query is None:
             query = last_message.get("content", "")
+            if isinstance(query, list):  # multimodal turn: text parts only
+                query = " ".join(
+                    p.get("text", "") for p in query
+                    if isinstance(p, dict) and p.get("type") == "text"
+                )
             body["_krull_original_query"] = query
-        if not query or len(query.strip()) < 3:
-            return body
-
-        if not _wants_knowledge(query):
+        if not isinstance(query, str) or not _wants_library(query):
+            # Tell the web filter this was chit-chat, so it searches only
+            # on explicit recency/media intent.
+            body["_krull_library"] = {"skipped": True}
             return body
 
         # Strip stop words and conversational fillers — kiwix is a
@@ -233,10 +291,12 @@ class Filter:
             root = ET.fromstring(xml_text)
             channel = root.find("channel")
             if channel is None:
+                _record(body, query, [])
                 return body
 
             raw_items = channel.findall("item")
             if not raw_items:
+                _record(body, query, [])
                 return body
 
             # Filter out junk: tag listings, index pages, etc. Keep up
@@ -251,6 +311,14 @@ class Filter:
                 if len(items) >= self.valves.num_results:
                     break
 
+            _record(body, query, [
+                (
+                    (it.find("title").text or "") if it.find("title") is not None else "",
+                    _xml_element_text(it.find("description"))
+                    if it.find("description") is not None else "",
+                )
+                for it in items
+            ])
             if not items:
                 return body
 
@@ -295,9 +363,13 @@ class Filter:
 
             if len(context_lines) > 4:
                 knowledge_context = "\n".join(context_lines)
-                messages[-1]["content"] = (
-                    f"{knowledge_context}\n{messages[-1]['content']}"
-                )
+                content = messages[-1].get("content", "")
+                if isinstance(content, list):
+                    messages[-1]["content"] = [
+                        {"type": "text", "text": knowledge_context}
+                    ] + content
+                else:
+                    messages[-1]["content"] = f"{knowledge_context}\n{content}"
 
         except Exception:
             pass
