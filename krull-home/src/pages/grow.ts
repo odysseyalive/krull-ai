@@ -295,21 +295,21 @@ export async function GrowPage(): Promise<HTMLElement> {
     const list = el("ul", "grow-list");
     const ask = el("li", "grow-card");
     const askTop = el("div", "grow-card__top");
-    askTop.append(el("h3", "grow-card__title", "1 · Ask & discover"), statusBadge("works today", "works"));
+    askTop.append(el("h3", "grow-card__title", "1 · Ask & discover"));
     const open = button("Ask Krull", "btn btn--primary btn--sm grow-card__action");
     open.addEventListener("click", () => openGrowChat());
     askTop.append(open);
     ask.append(
       askTop,
       proseList([
-        ["What this is", "The chat in the corner. Krull searches the web through SearXNG and arXiv, reads pages with the web reader, and suggests theories, proofs, papers, discoveries and training examples as cards you can accept."],
+        ["What this is", "The chat in the corner. Krull looks in your Library and saved papers first, searches the web through SearXNG and arXiv when those come back thin or the question is about something recent, reads pages with the web reader, and suggests theories, proofs, papers, discoveries and training examples as cards you can accept."],
         ["Why it matters", "It's how new ideas and papers get in. Krull keeps up with what's being published and brings you what's worth testing."],
       ]),
     );
     const gather = el("li", "grow-card");
     gather.id = "grow-gather";
     const gatherTop = el("div", "grow-card__top");
-    gatherTop.append(el("h3", "grow-card__title", "2 · Gather sources"), statusBadge("works today", "works"));
+    gatherTop.append(el("h3", "grow-card__title", "2 · Gather sources"));
     const lib = document.createElement("a");
     lib.href = "/library";
     lib.className = "btn btn--ghost btn--sm grow-card__action";

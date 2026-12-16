@@ -8,7 +8,8 @@
  *
  * Plain HTML and CSS (a grid; the arrows are pseudo-elements), so each step
  * is a real button: it scrolls to that step's panel. Each one says whether
- * it works today, partly, is ready to try, or is not set up yet, from the page's real state
+ * it partly works, is ready to try, or is not set up yet, from the page's real state (a step that
+ * works shows no chip: Krull is in beta, so working is the default)
  * where there is one, and the step Krull is on is marked.
  */
 
@@ -60,7 +61,7 @@ const STEPS: Step[] = [
 ];
 
 const WORKS_LABEL: Record<Works, string> = {
-  works: "works today",
+  works: "",
   partly: "partly works",
   ready: "ready to try",
   "not-yet": "not set up yet",
@@ -179,6 +180,7 @@ export function GrowLoop(onPick: (step: number) => void): { el: HTMLElement; upd
       const { works, detail } = stateOf(step.n, s);
       node.btn.dataset.works = works;
       node.chip.textContent = WORKS_LABEL[works];
+      node.chip.hidden = !WORKS_LABEL[works];
       node.detail.textContent = detail;
       const on = s.current === step.n;
       node.cell.classList.toggle("grow-loop__cell--current", on);
