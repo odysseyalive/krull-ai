@@ -52,9 +52,85 @@ _WEB_TRIGGERS = [
 
 
 def _wants_web_search(text: str) -> bool:
+    """The gate used when the Library did not run (kiwix_lookup disabled or
+    errored): the behaviour from before Library-first."""
     if not text:
         return False
     return any(p.search(text) for p in _WEB_TRIGGERS)
+
+
+# Library first, web fallback (the user's rule). kiwix_lookup (priority 1)
+# searches the offline Library first and leaves its outcome on the body as
+# body["_krull_library"]; this filter then searches the web only when:
+#   (a) the query is about something recent, or explicitly asks for the web
+#       (_RECENCY_TRIGGERS), or
+#   (b) it asks for pictures or video, which the Library can't answer
+#       (_MEDIA_TRIGGERS, kept in sync with broker/router.py like the lists
+#       above), or
+#   (c) the Library came back thin (kiwix_lookup.py defines "thin").
+# Chit-chat ({"skipped": True}) gets the web only on (a)/(b). No record at
+# all means the Library didn't run, and _wants_web_search decides as before.
+# Same rule as proxy/sse_patch.py web_needed; keep them in sync.
+_RECENCY_TRIGGERS = [
+    re.compile(r"\b(?:latest|recent|recently|current|currently|today|tonight|"
+               r"yesterday|now|news|breaking)\b", re.I),
+    re.compile(r"\bthis (?:morning|afternoon|evening|week|month|year)\b", re.I),
+    re.compile(r"\b(?:price|prices|stock|stocks|weather|score|scores|release date)\b", re.I),
+    re.compile(r"\b(?:search|look(?: it)? up|find(?: it)?)\s+(?:on\s+)?(?:the\s+)?"
+               r"(?:web|internet|online)\b", re.I),
+    re.compile(r"\b(?:google|on the web|on the internet|web search)\b", re.I),
+]
+_MEDIA_TRIGGERS = [
+    # image intent — mirrors broker/router.py _IMAGE
+    re.compile(r"\b(?:image|images|photo|photos|picture|pictures|pic|pics|logo|"
+               r"diagram|screenshot|wallpaper)\b", re.I),
+    # video intent — mirrors broker/router.py _VIDEO
+    re.compile(r"\b(?:video|videos|youtube|watch|clip|clips|footage|trailer)\b", re.I),
+]
+
+# Added inside the Library block when the web was skipped because the
+# Library answered. Plain voice, no authoritative framing.
+_LIBRARY_SKIPPED_WEB_NOTE = (
+    "These results come from your offline Library. The web wasn't searched. "
+    "If this doesn't answer it, say so and the user can ask to search the web."
+)
+_LIBRARY_END = "[End Offline Knowledge Base]"
+
+
+def _mentions_recent_year(text: str) -> bool:
+    """This year or last year named as a number ("the 2026 world cup"):
+    the Library's snapshot can match the other words and still miss it."""
+    this_year = datetime.now().year
+    return any(int(y) >= this_year - 1 for y in re.findall(r"\b(?:19|20)\d{2}\b", text))
+
+
+def _web_decision(query: str, library) -> tuple[bool, str]:
+    """(search the web?, reason) for a query and kiwix_lookup's record."""
+    if any(p.search(query) for p in _RECENCY_TRIGGERS) or _mentions_recent_year(query):
+        return True, "recency"
+    if any(p.search(query) for p in _MEDIA_TRIGGERS):
+        return True, "media"
+    if not isinstance(library, dict):
+        return _wants_web_search(query), "no-library"
+    if library.get("skipped"):
+        return False, "chitchat"
+    if library.get("thin", True):
+        return True, "library-thin"
+    return False, "library-strong"
+
+
+def _add_library_skip_note(messages: list) -> None:
+    """Put the note just before the Library block's end marker, in a plain
+    string message or in the text part kiwix_lookup prepended."""
+    note = f"{_LIBRARY_SKIPPED_WEB_NOTE}\n{_LIBRARY_END}"
+    content = messages[-1].get("content", "")
+    if isinstance(content, str):
+        messages[-1]["content"] = content.replace(_LIBRARY_END, note, 1)
+        return
+    for part in content if isinstance(content, list) else []:
+        if isinstance(part, dict) and _LIBRARY_END in part.get("text", ""):
+            part["text"] = part["text"].replace(_LIBRARY_END, note, 1)
+            return
 
 
 def _extract_text(content) -> str:
@@ -161,7 +237,10 @@ class Filter:
         if not query or len(query.strip()) < 3:
             return body
 
-        if not _wants_web_search(query):
+        search, reason = _web_decision(query, body.get("_krull_library"))
+        if not search:
+            if reason == "library-strong":
+                _add_library_skip_note(messages)
             return body
 
         results = None
