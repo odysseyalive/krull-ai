@@ -6,14 +6,21 @@ services train-gpu and train, and by Krull Home's Training runs panel
 (krull-home/server/lib/train.ts), always as the repo owner, with no network
 and the Hugging Face libraries offline. Everything it reads is local.
 
-  train --run DIR --base DIR [options]
-      Standard LoRA (PEFT) with TRL's SFTTrainer on full-precision BF16
-      weights. Reads DIR/data/approved.jsonl (the Grow training set, copied
-      in by whoever started the run, so the run can be repeated), writes
-      checkpoints to DIR/checkpoints/ (the same command resumes from the
-      newest one), the adapter to DIR/adapter/, DIR/progress.json (phase,
-      step, total, loss, eta) for the page, and DIR/run.json (the recipe and
-      the result).
+  train --run DIR --base DIR [--method sft|dpo] [options]
+      Standard LoRA (PEFT) on full-precision BF16 weights, one of two ways:
+        sft (default)  TRL's SFTTrainer on DIR/data/approved.jsonl, the Grow
+                       training set: learn to give these answers.
+        dpo            TRL's DPOTrainer on DIR/data/preferences.jsonl, the
+                       Grow preference pairs: learn to prefer the chosen
+                       answer over the rejected one. The reference model is
+                       the base with the adapter disabled (the trainer gets
+                       the LoRA config, not a wrapped model), so no second
+                       copy of the weights is loaded.
+      The file is copied in by whoever started the run, so the run can be
+      repeated. Writes checkpoints to DIR/checkpoints/ (the same command
+      resumes from the newest one), the adapter to DIR/adapter/,
+      DIR/progress.json (phase, step, total, loss, eta) for the page, and
+      DIR/run.json (the recipe and the result).
   merge --base DIR --adapter DIR --out DIR
       PEFT merge_and_unload: the adapter folded into the BF16 weights, saved
       as BF16 safetensors that `halogen quant` reads. Then the saved tensor
@@ -115,6 +122,42 @@ def read_examples(path: str) -> tuple[list[dict], str]:
     return rows, hashlib.sha256(raw).hexdigest()
 
 
+def read_preferences(path: str) -> tuple[list[dict], str]:
+    """Grow preference pairs as TRL's conversational preference rows, and the file's sha256.
+
+    The prompt is the conversation up to the question (ending with the
+    user's turn); chosen and rejected are one assistant message each.
+    """
+    with open(path, "rb") as f:
+        raw = f.read()
+    rows = []
+    for line in raw.decode("utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            ex = json.loads(line)
+        except ValueError:
+            continue
+        msgs = [m for m in ex.get("prompt", []) if isinstance(m, dict)
+                and m.get("role") in ("system", "user", "assistant") and isinstance(m.get("content"), str)]
+        chosen, rejected = ex.get("chosen"), ex.get("rejected")
+        if not msgs or msgs[-1]["role"] != "user" or not isinstance(chosen, str) or not isinstance(rejected, str):
+            continue
+        if not chosen.strip() or not rejected.strip() or chosen == rejected:
+            continue
+        rows.append({"prompt": msgs,
+                     "chosen": [{"role": "assistant", "content": chosen}],
+                     "rejected": [{"role": "assistant", "content": rejected}]})
+    return rows, hashlib.sha256(raw).hexdigest()
+
+
+# Defaults that differ by method. DPO's follow the alignment-handbook's
+# LoRA DPO recipe (one epoch, learning rate 5e-6, beta 0.1 as TRL's default):
+# a preference run nudges an already good model and overshoots easily.
+DEFAULTS = {"sft": {"epochs": 3.0, "lr": 1e-4}, "dpo": {"epochs": 1.0, "lr": 5e-6}}
+DATA_FILE = {"sft": "approved.jsonl", "dpo": "preferences.jsonl"}
+
+
 def load_base(base: str, device: str):
     """The BF16 model with the class its config names (Qwen4MoeForConditionalGeneration)."""
     import torch
@@ -169,11 +212,12 @@ def describe_targets(model) -> dict:
 
 def cmd_train(a: argparse.Namespace) -> None:
     run = a.run
-    data = os.path.join(run, "data", "approved.jsonl")
+    dpo = a.method == "dpo"
+    data = os.path.join(run, "data", DATA_FILE[a.method])
     prog_path = os.path.join(run, "progress.json")
     run_path = os.path.join(run, "run.json")
     if not os.path.isfile(data):
-        sys.exit("%s is missing: the run's copy of the approved training set" % data)
+        sys.exit("%s is missing: the run's copy of the approved %s" % (data, "preference pairs" if dpo else "training set"))
     progress = {"phase": "loading", "step": 0, "total": None, "loss": None, "eta": None,
                 "epoch": None, "updated": now(), "pid": os.getpid()}
     write_json(prog_path, progress)
@@ -192,9 +236,12 @@ def cmd_train(a: argparse.Namespace) -> None:
     signal.signal(signal.SIGINT, on_term)
 
     try:
-        rows, digest = read_examples(data)
+        rows, digest = read_preferences(data) if dpo else read_examples(data)
         if not rows:
-            raise SystemExit("no usable examples in %s (each needs a user message and an assistant answer)" % data)
+            raise SystemExit(
+                "no usable pairs in %s (each needs a prompt ending with the user's turn, and two different answers)" % data
+                if dpo else
+                "no usable examples in %s (each needs a user message and an assistant answer)" % data)
 
         import torch
         import transformers
@@ -216,35 +263,15 @@ def cmd_train(a: argparse.Namespace) -> None:
             target_modules=TARGET_REGEX,
             target_parameters=EXPERT_PARAMS if a.experts else None,
         )
-        model = peft.get_peft_model(model, lcfg)
-        targets = describe_targets(model)
-        if sum(targets.values()) == 0:
-            raise SystemExit("no module matched the LoRA targets; is this a Qwen4 (qwen4_moe) model?")
-        trainable, total = model.get_nb_trainable_parameters()
-        print("[krull-train] LoRA modules: %s; trainable %d of %d parameters (%.3f%%)"
-              % (targets, trainable, total, 100.0 * trainable / max(total, 1)), flush=True)
-
-        prev = read_json(run_path) or {}
-        record = {
-            "status": "running",
-            "startedAt": prev.get("startedAt") or now(),
-            "resumedAt": (prev.get("resumedAt") or []) + ([now()] if prev.get("startedAt") else []),
-            "examples": len(rows),
-            "trainingSetSha256": digest,
-            "args": {k: getattr(a, k) for k in ("epochs", "rank", "alpha", "lr", "max_len", "batch",
-                                                 "grad_accum", "dropout", "experts", "seed", "save_steps")},
-            "targets": targets,
-            "trainableParameters": trainable,
-            "device": device if device == "cpu" else "cuda (%s)" % torch.cuda.get_device_name(0),
-            "versions": {"torch": torch.__version__, "hip": getattr(torch.version, "hip", None),
-                         "transformers": transformers.__version__, "peft": peft.__version__, "trl": trl.__version__},
-        }
-        if prev.get("startedAt") and prev.get("trainingSetSha256") not in (None, digest):
-            raise SystemExit("data/approved.jsonl changed since this run started; start a new run instead")
-        write_json(run_path, {**prev, **record})
+        if not dpo:
+            model = peft.get_peft_model(model, lcfg)
+        # DPO: the trainer wraps the model itself from lcfg, and with no
+        # ref_model computes the reference log-probs with the adapter
+        # disabled, i.e. the base. (Handing it an already wrapped model would
+        # make it copy the adapter into a frozen "ref" adapter instead.)
 
         out = os.path.join(run, "checkpoints")
-        cfg = trl.SFTConfig(
+        common = dict(
             output_dir=out,
             num_train_epochs=a.epochs,
             per_device_train_batch_size=a.batch,
@@ -260,8 +287,6 @@ def cmd_train(a: argparse.Namespace) -> None:
             use_cpu=device == "cpu",
             gradient_checkpointing=device == "cuda",
             max_length=a.max_len,
-            completion_only_loss=True,
-            packing=False,
             report_to="none",
             seed=a.seed,
             dataloader_num_workers=0,
@@ -290,10 +315,51 @@ def cmd_train(a: argparse.Namespace) -> None:
             def on_save(self, args, state, control, **kw):
                 set_progress(checkpoint=state.global_step)
 
-        trainer = trl.SFTTrainer(
-            model=model, args=cfg, train_dataset=Dataset.from_list(rows),
-            processing_class=tok, callbacks=[Progress()],
-        )
+        if dpo:
+            cfg = trl.DPOConfig(**common, beta=a.beta)
+            trainer = trl.DPOTrainer(
+                model=model, ref_model=None, args=cfg, train_dataset=Dataset.from_list(rows),
+                processing_class=tok, callbacks=[Progress()], peft_config=lcfg,
+            )
+        else:
+            cfg = trl.SFTConfig(**common, completion_only_loss=True, packing=False)
+            trainer = trl.SFTTrainer(
+                model=model, args=cfg, train_dataset=Dataset.from_list(rows),
+                processing_class=tok, callbacks=[Progress()],
+            )
+
+        targets = describe_targets(trainer.model)
+        if sum(targets.values()) == 0:
+            raise SystemExit("no module matched the LoRA targets; is this a Qwen4 (qwen4_moe) model?")
+        trainable, total = trainer.model.get_nb_trainable_parameters()
+        print("[krull-train] %s, LoRA modules: %s; trainable %d of %d parameters (%.3f%%)"
+              % (a.method.upper(), targets, trainable, total, 100.0 * trainable / max(total, 1)), flush=True)
+
+        prev = read_json(run_path) or {}
+        record = {
+            "status": "running",
+            "method": a.method,
+            "startedAt": prev.get("startedAt") or now(),
+            "resumedAt": (prev.get("resumedAt") or []) + ([now()] if prev.get("startedAt") else []),
+            ("pairs" if dpo else "examples"): len(rows),
+            "trainingSetSha256": digest,
+            "args": {k: getattr(a, k) for k in ("method", "epochs", "rank", "alpha", "lr", "max_len", "batch",
+                                                 "grad_accum", "dropout", "experts", "seed", "save_steps")
+                     + (("beta",) if dpo else ())},
+            "targets": targets,
+            "trainableParameters": trainable,
+            "device": device if device == "cpu" else "cuda (%s)" % torch.cuda.get_device_name(0),
+            "versions": {"torch": torch.__version__, "hip": getattr(torch.version, "hip", None),
+                         "transformers": transformers.__version__, "peft": peft.__version__, "trl": trl.__version__},
+        }
+        if dpo:
+            record["reference"] = "the base model with the adapter disabled (TRL DPOTrainer, peft_config, no ref_model)"
+        if prev.get("startedAt") and prev.get("method", "sft") != a.method:
+            raise SystemExit("this run started as %s; a run keeps its method, so start a new run instead" % prev.get("method", "sft"))
+        if prev.get("startedAt") and prev.get("trainingSetSha256") not in (None, digest):
+            raise SystemExit("data/%s changed since this run started; start a new run instead" % DATA_FILE[a.method])
+        write_json(run_path, {**prev, **record})
+
         resume = latest_checkpoint(out)
         if resume:
             print("[krull-train] resuming from %s" % resume, flush=True)
@@ -367,10 +433,13 @@ def main() -> None:
     t = sub.add_parser("train")
     t.add_argument("--run", required=True)
     t.add_argument("--base", required=True)
-    t.add_argument("--epochs", type=float, default=3)
+    t.add_argument("--method", choices=("sft", "dpo"), default="sft",
+                   help="sft: learn the approved examples; dpo: learn the approved preference pairs")
+    t.add_argument("--epochs", type=float, default=None, help="default 3 for sft, 1 for dpo")
     t.add_argument("--rank", type=int, default=16)
     t.add_argument("--alpha", type=int, default=32)
-    t.add_argument("--lr", type=float, default=1e-4)
+    t.add_argument("--lr", type=float, default=None, help="default 1e-4 for sft, 5e-6 for dpo")
+    t.add_argument("--beta", type=float, default=0.1, help="dpo only: how far the model may move from the base")
     t.add_argument("--max-len", dest="max_len", type=int, default=4096)
     t.add_argument("--batch", type=int, default=1)
     t.add_argument("--grad-accum", dest="grad_accum", type=int, default=8)
@@ -386,6 +455,11 @@ def main() -> None:
     m.add_argument("--allow-key-mismatch", action="store_true")
     a = p.parse_args()
     if a.cmd == "train":
+        for k, v in DEFAULTS[a.method].items():
+            if getattr(a, k) is None:
+                setattr(a, k, v)
+        if a.beta <= 0:
+            sys.exit("--beta must be positive")
         if a.rank < 1 or a.alpha < 1 or a.epochs <= 0 or a.lr <= 0 or a.max_len < 128:
             sys.exit("--rank, --alpha, --epochs and --lr must be positive, --max-len at least 128")
         cmd_train(a)

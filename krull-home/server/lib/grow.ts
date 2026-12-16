@@ -84,6 +84,12 @@ export interface GrowFile {
   stages: StageRecord[];
   /** Ids of the papers on the research shelf, in the order saved: docs/papers/<id>.md. Written only when there are some. */
   papers?: string[];
+  /** Page settings kept with the documents, so a change is a commit. Written only when one is set. */
+  settings?: GrowSettings;
+}
+export interface GrowSettings {
+  /** Show approved training examples to Krull as worked examples before it answers (growExamples.ts). */
+  promptExamples?: boolean;
 }
 
 /* ---------- API shapes: records joined with their docs ---------- */
@@ -153,6 +159,7 @@ export interface Project {
   paperCopyPath?: string;
   theories: Theory[];
   papers: Paper[];
+  settings: GrowSettings;
 }
 export interface GrowState {
   project: Project;
@@ -888,6 +895,9 @@ export function normalizeGrowFile(raw: unknown): GrowFile {
   });
   const papers = [...new Set(list(r.papers).filter((p): p is string => typeof p === "string" && ID_RE.test(p)))];
   if (papers.length) out.papers = papers;
+  // Known settings only, each written only when set.
+  const st = (r.settings ?? {}) as Record<string, unknown>;
+  if (typeof st.promptExamples === "boolean") out.settings = { promptExamples: st.promptExamples };
   return out;
 }
 
@@ -1150,7 +1160,11 @@ all edit these files, and every change is a commit.
 ## Layout
 
 - \`grow.json\`: the paper link, the theories and the build stages. Ids,
-  titles, statuses and links only; no prose.
+  titles, statuses and links only; no prose. Also \`settings\`, the page
+  settings kept with the documents so changing one is a commit:
+  \`promptExamples\` (true or false) is "Use approved examples in Krull's
+  answers", which shows the approved examples closest to a question to
+  Krull before it answers in the research chat, with no training.
 - \`docs/theories/<id>.md\`: one theory, with a "## What" and a "## Why"
   section. The page shows both inline.
 - \`docs/stages/<id>.md\`: one build stage, with "## What" and "## Why".
@@ -1178,10 +1192,31 @@ all edit these files, and every change is a commit.
   with \`id\`, \`messages\` (a user question and the assistant's answer),
   \`source\` (the theory, proof or discovery it comes from), \`author\`,
   \`model\` (for one Krull wrote: the model that wrote it) and \`added\`.
+  An example from "Self-train from proofs" also has \`method: "star"\` and
+  \`grade\`: \`exact\` when Krull's answer matched the proof's Expected
+  line (trustworthy), \`self\` when Krull graded its own answer (weak).
+- \`training/preferences.jsonl\` and \`training/preferences-waiting.jsonl\`:
+  preference pairs for a preference (DPO) training run, one JSON object
+  per line with \`id\`, \`prompt\` (the conversation up to the question,
+  ending with the user's turn), \`chosen\` (the better answer),
+  \`rejected\` (the worse one), \`source\` (the research chat, or the
+  proof), \`author\` (who chose: you, or Krull's grader), \`model\` (the
+  model that wrote both answers), \`method\` (\`compare\` for "Compare two
+  answers" in the chat, \`star\` for self-training's right-vs-wrong
+  pairs), \`grade\` for a self-training pair, and \`added\`. A pair you
+  picked in the chat goes straight to preferences.jsonl, since choosing is
+  the approval; a pair Krull made waits in preferences-waiting.jsonl until
+  you approve it. A preference run copies preferences.jsonl.
   The page reads each file up to 1 MB, so it warns as waiting.jsonl
   nears that and refuses to add past it.
   The file is the status: an example waits until you approve it, and moves
   to \`used\` once a training run has taken it.
+- \`scores/<version>/<time>.json\`: one proof-suite score of a version
+  ("Score this version"), with each proof's answer and verdict. \`prompt\`
+  says how the proofs were asked: \`plain\`, or \`examples\`, with the
+  approved examples closest to each proof shown first. The second is what
+  the same weights do with no training, so it is the score a trained
+  version has to beat.
 
 Statuses are \`proposed\`, \`testing\`, \`supported\` or \`refuted\`.
 
@@ -1316,7 +1351,7 @@ async function readState(): Promise<GrowState & { repo: boolean; proofTexts: Rec
     stages.push({ id: s.id, title: s.title, ...prose, items });
   }
 
-  const project: Project = { paperUrl: file.paperUrl, theories, papers };
+  const project: Project = { paperUrl: file.paperUrl, theories, papers, settings: file.settings ?? {} };
   if (file.paperCopyPath) project.paperCopyPath = file.paperCopyPath;
   return { project, stages, versions, repo: first.repo, proofTexts };
 }
@@ -1672,7 +1707,7 @@ export function trainingFile(status: TrainingStatus): string {
 }
 
 export function isTrainingPath(rel: string): boolean {
-  return TRAINING_STATUSES.some((s) => trainingFile(s) === rel);
+  return TRAINING_STATUSES.some((s) => trainingFile(s) === rel) || PREFERENCE_STATUSES.some((s) => preferenceFile(s) === rel);
 }
 
 /** One line of a training file. `messages` is the shape PEFT and TRL read. */
@@ -1684,12 +1719,24 @@ export interface TrainingExample {
   author: GrowAuthor;
   /** For an example Krull wrote: the model that wrote it ("Krull (<model>)" on the page). */
   model?: string;
+  /** How Krull made it, when not proposed or drafted: "star" is self-training from a proof (growStar.ts). */
+  method?: "star";
+  /** For a self-trained example: how its answer was judged right. "exact" matched the proof's Expected line; "self" was graded by the model itself, weaker. */
+  grade?: "exact" | "self";
   added: string;
+}
+
+/** What a self-trained example carries besides the usual fields. */
+export interface ExampleExtra {
+  method?: "star";
+  grade?: "exact" | "self";
 }
 
 export type TrainingSourceKind = "theory" | "proof" | "discovery";
 
 export interface TrainingSet {
+  /** Preference pairs for DPO (training/preferences*.jsonl). */
+  preferences: PreferenceSet;
   counts: Record<TrainingStatus, number>;
   /** Waiting and approved examples, newest first, at most TRAINING_LIST_MAX of each. */
   examples: Array<TrainingExample & { status: TrainingStatus }>;
@@ -1732,6 +1779,8 @@ export function parseTrainingLine(line: string): TrainingExample | null {
     },
     author: r.author === "user" ? "user" : "krull",
     ...(typeof r.model === "string" && r.model ? { model: r.model.slice(0, 200) } : {}),
+    ...(r.method === "star" ? { method: "star" as const } : {}),
+    ...(r.grade === "exact" || r.grade === "self" ? { grade: r.grade } : {}),
     added: str(r.added),
   };
 }
@@ -1759,6 +1808,7 @@ async function readTrainingFiles(): Promise<{
 export async function readTraining(): Promise<TrainingSet> {
   const { lines: byStatus } = await readTrainingFiles();
   const set: TrainingSet = {
+    preferences: await readPreferences(),
     counts: { waiting: 0, approved: 0, used: 0 },
     examples: [],
     unreadable: 0,
@@ -1814,6 +1864,7 @@ export function addTrainingExamples(
   source: { kind: TrainingSourceKind; id: string },
   pairs: Array<{ question: string; answer: string }>,
   model?: string,
+  extra: ExampleExtra = {},
 ): Promise<CommitResult & { ids: string[] }> {
   return withLock(async () => {
     if (!pairs.length) throw new GrowInputError("there are no examples to add");
@@ -1844,6 +1895,8 @@ export function addTrainingExamples(
         source: { ...source, title },
         author,
         ...(by ? { model: by } : {}),
+        ...(extra.method ? { method: extra.method } : {}),
+        ...(extra.grade ? { grade: extra.grade } : {}),
         added,
       };
       return JSON.stringify(example);
@@ -1856,9 +1909,11 @@ export function addTrainingExamples(
         `training/waiting.jsonl would pass ${Math.round(TRAINING_FILE_MAX / 1024)} KB, the most the page can read. Approve or discard some waiting examples first`,
       );
     }
-    const subject = pairs.length === 1
-      ? shortSubject("Add training example: ", pairs[0].question)
-      : shortSubject(`Add ${pairs.length} training examples from `, title);
+    const subject = extra.method === "star"
+      ? shortSubject(`Self-train: ${pairs.length} passing answer${pairs.length === 1 ? "" : "s"} to `, title)
+      : pairs.length === 1
+        ? shortSubject("Add training example: ", pairs[0].question)
+        : shortSubject(`Add ${pairs.length} training examples from `, title);
     const result = await commitWrites(author, { [rel]: base[rel] }, [{ rel, text }], subject);
     return { ...result, ids };
   });
@@ -1891,6 +1946,238 @@ export function moveTrainingExample(
     }
     const subject = shortSubject(action === "approve" ? "Approve training example: " : "Discard training example: ", question);
     return commitWrites(author, used, plan, subject);
+  });
+}
+
+/** Every approved example, in file order. Read-only: no repo yet is none. */
+export async function readApprovedExamples(): Promise<TrainingExample[]> {
+  const { lines: byStatus } = await readTrainingFiles();
+  return byStatus.approved.map(parseTrainingLine).filter((e): e is TrainingExample => !!e);
+}
+
+/* ---------- Preference pairs: training/preferences*.jsonl (DPO) ---------- */
+
+/**
+ * A preference pair: one prompt, the answer the user (or a proof's check)
+ * preferred and the one it didn't. A DPO run (train/krull_train.py --method
+ * dpo) learns from the difference. Two files, the file being the status as
+ * with examples: preferences-waiting.jsonl for pairs Krull made (from
+ * self-training: a passing and a failing answer to the same proof) until the
+ * user approves them, and preferences.jsonl for approved pairs, which is
+ * what a run copies. A pair the user picked in the chat's "Compare two
+ * answers" goes straight to preferences.jsonl: picking the better answer is
+ * the approval, and asking again would be a second click for nothing.
+ */
+export const PREFERENCE_STATUSES = ["waiting", "approved"] as const;
+export type PreferenceStatus = (typeof PREFERENCE_STATUSES)[number];
+
+export function preferenceFile(status: PreferenceStatus): string {
+  return status === "approved" ? "training/preferences.jsonl" : "training/preferences-waiting.jsonl";
+}
+
+export interface PreferencePair {
+  id: string;
+  /** The conversation up to the question, ending with the user's turn. */
+  prompt: Array<{ role: "user" | "assistant"; content: string }>;
+  chosen: string;
+  rejected: string;
+  /** "chat": picked in the research chat; "proof": a self-training pass and fail on that proof. */
+  source: { kind: "chat" | "proof"; id: string; title: string };
+  /** Who decided which answer is better: the user, or Krull's grader. */
+  author: GrowAuthor;
+  /** The model that wrote both answers. */
+  model?: string;
+  method: "compare" | "star";
+  /** For a pair from self-training: how the pass and the fail were judged. */
+  grade?: "exact" | "self";
+  added: string;
+}
+
+export interface PreferenceSet {
+  counts: Record<PreferenceStatus, number>;
+  /** Waiting and approved pairs, newest first, at most TRAINING_LIST_MAX of each. */
+  pairs: Array<PreferencePair & { status: PreferenceStatus }>;
+  unreadable: number;
+  bytes: Record<PreferenceStatus, number>;
+}
+
+export function parsePreferenceLine(line: string): PreferencePair | null {
+  let v: unknown;
+  try {
+    v = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  const r = (v ?? {}) as Record<string, unknown>;
+  if (typeof r.id !== "string" || !ID_RE.test(r.id)) return null;
+  if (typeof r.chosen !== "string" || typeof r.rejected !== "string" || !r.chosen || !r.rejected) return null;
+  const prompt = list(r.prompt).filter(
+    (m): m is { role: "user" | "assistant"; content: string } =>
+      !!m && typeof m === "object" &&
+      ((m as { role?: unknown }).role === "user" || (m as { role?: unknown }).role === "assistant") &&
+      typeof (m as { content?: unknown }).content === "string",
+  );
+  if (!prompt.length || prompt[prompt.length - 1].role !== "user") return null;
+  const src = (r.source ?? {}) as Record<string, unknown>;
+  return {
+    id: r.id,
+    prompt,
+    chosen: r.chosen,
+    rejected: r.rejected,
+    source: { kind: src.kind === "proof" ? "proof" : "chat", id: str(src.id), title: str(src.title) },
+    author: r.author === "user" ? "user" : "krull",
+    ...(typeof r.model === "string" && r.model ? { model: r.model.slice(0, 200) } : {}),
+    method: r.method === "star" ? "star" : "compare",
+    ...(r.grade === "exact" || r.grade === "self" ? { grade: r.grade } : {}),
+    added: str(r.added),
+  };
+}
+
+async function readPreferenceFiles(): Promise<{ lines: Record<PreferenceStatus, string[]>; base: Record<string, string | null> }> {
+  const files = (await snapshot(PREFERENCE_STATUSES.map(preferenceFile))).files;
+  const out = { lines: {} as Record<PreferenceStatus, string[]>, base: {} as Record<string, string | null> };
+  for (const s of PREFERENCE_STATUSES) {
+    const f = files[preferenceFile(s)];
+    out.lines[s] = lines(f?.text);
+    out.base[preferenceFile(s)] = f?.hash ?? null;
+  }
+  return out;
+}
+
+export async function readPreferences(): Promise<PreferenceSet> {
+  const { lines: byStatus } = await readPreferenceFiles();
+  const set: PreferenceSet = { counts: { waiting: 0, approved: 0 }, pairs: [], unreadable: 0, bytes: { waiting: 0, approved: 0 } };
+  for (const s of PREFERENCE_STATUSES) {
+    set.bytes[s] = Buffer.byteLength(joinLines(byStatus[s]));
+    const parsed = byStatus[s].map(parsePreferenceLine);
+    set.unreadable += parsed.filter((p) => !p).length;
+    const good = parsed.filter((p): p is PreferencePair => !!p);
+    set.counts[s] = good.length;
+    set.pairs.push(...good.slice(-TRAINING_LIST_MAX).reverse().map((p) => ({ ...p, status: s })));
+  }
+  return set;
+}
+
+export type PreferenceInput = Omit<PreferencePair, "id" | "added" | "model" | "author" | "source"> & {
+  source: { kind: "chat" } | { kind: "proof"; id: string };
+};
+
+/**
+ * Append pairs to one preference file, one commit: the user's pick in the
+ * chat (approved), or self-training's pass-and-fail pairs (waiting). Refused
+ * past TRAINING_FILE_MAX, which the page could then no longer read.
+ */
+export function addPreferences(
+  author: GrowAuthor,
+  status: PreferenceStatus,
+  inputs: PreferenceInput[],
+  model?: string,
+): Promise<CommitResult & { ids: string[] }> {
+  return withLock(async () => {
+    if (!inputs.length) throw new GrowInputError("there are no pairs to add");
+    await initRepo();
+    await assertSafeRepo(); // before any file is written, not only before git runs
+    const file = parseGrowJson((await readTexts([GROW_JSON]))[GROW_JSON]);
+    const by = model ?? (await krullModel());
+    const added = new Date().toISOString();
+    const ids: string[] = [];
+    const titles = new Map<string, string>();
+    const rows: string[] = [];
+    for (const input of inputs) {
+      let source: PreferencePair["source"] = { kind: "chat", id: "", title: "Research chat" };
+      if (input.source.kind === "proof") {
+        const pid = input.source.id;
+        if (!file.theories.some((t) => t.proofs.includes(pid))) throw new GrowInputError(`there is no proof with id ${pid}`);
+        if (!titles.has(pid)) titles.set(pid, parseProof((await readTexts([proofDoc(pid)]))[proofDoc(pid)]).title || pid);
+        source = { kind: "proof", id: pid, title: titles.get(pid) as string };
+      }
+      if (input.chosen.trim() === input.rejected.trim()) throw new GrowInputError("the two answers are the same; there's nothing to prefer");
+      const id = newProofId();
+      ids.push(id);
+      const pair: PreferencePair = {
+        id,
+        prompt: input.prompt,
+        chosen: input.chosen,
+        rejected: input.rejected,
+        source,
+        author,
+        ...(by ? { model: by } : {}),
+        method: input.method,
+        ...(input.grade ? { grade: input.grade } : {}),
+        added,
+      };
+      rows.push(JSON.stringify(pair));
+    }
+    const { lines: byStatus, base } = await readPreferenceFiles();
+    const rel = preferenceFile(status);
+    const text = joinLines([...byStatus[status], ...rows]);
+    if (Buffer.byteLength(text) > TRAINING_FILE_MAX) {
+      throw new GrowInputError(
+        `${rel} would pass ${Math.round(TRAINING_FILE_MAX / 1024)} KB, the most the page can read.${status === "waiting" ? " Approve or discard some waiting pairs first" : ""}`,
+      );
+    }
+    const first = inputs[0];
+    const subject = first.method === "compare"
+      ? shortSubject("Prefer an answer: ", first.prompt[first.prompt.length - 1].content)
+      : shortSubject(`Add ${rows.length} preference pair${rows.length === 1 ? "" : "s"} from `, [...titles.values()].join(", "));
+    const result = await commitWrites(author, { [rel]: base[rel] }, [{ rel, text }], subject);
+    return { ...result, ids };
+  });
+}
+
+/** Approve a waiting pair (it moves to preferences.jsonl) or discard it. One commit. */
+export function movePreference(author: GrowAuthor, id: string, action: "approve" | "discard"): Promise<CommitResult> {
+  return withLock(async () => {
+    await assertSafeRepo();
+    const { lines: byStatus, base } = await readPreferenceFiles();
+    const at = byStatus.waiting.findIndex((l) => parsePreferenceLine(l)?.id === id);
+    if (at < 0) throw new GrowInputError(`there is no waiting preference pair with id ${id}`);
+    const line = byStatus.waiting[at];
+    const pair = parsePreferenceLine(line);
+    const waiting = preferenceFile("waiting");
+    const approved = preferenceFile("approved");
+    const plan: Planned[] = [{ rel: waiting, text: joinLines(byStatus.waiting.filter((_, k) => k !== at)) }];
+    const used: Record<string, string | null> = { [waiting]: base[waiting] };
+    if (action === "approve") {
+      const text = joinLines([...byStatus.approved, line]);
+      if (Buffer.byteLength(text) > TRAINING_FILE_MAX) throw new GrowInputError(`${approved} would pass ${Math.round(TRAINING_FILE_MAX / 1024)} KB, the most the page can read`);
+      plan.push({ rel: approved, text });
+      used[approved] = base[approved];
+    }
+    const what = pair?.source.title || id;
+    return commitWrites(author, used, plan, shortSubject(action === "approve" ? "Approve preference pair: " : "Discard preference pair: ", what));
+  });
+}
+
+/* ---------- Settings: grow.json's "settings" ---------- */
+
+/** grow.json's settings as they are on disk now. */
+export async function readGrowSettings(): Promise<GrowSettings> {
+  return parseGrowJson((await readTexts([GROW_JSON]))[GROW_JSON]).settings ?? {};
+}
+
+/**
+ * Change page settings kept in grow.json, one commit. `base` is grow.json's
+ * hash as the page read it, so a change made meanwhile is a conflict.
+ */
+export function saveGrowSettings(
+  author: GrowAuthor,
+  base: Record<string, string | null>,
+  change: GrowSettings,
+): Promise<CommitResult> {
+  return withLock(async () => {
+    await initRepo();
+    await assertSafeRepo(); // before any file is written, not only before git runs
+    const file = parseGrowJson((await readTexts([GROW_JSON]))[GROW_JSON]);
+    const settings: GrowSettings = { ...(file.settings ?? {}) };
+    const changes: string[] = [];
+    if (typeof change.promptExamples === "boolean" && change.promptExamples !== !!settings.promptExamples) {
+      settings.promptExamples = change.promptExamples;
+      changes.push(change.promptExamples ? "Use approved examples in Krull's answers" : "Stop using approved examples in Krull's answers");
+    }
+    if (!changes.length) return { committed: false, paths: [] };
+    const plan: Planned[] = [{ rel: GROW_JSON, text: serializeGrowFile({ ...file, settings }) }];
+    return commitWrites(author, { [GROW_JSON]: base[GROW_JSON] ?? null }, plan, subjectFrom(changes, "Change settings"));
   });
 }
 

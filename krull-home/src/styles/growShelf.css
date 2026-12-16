@@ -32,3 +32,18 @@
 
 .grow-training__guide { margin-top: 0.75rem; }
 .grow-training__cap { margin: 0.75rem 0 0; }
+
+/* Examples in the prompt, self-training and preference pairs on the Training set panel */
+.grow-training__prompt,
+.grow-training__star { display: grid; gap: 0.5rem; margin-top: 1rem; min-width: 0; }
+.grow-training__switch { display: flex; align-items: center; gap: 0.6rem; font-weight: 600; color: var(--ink); cursor: pointer; }
+.grow-training__switch input { width: 1.1rem; height: 1.1rem; accent-color: var(--accent); flex: 0 0 auto; }
+.grow-training__switch input:disabled + span { color: var(--ink-dim); }
+.grow-training__tag { display: inline-block; margin-left: 0.4rem; font-size: 0.78rem; color: var(--ink-faint); }
+.grow-training__never { margin: 0; padding-left: 1.1rem; color: var(--ink-dim); font-size: 0.88rem; }
+.grow-versions__variant th { font-weight: 400; color: var(--ink-dim); padding-left: 1.25rem; }
+.grow-training__prefs { display: grid; gap: 0.6rem; margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--border); min-width: 0; }
+.grow-train__method { border: 0; margin: 0; padding: 0; display: grid; gap: 0.45rem; min-width: 0; }
+.grow-train__method-opt { display: grid; grid-template-columns: 1.4rem minmax(0, 1fr); gap: 0.4rem; align-items: start; font-size: 0.88rem; color: var(--ink-dim); cursor: pointer; }
+.grow-train__method-opt input { margin-top: 0.2rem; accent-color: var(--accent); }
+.grow-train__method-opt strong { color: var(--ink); }

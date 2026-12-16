@@ -6,6 +6,7 @@ import { GrowLoop, type EngineState } from "../components/GrowLoop";
 import { DraftExamples, GOOD_EXAMPLE, ResearchShelf } from "../components/GrowShelf";
 import { GrowRuns, type TrainSummary } from "../components/GrowRuns";
 import { GrowScores } from "../components/GrowScores";
+import { GrowStar } from "../components/GrowStar";
 import {
   GROW_EXPORT_MAX_BYTES,
   GROW_STATUSES,
@@ -20,7 +21,9 @@ import {
   fetchModels,
   formatBytes,
   initGrow,
+  moveGrowPreference,
   moveGrowTrainingExample,
+  saveGrowSettings,
   useImportedModel,
   previewGrowRestore,
   restoreGrow,
@@ -37,6 +40,7 @@ import {
   type GrowTheoryDraft,
   type GrowStorage,
   type GrowStorageItem,
+  type GrowPreferencePair,
   type GrowTrainingExample,
   type GrowTrainingSet,
   type ImportedModel,
@@ -140,6 +144,8 @@ export async function GrowPage(): Promise<HTMLElement> {
   let deleting: string | null = null;
   /** A training example being approved or discarded. */
   let movingExample: string | null = null;
+  /** "Use approved examples in Krull's answers" is being saved. */
+  let savingSetting = false;
   /** A chat reply is streaming: Krull is on step 1. */
   let chatBusy = false;
   /* Steps 5 to 8 run their own panels (components/GrowRuns.ts, GrowScores.ts). */
@@ -153,6 +159,9 @@ export async function GrowPage(): Promise<HTMLElement> {
     updateLoop();
   });
   scores.setEngine(engineState);
+  /* Self-training (STaR) on the Training set panel; new passes reload the list. */
+  const star = GrowStar(() => void loadTraining());
+  star.setEngine(engineState);
 
   /* Panels refilled on their own; render() puts the same nodes back in place. */
   const shelf = ResearchShelf(load);
@@ -227,6 +236,7 @@ export async function GrowPage(): Promise<HTMLElement> {
       theories: data?.project.theories.length ?? 0,
       papers: data?.project.papers?.length ?? null,
       training: t ? t.counts : null,
+      promptExamples: !!t?.prompt?.on,
       engine: engineState,
       versions: onDisk,
       current: data?.activity.step ?? (trainSummary?.running ? 6 : null) ?? (chatBusy ? 1 : null),
@@ -369,10 +379,12 @@ export async function GrowPage(): Promise<HTMLElement> {
     }
     const guide = proseList([
       ["What makes a good example", GOOD_EXAMPLE],
-      ["Where they come from", "Krull proposes them in the chat, or writes a few on its own when you press Draft examples on a supported proof or a discovery. Each one waits here until you approve or discard it."],
+      ["Where they come from", "Krull proposes them in the chat, writes a few on its own when you press Draft examples on a supported proof or a discovery, or keeps its own passing answers when you press Self-train from proofs below. Each one waits here until you approve or discard it."],
     ]);
     guide.classList.add("grow-training__guide");
     panel.append(guide);
+    if (t.prompt) panel.append(promptExamplesBlock(t.prompt));
+    panel.append(star.el);
     const total = t.counts.waiting + t.counts.approved + t.counts.used;
     if (!total) {
       panel.append(
@@ -381,6 +393,7 @@ export async function GrowPage(): Promise<HTMLElement> {
           ["Why it matters", "Facts go in the Library and help right away. Skills, like how to reason through a kind of problem, only stick when they're trained in. A training run reads the approved examples from here."],
         ]),
       );
+      panel.append(preferencesBlock(t));
       return;
     }
     const waiting = t.examples.filter((e) => e.status === "waiting");
@@ -401,6 +414,147 @@ export async function GrowPage(): Promise<HTMLElement> {
       details.append(summary, list);
       panel.append(details);
     }
+    panel.append(preferencesBlock(t));
+  }
+
+  /** Preference pairs for a DPO run: what they are, the waiting ones to approve, the approved ones. */
+  function preferencesBlock(t: GrowTrainingSet): HTMLElement {
+    const box = el("div", "grow-training__prefs");
+    box.append(el("h3", "grow-subhead__title", "Preference pairs (for preference training)"));
+    const p = t.preferences ?? { counts: { waiting: 0, approved: 0 }, pairs: [], unreadable: 0, bytes: { waiting: 0, approved: 0 } };
+    box.append(
+      proseList([
+        ["What this is", "Two answers to the same question, and which one is better. A preference run (DPO) trains Krull to lean toward the better kind of answer, instead of copying one answer word for word. It suits things that are easier to judge than to write: tone, how much to say, when to admit it doesn't know."],
+        ["Where they come from", "In the chat, press Compare two answers under a reply: Krull writes a second one and you pick the better. Your pick is the approval, so it goes straight to the approved pairs. Self-training also offers a right-vs-wrong pair for each proof that got both; those wait here for you."],
+      ]),
+    );
+    const tiles = el("div", "grow-counts");
+    for (const [n, label, why] of [
+      [p.counts.waiting, "Waiting", "pairs Krull made, for you to check"],
+      [p.counts.approved, "Approved", "ready for a preference run"],
+    ] as Array<[number, string, string]>) {
+      const d = el("div", "grow-count");
+      d.append(el("span", "grow-count__n", String(n)), el("span", "grow-count__label", label), el("span", "grow-count__why", why));
+      tiles.append(d);
+    }
+    box.append(tiles);
+    if (p.unreadable) box.append(el("p", "grow-empty", `${p.unreadable} line${p.unreadable === 1 ? "" : "s"} in the preference files can't be read here; kept as they are.`));
+    const waiting = p.pairs.filter((x) => x.status === "waiting");
+    const approved = p.pairs.filter((x) => x.status === "approved");
+    if (waiting.length) {
+      const list = el("ul", "grow-list");
+      for (const x of waiting) list.append(pairCard(x, true));
+      box.append(list);
+    }
+    if (approved.length) {
+      const details = document.createElement("details");
+      details.className = "grow-details";
+      const summary = document.createElement("summary");
+      summary.textContent = `Approved pairs (${p.counts.approved})`;
+      const list = el("ul", "grow-list");
+      for (const x of approved) list.append(pairCard(x, false));
+      details.append(summary, list);
+      box.append(details);
+    }
+    return box;
+  }
+
+  function pairCard(x: GrowPreferencePair, actions: boolean): HTMLElement {
+    const li = el("li", "grow-card");
+    const q = x.prompt[x.prompt.length - 1]?.content ?? "";
+    const rows: Array<[string, string]> = [
+      ["Question", q],
+      ["Better answer", x.chosen],
+      ["Worse answer", x.rejected],
+      [
+        "Who chose",
+        x.method === "compare"
+          ? `You, comparing two of Krull's answers in the chat · ${formatDate(x.added)}`
+          : x.grade === "exact"
+            ? `The proof's check: the better answer matched its expected result and the worse one didn't · ${formatDate(x.added)}`
+            : `Krull grading itself (self-graded, weak), on ${x.source.title || "a proof"} · ${formatDate(x.added)}`,
+      ],
+    ];
+    if (x.prompt.length > 1) rows.splice(1, 0, ["Earlier in the conversation", `${x.prompt.length - 1} turn${x.prompt.length === 2 ? "" : "s"} before this question are kept with the pair.`]);
+    li.append(proseList(rows));
+    if (actions) {
+      const row = el("div", "env-form__actions");
+      const busy = movingExample === x.id;
+      const approve = button(busy ? "Saving…" : "Approve", "btn btn--primary btn--sm");
+      const discard = button("Discard", "btn btn--ghost btn--sm");
+      approve.disabled = discard.disabled = movingExample !== null;
+      approve.setAttribute("aria-label", `Approve pair: ${q.slice(0, 80)}`);
+      discard.setAttribute("aria-label", `Discard pair: ${q.slice(0, 80)}`);
+      const move = async (action: "approve" | "discard"): Promise<void> => {
+        movingExample = x.id;
+        renderTraining();
+        try {
+          const r = await moveGrowPreference(x.id, action);
+          toast(r.committed ? `Saved: ${r.subject ?? "changes"}` : "No changes to save.", r.committed ? "success" : "info");
+        } catch (err) {
+          toast(`Couldn't save it: ${(err as Error).message}`, "error", 7000);
+        }
+        movingExample = null;
+        await load();
+      };
+      approve.addEventListener("click", () => void move("approve"));
+      discard.addEventListener("click", () => void move("discard"));
+      row.append(approve, discard);
+      li.append(row);
+    }
+    return li;
+  }
+
+  /** The switch for examples in the prompt: approved examples shown to Krull before it answers, no training. */
+  function promptExamplesBlock(p: NonNullable<GrowTrainingSet["prompt"]>): HTMLElement {
+    const box = el("div", "grow-card grow-training__prompt");
+    box.append(el("h3", "grow-subhead__title", "Examples in the prompt (no training)"));
+    const label = el("label", "grow-training__switch");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.id = "grow-prompt-examples";
+    input.checked = p.on;
+    input.disabled = savingSetting || !data;
+    label.append(input, el("span", "", savingSetting ? "Saving…" : "Use approved examples in Krull's answers"));
+    box.append(label);
+    const n = Math.min(p.perQuestion, p.approved);
+    const how = el(
+      "p",
+      "grow-train__note",
+      p.approved
+        ? `${p.approved} approved example${p.approved === 1 ? "" : "s"} to pick from. Before each answer, up to ${n} of them, the ones that share the most words with your question, are shown to Krull as worked examples, within about ${p.budgetTokens.toLocaleString()} tokens of its ${p.context.toLocaleString()}-token context. A question they don't touch gets none.`
+        : "No approved examples yet, so there's nothing to show. Approve some below first.",
+    );
+    how.id = "grow-prompt-examples-how";
+    input.setAttribute("aria-describedby", how.id);
+    box.append(
+      how,
+      proseList([
+        ["Why it matters", "It's the quickest way to see whether your examples help: Krull answers in their style right away, with no training run and nothing changed in its weights. Turn it off and it answers as before. The Scoreboard can score a version this way too, and that score is the one a training run has to beat."],
+        ["Where it works", "In the research chat on this page. Open WebUI and krull-claude don't use these examples yet; they can't read your Grow documents."],
+        ["Kept with your documents", "The switch is saved in grow.json, so turning it on or off is a commit like any other change."],
+      ]),
+    );
+    input.addEventListener("change", async () => {
+      if (!data) return;
+      savingSetting = true;
+      renderTraining();
+      try {
+        const r = await saveGrowSettings({ base: { "grow.json": data.versions["grow.json"] ?? null }, promptExamples: input.checked });
+        toast(r.committed ? `Saved: ${r.subject ?? "changes"}` : "No changes to save.", r.committed ? "success" : "info");
+      } catch (err) {
+        toast(
+          err instanceof GrowConflict
+            ? "Your documents changed since the page loaded them. The page has reloaded; flip the switch again."
+            : `Couldn't save it: ${(err as Error).message}`,
+          "error",
+          8000,
+        );
+      }
+      savingSetting = false;
+      await load();
+    });
+    return box;
   }
 
   function exampleCard(e: GrowTrainingExample, actions: boolean): HTMLElement {
@@ -413,6 +567,14 @@ export async function GrowPage(): Promise<HTMLElement> {
         ["Answer", a],
         ["From", `${{ theory: "Theory", proof: "Proof", discovery: "Discovery" }[e.source.kind]}: ${e.source.title || e.source.id}`],
         ["Added", `${e.author === "krull" ? `Krull${e.model ? ` (${e.model})` : ""}` : "You"} · ${formatDate(e.added)}`],
+        ...(e.method === "star"
+          ? [[
+              "How it was made",
+              e.grade === "exact"
+                ? "Self-trained: one of Krull's own answers that matched the proof's expected result. An exact grade, so it can be trusted."
+                : "Self-trained, self-graded: Krull judged its own answer right, which is weak evidence. Read it before approving.",
+            ] as [string, string]]
+          : []),
       ]),
     );
     if (actions) {
@@ -505,6 +667,18 @@ export async function GrowPage(): Promise<HTMLElement> {
       td.append(action);
       tr.append(td);
       tbody.append(tr);
+      // The same weights asked with the approved examples first: the score a trained version has to beat.
+      if (scores.hasExamples(scoreId)) {
+        const sub = document.createElement("tr");
+        sub.className = "grow-versions__variant";
+        const sth = document.createElement("th");
+        sth.scope = "row";
+        sth.textContent = `↳ ${name}, with examples in the prompt`;
+        const sscore = document.createElement("td");
+        sscore.append(scores.cell(`${scoreId} + examples`));
+        sub.append(sth, el("td", "", "Same weights, nothing trained"), el("td", "", ""), sscore, el("td", "grow-empty", "The score to beat"));
+        tbody.append(sub);
+      }
     };
     const engines: Record<string, string> = { llamacpp: "llama.cpp", halogen: "Halogen", strata: "Strata" };
     // /api/models describes the shipped model only while no import is active.
@@ -1099,6 +1273,7 @@ export async function GrowPage(): Promise<HTMLElement> {
     if (!root.isConnected) return;
     renderRuns();
     scores.setEngine(engineState);
+    star.setEngine(engineState);
     updateLoop();
   };
 

@@ -2,6 +2,7 @@ import "../styles/growChat.css";
 import { toast } from "./Toast";
 import {
   GrowConflict,
+  addGrowPreference,
   addGrowTrainingExample,
   addGrowTrainingExamples,
   fetchGrow,
@@ -25,6 +26,12 @@ import {
  * batch to PUT /api/grow/training-batch. A paper goes to PUT
  * /api/grow/papers, which looks it up on arXiv, saves its record and then
  * downloads it; a discovery to PUT /api/grow/discovery.
+ *
+ * "Compare two answers" under the latest reply asks again with the same
+ * conversation, shows both answers, and the user picks the better one (or
+ * neither). A pick is a preference pair for DPO, saved straight to
+ * training/preferences.jsonl through PUT /api/grow/preferences: choosing is
+ * the approval. When the second answer wins, the conversation goes on with it.
  *
  * The conversation lasts for the browser tab: it survives leaving the page
  * and coming back, and a reload (sessionStorage), but is not kept on disk.
@@ -81,8 +88,12 @@ type ChatEvent =
   | { type: "status"; message: string }
   | { type: "source"; source: ChatSource }
   | { type: "proposal"; proposal: Proposal }
+  | { type: "examples"; examples: ShownExample[] }
   | { type: "error"; message: string }
   | { type: "done" };
+
+/** An approved example shown to Krull before it answered (examples in the prompt). */
+type ShownExample = { id: string; question: string; source: string };
 
 type ProposalState = "open" | "saving" | "accepted" | "dismissed";
 
@@ -91,7 +102,21 @@ interface Message {
   content: string;
   sources: ChatSource[];
   proposals: Array<{ proposal: Proposal; state: ProposalState; note?: string }>;
+  /** The approved examples Krull saw first, when "Use approved examples in Krull's answers" is on. */
+  examples?: ShownExample[];
   error?: string;
+  /** "Compare two answers": a second answer to the same question, and what the user chose. */
+  compare?: Compare;
+}
+
+interface Compare {
+  state: "streaming" | "open" | "saving" | "saved" | "neither";
+  /** The answer shown first (A) and the new one (B), as they were when compared. */
+  a: string;
+  b: string;
+  bSources: ChatSource[];
+  error?: string;
+  note?: string;
 }
 
 /* ---------- The conversation, kept for the tab ---------- */
@@ -408,6 +433,90 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
     void ask(text);
   });
 
+  /** Ask the same question again for the latest reply, and show the two answers to choose from. */
+  async function compareReply(m: Message): Promise<void> {
+    const at = conversation.indexOf(m);
+    if (at !== conversation.length - 1 || busy) return;
+    const history = conversation.slice(0, at);
+    const cmp: Compare = { state: "streaming", a: m.content, b: "", bSources: [] };
+    m.compare = cmp;
+    const ctrl = new AbortController();
+    setBusy(ctrl);
+    liveStatus = "Writing a second answer";
+    renderLog();
+    let frame = 0;
+    const paint = (): void => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (liveStatus !== undefined) liveUpdate(liveStatus);
+      });
+    };
+    try {
+      await streamChat(history, nextSourceNumber(), (ev) => {
+        if (ev.type === "text") cmp.b += ev.delta;
+        else if (ev.type === "status") liveStatus = ev.message;
+        else if (ev.type === "source") cmp.bSources.push(ev.source);
+        else if (ev.type === "error") cmp.error = ev.message;
+        paint();
+      }, ctrl.signal);
+    } catch (err) {
+      cmp.error = ctrl.signal.aborted ? "Stopped." : (err as Error).message;
+    }
+    if (frame) cancelAnimationFrame(frame);
+    liveStatus = undefined;
+    cmp.b = stripThinking(cmp.b).trim();
+    if (!cmp.b || cmp.error) {
+      // Nothing to choose between: the reply stays as it was, and Compare can be tried again.
+      toast(`No second answer: ${cmp.error ?? "nothing came back"}`, "error", 7000);
+      m.compare = undefined;
+    } else cmp.state = "open";
+    setBusy(null);
+    saveConversation();
+    renderLog();
+  }
+
+  /** The user's pick: a preference pair (the conversation up to the question, better, worse). */
+  async function pick(m: Message, better: "a" | "b" | "neither"): Promise<void> {
+    const cmp = m.compare;
+    if (!cmp || cmp.state !== "open") return;
+    if (better === "neither") {
+      cmp.state = "neither";
+      cmp.note = "Neither was better, so nothing was saved.";
+      saveConversation();
+      renderLog();
+      return;
+    }
+    const at = conversation.indexOf(m);
+    let turns = conversation
+      .slice(0, at)
+      .filter((t) => t.content.trim())
+      .slice(-12)
+      .map((t) => ({ role: t.role, content: t.content.slice(0, SEND_CHARS) }));
+    while (turns.length && turns[0].role !== "user") turns = turns.slice(1);
+    const chosen = (better === "a" ? cmp.a : cmp.b).slice(0, SEND_CHARS);
+    const rejected = (better === "a" ? cmp.b : cmp.a).slice(0, SEND_CHARS);
+    cmp.state = "saving";
+    renderLog();
+    try {
+      const r = await addGrowPreference({ prompt: turns, chosen, rejected });
+      cmp.state = "saved";
+      cmp.note = `Saved as an approved preference pair (${better === "a" ? "the first" : "the second"} answer is better).${r.committed ? "" : " It was already there."}`;
+      if (better === "b") {
+        // The conversation goes on with the better answer.
+        m.content = cmp.b;
+        m.sources = cmp.bSources;
+      }
+      toast(cmp.note, "success");
+      await onSaved();
+    } catch (err) {
+      cmp.state = "open";
+      toast(`Couldn't save the pair: ${(err as Error).message}`, "error", 8000);
+    }
+    saveConversation();
+    renderLog();
+  }
+
   async function ask(text: string): Promise<void> {
     const firstSource = nextSourceNumber();
     conversation.push({ role: "user", content: text, sources: [], proposals: [] });
@@ -431,6 +540,7 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
         else if (ev.type === "status") liveStatus = ev.message;
         else if (ev.type === "source") reply.sources.push(ev.source);
         else if (ev.type === "proposal") reply.proposals.push({ proposal: ev.proposal, state: "open" });
+        else if (ev.type === "examples") reply.examples = ev.examples;
         else if (ev.type === "error") reply.error = ev.message;
         paint();
       }, ctrl.signal);
@@ -498,7 +608,9 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
     const sources = el("div", "grow-chat__sources-wrap");
     const cards = el("div", "grow-chat__cards");
     const error = el("p", "grow-chat__error");
-    node.append(statusLine, body, cards, sources, error);
+    const shown = el("div", "grow-chat__sources-wrap");
+    const compare = el("div", "grow-chat__compare-wrap");
+    node.append(statusLine, shown, body, cards, sources, error, compare);
 
     const update = (status?: string): void => {
       statusLine.hidden = status === undefined;
@@ -506,13 +618,85 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
       const byNumber = new Map(m.sources.map((s) => [s.n, s]));
       body.replaceChildren(...renderMarkdown(stripThinking(m.content), byNumber));
       sources.replaceChildren(...(m.sources.length ? [sourceList(m)] : []));
+      shown.replaceChildren(...(m.examples?.length ? [examplesList(m.examples)] : []));
       cards.replaceChildren(...m.proposals.map((p) => proposalCard(p)));
       error.hidden = !m.error;
       error.textContent = m.error ?? "";
+      compare.replaceChildren(...compareView(m, status !== undefined));
       if (status !== undefined) log.scrollTop = log.scrollHeight;
     };
     update(streaming);
     return { el: node, update: (s) => update(s) };
+  }
+
+  /** Under the latest reply: the Compare button, or the two answers and the choice. */
+  function compareView(m: Message, streaming: boolean): HTMLElement[] {
+    const cmp = m.compare;
+    const latest = conversation[conversation.length - 1] === m;
+    if (!cmp) {
+      if (!latest || streaming || busy || !m.content.trim() || m.error) return [];
+      const b = button("Compare two answers", "btn btn--ghost btn--sm grow-chat__compare-btn");
+      b.title = "Krull writes a second answer to the same question, and you pick the better one. Your pick teaches a preference training run.";
+      b.addEventListener("click", () => void compareReply(m));
+      return [b];
+    }
+    const box = el("section", "grow-chat__compare");
+    box.setAttribute("aria-label", "Compare two answers");
+    box.append(
+      el(
+        "p",
+        "grow-chat__card-label",
+        cmp.state === "streaming" ? "Writing a second answer to compare…" : "Which answer is better?",
+      ),
+    );
+    const cols = el("div", "grow-chat__compare-cols");
+    const col = (label: string, text: string, srcs: ChatSource[]): HTMLElement => {
+      const c = el("div", "grow-chat__compare-col");
+      c.append(el("p", "grow-chat__compare-label", label));
+      const bodyEl = el("div", "grow-chat__body");
+      bodyEl.append(...renderMarkdown(stripThinking(text), new Map(srcs.map((x) => [x.n, x]))));
+      c.append(bodyEl);
+      return c;
+    };
+    cols.append(col("First answer", cmp.a, m.sources), col("Second answer", cmp.b || "…", cmp.bSources));
+    box.append(cols);
+    if (cmp.state === "open" || cmp.state === "saving") {
+      box.append(
+        el("p", "grow-chat__compare-note", "Your pick is saved as a preference pair for preference (DPO) training, already approved, since choosing is the approval. If the second answer wins, the chat goes on with it."),
+      );
+      const row = el("div", "grow-chat__card-actions grow-chat__compare-actions");
+      const a = button(cmp.state === "saving" ? "Saving…" : "The first is better", "btn btn--primary btn--sm");
+      const b = button("The second is better", "btn btn--primary btn--sm");
+      const n = button("Neither", "btn btn--ghost btn--sm");
+      a.disabled = b.disabled = n.disabled = cmp.state === "saving";
+      a.addEventListener("click", () => void pick(m, "a"));
+      b.addEventListener("click", () => void pick(m, "b"));
+      n.addEventListener("click", () => void pick(m, "neither"));
+      row.append(a, b, n);
+      box.append(row);
+    } else if (cmp.note) {
+      box.append(el("p", cmp.state === "saved" ? "grow-chat__card-note" : "grow-chat__compare-note", cmp.note));
+    }
+    return [box];
+  }
+
+  function examplesList(list: ShownExample[]): HTMLElement {
+    const details = document.createElement("details");
+    details.className = "grow-chat__sources";
+    const summary = document.createElement("summary");
+    summary.textContent = `Krull saw ${list.length} of your approved example${list.length === 1 ? "" : "s"} first`;
+    const ol = el("ol", "grow-chat__source-list");
+    for (const e of list) {
+      const li = el("li", "grow-chat__source");
+      li.append(el("span", "grow-chat__source-title", e.question), el("span", "grow-chat__source-kind", `from ${e.source}`));
+      ol.append(li);
+    }
+    details.append(
+      summary,
+      el("p", "grow-chat__card-note", "Shown as worked examples before your question, because they share words with it. Nothing was trained; turn this off on the Training set panel."),
+      ol,
+    );
+    return details;
   }
 
   function sourceList(m: Message): HTMLElement {

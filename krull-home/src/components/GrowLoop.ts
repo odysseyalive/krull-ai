@@ -21,6 +21,8 @@ export interface LoopState {
   papers?: number | null;
   /** null while the training set loads or when it can't be read. */
   training: { waiting: number; approved: number; used: number } | null;
+  /** Approved examples are shown to Krull before it answers (no training). */
+  promptExamples?: boolean;
   engine: EngineState;
   /** Versions on disk to switch between; null while loading. */
   versions: number | null;
@@ -49,9 +51,9 @@ const STEPS: Step[] = [
   { n: 1, title: "Ask & discover", tools: "Talk with Krull · SearXNG, web reader", col: 1, row: 1, arrow: "right" },
   { n: 2, title: "Gather sources", tools: "Library (Kiwix), arXiv · PDF → text", col: 2, row: 1, arrow: "right" },
   { n: 3, title: "Theories & proofs", tools: "Grow documents in git · Krull tests each proof", col: 3, row: 1, arrow: "right" },
-  { n: 4, title: "Build a training set", tools: "Findings → examples · JSONL", col: 4, row: 1, arrow: "none" },
+  { n: 4, title: "Build a training set", tools: "Findings → examples · STaR from proofs · or shown in the prompt", col: 4, row: 1, arrow: "none" },
   { n: 5, title: "Unload Krull", tools: "Engine stop · frees memory", col: 5, row: 3, arrow: "left" },
-  { n: 6, title: "Train a LoRA", tools: "PyTorch ROCm · PEFT, TRL", col: 4, row: 3, arrow: "left" },
+  { n: 6, title: "Train a LoRA", tools: "PEFT, TRL · from examples (SFT) or preferences (DPO)", col: 4, row: 3, arrow: "left" },
   { n: 7, title: "Merge & convert", tools: "PEFT merge · halogen quant → .hgn", col: 3, row: 3, arrow: "left" },
   { n: 8, title: "Wake & score", tools: "New version loaded · proofs, lm-eval", col: 2, row: 3, arrow: "left" },
   { n: 9, title: "Keep or roll back", tools: "You decide · versions kept on disk", col: 1, row: 3, arrow: "none" },
@@ -88,11 +90,12 @@ function stateOf(n: number, s: LoopState): { works: Works; detail: string } {
     case 3:
       return { works: "works", detail: s.theories ? plural(s.theories, "theory", "theories") : "No theories yet" };
     case 4: {
-      if (!s.training) return { works: "works", detail: "Krull drafts, you approve" };
+      if (!s.training) return { works: "works", detail: "Krull drafts or self-trains, you approve" };
       const total = s.training.waiting + s.training.approved + s.training.used;
+      const prompt = s.promptExamples ? " · shown in its answers" : "";
       return {
         works: "works",
-        detail: total ? `${s.training.waiting} waiting · ${s.training.approved} approved` : "No examples yet",
+        detail: total ? `${s.training.waiting} waiting · ${s.training.approved} approved${prompt}` : "No examples yet · Krull drafts or self-trains, you approve",
       };
     }
     case 5:
@@ -104,7 +107,7 @@ function stateOf(n: number, s: LoopState): { works: Works; detail: string } {
       if (s.train?.running) return { works: s.train.trained ? "works" : "ready", detail: "Training now; Krull is asleep" };
       return s.train?.trained
         ? { works: "works", detail: "A run finished on this machine" }
-        : { works: "ready", detail: "Set up; never run on this machine" };
+        : { works: "ready", detail: "Examples or preferences · set up, never run on this machine" };
     case 7:
       if (s.train?.converted) return { works: "works", detail: "A trained version reached data/models" };
       return { works: "ready", detail: s.train?.trained ? "Merge & quant are next" : "Set up; never run on this machine" };

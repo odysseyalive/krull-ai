@@ -33,10 +33,16 @@
  * no_links, crawler.ts's checkBindSource). The trainer writes into
  * data/train/runs, so its files are read with O_NOFOLLOW by the owner child.
  *
+ * Two methods, the trainer's --method: "sft" learns the approved examples
+ * (training/approved.jsonl), "dpo" the approved preference pairs
+ * (training/preferences.jsonl), with the base (adapter disabled) as DPO's
+ * reference. A run keeps the method of its first start.
+ *
  * Refused: while krull-halogen runs (it holds the same memory), while any
  * training or ./krull heretic container runs, on a machine whose engine is
  * not Halogen (no Strix Halo GPU), with fewer approved examples than
- * MIN_EXAMPLES, without a prepared base, or when data/models/<name> exists.
+ * MIN_EXAMPLES (or pairs than MIN_PREFERENCES), without a prepared base, or
+ * when data/models/<name> exists.
  */
 import path from "node:path";
 import fs from "node:fs/promises";
@@ -56,6 +62,14 @@ const TRAINER = "/opt/krull-train/krull_train.py";
 const RUN_CONTAINER = "krull-train-run";
 /** Below this many approved examples a LoRA mostly learns noise (scripts/train.sh MIN_EXAMPLES). */
 export const MIN_EXAMPLES = 50;
+/**
+ * Below this many approved preference pairs, DPO latches onto whatever
+ * happens to separate the chosen answers from the rejected ones (length, a
+ * phrase) rather than what made them better (scripts/train.sh MIN_PREFERENCES).
+ */
+export const MIN_PREFERENCES = 100;
+export type TrainMethod = "sft" | "dpo";
+const DATA_FILE: Record<TrainMethod, string> = { sft: "approved.jsonl", dpo: "preferences.jsonl" };
 /** Checkpoints: adapter and optimizer state, two kept (scripts/train.sh GB_RUN). */
 const NEED_BYTES = 5 * 1024 ** 3;
 const NAME_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
@@ -79,11 +93,13 @@ export class TrainError extends Error {
  * files, O_NOFOLLOW), whether its adapter, merged copy and finished model
  * exist (lstat), and whether its base folder holds config.json and a
  * .safetensors file. A symlink anywhere on the way is skipped, never
- * followed. Also counts data/grow/training/approved.jsonl's lines.
+ * followed. Also counts data/grow/training/approved.jsonl's and
+ * preferences.jsonl's lines.
  *
- * op "copy" {name}: the first start of a run from the page: copies the
- * approved file into data/train/runs/<name>/data/ (when not there yet) and
- * writes command.json, the settings a resume reuses. Exit 3 is a refusal.
+ * op "copy" {name, file}: the first start of a run from the page: copies the
+ * approved file (approved.jsonl or preferences.jsonl) into
+ * data/train/runs/<name>/data/ (when not there yet) and writes command.json,
+ * the settings a resume reuses. Exit 3 is a refusal.
  */
 const WORKER = `
 const fs = require("fs"), path = require("path");
@@ -122,8 +138,13 @@ const countLines = (p) => {
 
 function list(repo) {
   const runsDir = walk(repo, "data/train/runs");
-  const approvedPath = walk(repo, "data/grow/training") ? path.join(repo, "data/grow/training/approved.jsonl") : null;
-  const out = { runs: [], approved: approvedPath ? countLines(approvedPath) : 0, trainDir: !!walk(repo, "data/train") };
+  const grow = walk(repo, "data/grow/training");
+  const out = {
+    runs: [],
+    approved: grow ? countLines(path.join(grow, "approved.jsonl")) : 0,
+    preferences: grow ? countLines(path.join(grow, "preferences.jsonl")) : 0,
+    trainDir: !!walk(repo, "data/train"),
+  };
   if (!runsDir) return out;
   for (const name of fs.readdirSync(runsDir).sort()) {
     if (!NAME.test(name)) continue;
@@ -135,13 +156,20 @@ function list(repo) {
       const b = walk(repo, "data/heretic/work/" + base.base);
       baseOk = !!b && isFile(path.join(b, "config.json")) && fs.readdirSync(b).some((f) => f.endsWith(".safetensors"));
     }
-    const data = isDir(path.join(dir, "data")) ? path.join(dir, "data", "approved.jsonl") : null;
+    const dataDir = isDir(path.join(dir, "data")) ? path.join(dir, "data") : null;
+    const command = json(path.join(dir, "command.json"));
+    const args = command && Array.isArray(command.args) ? command.args : [];
+    const at = args.indexOf("--method");
+    let method = at >= 0 && args[at + 1] === "dpo" ? "dpo" : null;
+    if (!method && dataDir) method = isFile(path.join(dataDir, "preferences.jsonl")) && !isFile(path.join(dataDir, "approved.jsonl")) ? "dpo" : "sft";
+    const data = dataDir ? path.join(dataDir, method === "dpo" ? "preferences.jsonl" : "approved.jsonl") : null;
     out.runs.push({
       name,
       base, baseOk,
       progress: json(path.join(dir, "progress.json")),
       run: json(path.join(dir, "run.json")),
-      command: json(path.join(dir, "command.json")),
+      command,
+      method: method || (command ? "sft" : null),
       copied: data && isFile(data) ? countLines(data) : null,
       adapter: isDir(path.join(dir, "adapter")) && isFile(path.join(dir, "adapter", "adapter_config.json")),
       merged: !!walk(repo, "data/train/work/" + name + "-merged"),
@@ -151,7 +179,8 @@ function list(repo) {
   return out;
 }
 
-function copy(repo, name, args) {
+function copy(repo, name, args, file) {
+  if (file !== "approved.jsonl" && file !== "preferences.jsonl") refuse("not a training file");
   if (!NAME.test(name)) refuse("not a run name");
   const dir = walk(repo, "data/train/runs/" + name);
   if (!dir) refuse("data/train/runs/" + name + " is missing, a symlink, or not a folder; run ./krull train prepare --name " + name);
@@ -159,16 +188,18 @@ function copy(repo, name, args) {
   const s = lst(dataDir);
   if (s && (s.isSymbolicLink() || !s.isDirectory())) refuse("data/train/runs/" + name + "/data is a symlink or not a folder");
   if (!s) fs.mkdirSync(dataDir, 0o755);
-  const dest = path.join(dataDir, "approved.jsonl");
+  const other = path.join(dataDir, file === "approved.jsonl" ? "preferences.jsonl" : "approved.jsonl");
+  if (lst(other)) refuse("run " + name + " already started with the other method; a run keeps its first method, so pick another name");
+  const dest = path.join(dataDir, file);
   let copied = false;
   if (!lst(dest)) {
-    const src = walk(repo, "data/grow/training") ? path.join(repo, "data/grow/training/approved.jsonl") : null;
+    const src = walk(repo, "data/grow/training") ? path.join(repo, "data/grow/training", file) : null;
     const text = src && readSmall(src, 64 << 20);
-    if (text === null || text === undefined) refuse("data/grow/training/approved.jsonl can't be read");
+    if (text === null || text === undefined) refuse("data/grow/training/" + file + " can't be read");
     const fd = fs.openSync(dest, C.O_WRONLY | C.O_CREAT | C.O_EXCL | C.O_NOFOLLOW, 0o644);
     try { fs.writeSync(fd, text); } finally { fs.closeSync(fd); }
     copied = true;
-  } else if (!isFile(dest)) refuse("data/train/runs/" + name + "/data/approved.jsonl is not a plain file");
+  } else if (!isFile(dest)) refuse("data/train/runs/" + name + "/data/" + file + " is not a plain file");
   const cmdPath = path.join(dir, "command.json");
   let command = json(cmdPath);
   if (!command || !Array.isArray(command.args)) {
@@ -187,7 +218,7 @@ process.stdin.on("end", () => {
   let out;
   try {
     const op = JSON.parse(input);
-    out = op.op === "copy" ? copy(op.repo, op.name, op.args) : list(op.repo);
+    out = op.op === "copy" ? copy(op.repo, op.name, op.args, op.file) : list(op.repo);
   } catch (e) {
     process.stderr.write(String((e && e.message) || e));
     process.exitCode = e instanceof Refusal ? 3 : 1;
@@ -234,7 +265,9 @@ export interface TrainRun {
   progress: TrainProgress | null;
   run: Record<string, unknown> | null;
   command: { args: string[]; startedBy?: string; at?: string } | null;
-  /** Examples in the run's own copy of the training set, or null before the first start. */
+  /** The method of its first start, or null before it. */
+  method: TrainMethod | null;
+  /** Examples (or pairs, for dpo) in the run's own copy, or null before the first start. */
   copied: number | null;
   adapter: boolean;
   merged: boolean;
@@ -244,7 +277,8 @@ export interface TrainRun {
 }
 
 export interface TrainCheck {
-  id: "gpu" | "image" | "engine" | "examples" | "disk" | "busy";
+  /** "examples" applies to sft, "preferences" to dpo; the page shows the one for its method. */
+  id: "gpu" | "image" | "engine" | "examples" | "preferences" | "disk" | "busy";
   ok: boolean;
   label: string;
   detail: string;
@@ -254,6 +288,8 @@ export interface TrainStatus {
   checks: TrainCheck[];
   approved: number;
   minExamples: number;
+  preferences: number;
+  minPreferences: number;
   image: { name: string; built: boolean };
   engine: { backend: string | null; state: string };
   free: number;
@@ -265,6 +301,7 @@ export interface TrainStatus {
 interface Listing {
   runs: Array<Omit<TrainRun, "state">>;
   approved: number;
+  preferences: number;
   trainDir: boolean;
 }
 
@@ -361,6 +398,12 @@ export async function trainStatus(): Promise<TrainStatus> {
       detail: `${listing.approved} approved now. With fewer, a LoRA mostly memorises a handful of answers instead of learning the pattern, and can make the model worse at everything else. A run that already copied its examples resumes with its own copy.`,
     },
     {
+      id: "preferences",
+      ok: listing.preferences >= MIN_PREFERENCES,
+      label: `At least ${MIN_PREFERENCES} approved preference pairs`,
+      detail: `${listing.preferences} approved now. Each pair teaches only the difference between two answers, a thinner signal than a whole example, so it takes more of them: with fewer, the model tends to learn whatever happened to set the chosen answers apart (being longer, a phrase they share) instead of what made them better. A run that already copied its pairs resumes with its own copy.`,
+    },
+    {
       id: "disk",
       ok: free >= NEED_BYTES,
       label: "Enough free disk for checkpoints",
@@ -383,6 +426,8 @@ export async function trainStatus(): Promise<TrainStatus> {
     checks,
     approved: listing.approved,
     minExamples: MIN_EXAMPLES,
+    preferences: listing.preferences,
+    minPreferences: MIN_PREFERENCES,
     image: { name: TRAIN_IMAGE, built },
     engine: { backend: cfg.backend, state: engineLabel },
     free,
@@ -395,6 +440,7 @@ export async function trainStatus(): Promise<TrainStatus> {
 
 export interface StartInput {
   name: string;
+  method?: TrainMethod;
   epochs?: number;
   rank?: number;
   alpha?: number;
@@ -404,7 +450,7 @@ export interface StartInput {
 
 /** The trainer's options from the page's numbers, the same flags ./krull train run takes. */
 function trainerArgs(i: StartInput): string[] {
-  const out: string[] = [];
+  const out: string[] = i.method === "dpo" ? ["--method", "dpo"] : [];
   const add = (flag: string, v: number | undefined, min: number, max: number, int: boolean): void => {
     if (v === undefined) return;
     if (!Number.isFinite(v) || v < min || v > max || (int && !Number.isInteger(v))) {
@@ -467,6 +513,7 @@ let starting = false;
  */
 export async function startRun(input: StartInput): Promise<{ container: string; resumed: boolean }> {
   if (!NAME_RE.test(input.name)) throw new TrainError(400, "a run name is letters, digits, . _ - (up to 64), not starting with .");
+  const method: TrainMethod = input.method ?? "sft";
   const args = trainerArgs(input);
   if (starting) throw new TrainError(409, "a run is already starting");
   starting = true;
@@ -479,15 +526,21 @@ export async function startRun(input: StartInput): Promise<{ container: string; 
     if (run.model) throw new TrainError(409, `data/models/${input.name} already exists; a run's name becomes its model's, so pick another`);
     if (run.adapter && run.run?.status === "done") throw new TrainError(409, `Run ${input.name} is finished. Next: ./krull train merge --name ${input.name}`);
     const resumed = run.copied !== null;
+    if (resumed && run.method && run.method !== method) {
+      throw new TrainError(409, `Run ${input.name} started with ${run.method === "dpo" ? "preference pairs" : "examples"}; a run keeps its method. Pick that method to resume it, or another name for a new run.`);
+    }
+    const dataCheck = method === "dpo" ? "preferences" : "examples";
     for (const c of st.checks) {
-      if (c.id === "examples" && resumed) continue;
+      if (c.id === "examples" || c.id === "preferences") {
+        if (c.id !== dataCheck || resumed) continue;
+      }
       if (!c.ok) throw new TrainError(409, `${c.label}: not yet. ${c.detail}`);
     }
     const who = await owner();
     const groups = await gpuGroups();
-    const copied = await worker<{ copied: boolean; args: string[] }>({ op: "copy", name: input.name, args });
+    const copied = await worker<{ copied: boolean; args: string[] }>({ op: "copy", name: input.name, args, file: DATA_FILE[method] });
     // A resumed run keeps its first start's settings (command.json), as ./krull train run does.
-    const finalArgs = copied.args.filter((a) => /^(--[a-z-]+|[0-9.eE+-]+)$/.test(a));
+    const finalArgs = copied.args.filter((a) => /^(--[a-z-]+|[0-9.eE+-]+|sft|dpo)$/.test(a));
 
     await docker.getContainer(RUN_CONTAINER).remove({ force: true }).catch(() => undefined);
     for (const rel of ["data/train/runs", "data/heretic/work"]) await checkBindSource(who, rel);

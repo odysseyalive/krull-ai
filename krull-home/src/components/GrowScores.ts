@@ -1,8 +1,10 @@
 /**
  * Loop step 8 on the Scoreboard: "Score this version" (the proof suite run
- * against the loaded version, server/lib/growScore.ts), each version's latest
- * score for the versions table, and a per-proof comparison of two versions.
- * The grading method and its weakness are said on the page.
+ * against the loaded version, server/lib/growScore.ts), plain or with the
+ * approved examples in the prompt, each version's latest score for the
+ * versions table (the examples score as a row of its own), and a per-proof
+ * comparison of two rows. The grading method and its weakness are said on
+ * the page, and so is why the examples score is the one to beat.
  */
 import { toast } from "./Toast";
 import type { EngineState } from "./GrowLoop";
@@ -11,6 +13,7 @@ import {
   fetchGrowScores,
   startGrowScoring,
   type GrowScores as Scores,
+  type ScorePrompt,
   type ScoreVerdict,
 } from "../lib/api";
 
@@ -26,8 +29,10 @@ const VERDICT: Record<ScoreVerdict, [string, string]> = {
 export function GrowScores(onChange: () => void): {
   /** The Score button, its progress, the method note and the comparison. */
   el: HTMLElement;
-  /** The versions table's Score cell for a version (data/models folder name). */
-  cell: (version: string) => HTMLElement;
+  /** The versions table's Score cell for a row: a version (data/models folder name), or "<version> + examples". */
+  cell: (key: string) => HTMLElement;
+  /** Whether a version has a score with examples in the prompt (its own row in the table). */
+  hasExamples: (version: string) => boolean;
   /** The version the engine runs, as scores name it. */
   currentId: () => string | null;
   setEngine: (s: EngineState) => void;
@@ -40,7 +45,7 @@ export function GrowScores(onChange: () => void): {
   let compareA = "";
   let compareB = "";
   let timer: number | null = null;
-  let busy = false;
+  let busy: ScorePrompt | null = null;
   let loads = 0;
 
   async function load(): Promise<void> {
@@ -77,9 +82,17 @@ export function GrowScores(onChange: () => void): {
         "Runs every proof that has a Check section against the version the engine has loaded. Krull is asked the claim and its check, with the proof's sources listed, and ends with a short answer. When the Check names an expected result on its own line (\"Expected: …\"), the answer must match it: that's an exact, trustworthy grade. Otherwise the same model grades its own answer in a fresh conversation, which is weak: a model that misreads a check usually misjudges itself the same way. Use the score to compare versions on the same proofs, not as a grade on its own.",
       ),
     );
+    box.append(
+      el(
+        "p",
+        "grow-train__note",
+        "Score with examples in the prompt runs the same proofs on the same weights, but first shows Krull the approved training examples that share the most words with each proof, as worked examples. Nothing is trained. That score is the one any training run has to beat: if a trained version does no better than simply being shown the examples, the hours of training didn't earn their keep. An example made from a proof can carry its answer, and so can a version trained on it; the comparison marks those proofs.",
+      ),
+    );
     const row = el("div", "grow-runs__start");
     const running = s.job.state === "running";
-    const go = button(busy ? "Starting…" : "Score this version", "btn btn--primary btn--sm");
+    const go = button(busy === "plain" ? "Starting…" : "Score this version", "btn btn--primary btn--sm");
+    const goEx = button(busy === "examples" ? "Starting…" : "Score with examples in the prompt", "btn btn--ghost btn--sm");
     const reason = running
       ? null
       : engine !== "running" && engine !== "unknown"
@@ -91,32 +104,42 @@ export function GrowScores(onChange: () => void): {
           : !s.current
             ? "Krull can't tell which version the engine runs."
             : null;
-    go.disabled = running || busy || reason !== null;
+    const exReason = reason ?? (s.approved ? null : "There are no approved examples to show yet. Approve some in the Training set panel.");
+    go.disabled = running || busy !== null || reason !== null;
+    goEx.disabled = running || busy !== null || exReason !== null;
     const why = el(
       "p",
       "grow-runs__why",
-      reason ?? (running ? "Scoring now." : `${s.proofsWithCheck} proof${s.proofsWithCheck === 1 ? "" : "s"} with a check, against ${s.current?.label}. Each takes a minute or more; the result is committed to your Grow documents.`),
+      reason ??
+        (running
+          ? "Scoring now."
+          : `${s.proofsWithCheck} proof${s.proofsWithCheck === 1 ? "" : "s"} with a check, against ${s.current?.label}${s.approved ? `; with examples, up to ${s.approved} approved ones to pick from` : ""}. Each takes a minute or more; the result is committed to your Grow documents.${exReason && !running ? ` ${exReason}` : ""}`),
     );
     why.id = "grow-score-why";
     go.setAttribute("aria-describedby", why.id);
-    go.addEventListener("click", async () => {
-      busy = true;
+    goEx.setAttribute("aria-describedby", why.id);
+    const start = async (prompt: ScorePrompt): Promise<void> => {
+      busy = prompt;
       render();
       try {
-        await startGrowScoring();
+        await startGrowScoring(prompt);
       } catch (err) {
         toast(`Scoring didn't start: ${(err as Error).message}`, "error", 9000);
       }
-      busy = false;
+      busy = null;
       await load();
-    });
-    row.append(go, why);
+    };
+    go.addEventListener("click", () => void start("plain"));
+    goEx.addEventListener("click", () => void start("examples"));
+    const buttons = el("div", "env-form__actions");
+    buttons.append(go, goEx);
+    row.append(buttons, why);
     box.append(row);
 
     if (running) {
       const st = el("div", "grow-card grow-train__active");
       st.setAttribute("role", "status");
-      st.append(el("p", "grow-train__facts", `Scoring ${s.job.version}: ${s.job.done} of ${s.job.total} done${s.job.current ? ` · now: ${s.job.current}` : ""}`));
+      st.append(el("p", "grow-train__facts", `Scoring ${s.job.version}${s.job.prompt === "examples" ? " with examples in the prompt" : ""}: ${s.job.done} of ${s.job.total} done${s.job.current ? ` · now: ${s.job.current}` : ""}`));
       const stop = button("Cancel scoring", "btn btn--ghost btn--sm");
       stop.addEventListener("click", async () => {
         await cancelGrowScoring().catch(() => undefined);
@@ -135,7 +158,7 @@ export function GrowScores(onChange: () => void): {
     box.append(el("h3", "grow-subhead__title", "Compare two versions"));
     if (ids.length < 2) {
       box.append(
-        el("p", "grow-empty", ids.length ? "Only one version has a score so far. Score another version to compare them proof by proof." : "No version has a score yet."),
+        el("p", "grow-empty", ids.length ? "Only one score so far. Score another version, or this one with examples in the prompt, to compare them proof by proof." : "No version has a score yet."),
       );
       return;
     }
@@ -173,6 +196,7 @@ export function GrowScores(onChange: () => void): {
         if (r) {
           const [t, tone] = VERDICT[r.verdict];
           td.append(el("span", `grow-status grow-status--${tone}`, t), el("span", "grow-scores__method", r.method === "exact" ? " exact" : " self-graded"));
+          if (r.fromThisProof) td.append(el("span", "grow-scores__method", " · saw an example from this proof"));
         } else td.append(el("span", "grow-empty", "not run"));
         tr.append(td);
       }
@@ -184,10 +208,10 @@ export function GrowScores(onChange: () => void): {
     box.append(wrap, el("p", "grow-train__note", `Each column is that version's latest run: ${dateOf(a.runs[0]?.finishedAt)} and ${dateOf(b.runs[0]?.finishedAt)}.`));
   }
 
-  function cell(version: string): HTMLElement {
+  function cell(key: string): HTMLElement {
     if (scores === null) return el("span", "grow-empty", "…");
     if (scores instanceof Error) return el("span", "grow-empty", "unknown");
-    const v = scores.versions[version];
+    const v = scores.versions[key];
     const latest = v?.runs[0];
     if (!latest) return el("span", "grow-empty", "not scored yet");
     const td = el("span", "grow-scores__cell");
@@ -201,6 +225,7 @@ export function GrowScores(onChange: () => void): {
   return {
     el: box,
     cell,
+    hasExamples: (version: string) => !!scores && !(scores instanceof Error) && !!scores.versions[`${version} + examples`],
     currentId: () => (scores && !(scores instanceof Error) ? scores.current?.id ?? null : null),
     setEngine(s: EngineState): void {
       if (s === engine) return;
