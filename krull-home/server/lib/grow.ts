@@ -1192,6 +1192,9 @@ all edit these files, and every change is a commit.
   with \`id\`, \`messages\` (a user question and the assistant's answer),
   \`source\` (the theory, proof or discovery it comes from), \`author\`,
   \`model\` (for one Krull wrote: the model that wrote it) and \`added\`.
+  An example from "Self-train from proofs" also has \`method: "star"\` and
+  \`grade\`: \`exact\` when Krull's answer matched the proof's Expected
+  line (trustworthy), \`self\` when Krull graded its own answer (weak).
   The page reads each file up to 1 MB, so it warns as waiting.jsonl
   nears that and refuses to add past it.
   The file is the status: an example waits until you approve it, and moves
@@ -1704,7 +1707,17 @@ export interface TrainingExample {
   author: GrowAuthor;
   /** For an example Krull wrote: the model that wrote it ("Krull (<model>)" on the page). */
   model?: string;
+  /** How Krull made it, when not proposed or drafted: "star" is self-training from a proof (growStar.ts). */
+  method?: "star";
+  /** For a self-trained example: how its answer was judged right. "exact" matched the proof's Expected line; "self" was graded by the model itself, weaker. */
+  grade?: "exact" | "self";
   added: string;
+}
+
+/** What a self-trained example carries besides the usual fields. */
+export interface ExampleExtra {
+  method?: "star";
+  grade?: "exact" | "self";
 }
 
 export type TrainingSourceKind = "theory" | "proof" | "discovery";
@@ -1752,6 +1765,8 @@ export function parseTrainingLine(line: string): TrainingExample | null {
     },
     author: r.author === "user" ? "user" : "krull",
     ...(typeof r.model === "string" && r.model ? { model: r.model.slice(0, 200) } : {}),
+    ...(r.method === "star" ? { method: "star" as const } : {}),
+    ...(r.grade === "exact" || r.grade === "self" ? { grade: r.grade } : {}),
     added: str(r.added),
   };
 }
@@ -1834,6 +1849,7 @@ export function addTrainingExamples(
   source: { kind: TrainingSourceKind; id: string },
   pairs: Array<{ question: string; answer: string }>,
   model?: string,
+  extra: ExampleExtra = {},
 ): Promise<CommitResult & { ids: string[] }> {
   return withLock(async () => {
     if (!pairs.length) throw new GrowInputError("there are no examples to add");
@@ -1864,6 +1880,8 @@ export function addTrainingExamples(
         source: { ...source, title },
         author,
         ...(by ? { model: by } : {}),
+        ...(extra.method ? { method: extra.method } : {}),
+        ...(extra.grade ? { grade: extra.grade } : {}),
         added,
       };
       return JSON.stringify(example);
@@ -1876,9 +1894,11 @@ export function addTrainingExamples(
         `training/waiting.jsonl would pass ${Math.round(TRAINING_FILE_MAX / 1024)} KB, the most the page can read. Approve or discard some waiting examples first`,
       );
     }
-    const subject = pairs.length === 1
-      ? shortSubject("Add training example: ", pairs[0].question)
-      : shortSubject(`Add ${pairs.length} training examples from `, title);
+    const subject = extra.method === "star"
+      ? shortSubject(`Self-train: ${pairs.length} passing answer${pairs.length === 1 ? "" : "s"} to `, title)
+      : pairs.length === 1
+        ? shortSubject("Add training example: ", pairs[0].question)
+        : shortSubject(`Add ${pairs.length} training examples from `, title);
     const result = await commitWrites(author, { [rel]: base[rel] }, [{ rel, text }], subject);
     return { ...result, ids };
   });

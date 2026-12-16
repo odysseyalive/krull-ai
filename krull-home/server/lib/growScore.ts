@@ -52,7 +52,7 @@ import { exampleBudget, exampleTurns, examplesNote, pickExamples } from "./growE
 const REPO = process.env.KRULL_REPO ?? "/workspace";
 /** A thinking model can reason for a long time before its answer. */
 const CALL_MS = 10 * 60_000;
-const ANSWER_TOKENS = 8192;
+export const ANSWER_TOKENS = 8192;
 const JUDGE_TOKENS = 2048;
 const CLIP = 2000;
 const VERSION_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;

@@ -785,6 +785,9 @@ export interface GrowTrainingExample {
   author: GrowAuthor;
   /** For an example Krull wrote: the model that wrote it. */
   model?: string;
+  /** "star": self-trained from a proof; grade says how its answer was judged right. */
+  method?: "star";
+  grade?: "exact" | "self";
   added: string;
   status: GrowTrainingStatus;
 }
@@ -1288,6 +1291,55 @@ export async function cancelGrowScoring(): Promise<ScoreJob> {
   const res = await fetch("/api/grow/scores/cancel", { method: "POST" });
   if (!res.ok) throw new Error(await errorText(res));
   return ((await res.json()) as { job: ScoreJob }).job;
+}
+
+/* ---------- Self-training from proofs (server/lib/growStar.ts) ---------- */
+
+export interface StarProof {
+  id: string;
+  title: string;
+  method: "exact" | "judge";
+  tries: number;
+  passed: number;
+  saved: number;
+  errors: number;
+}
+
+export interface StarJob {
+  state: "idle" | "running" | "done" | "failed" | "cancelled";
+  k: number;
+  temperature: number;
+  done: number;
+  total: number;
+  current?: string;
+  startedAt?: string;
+  finishedAt?: string;
+  error?: string;
+  proofs: StarProof[];
+  saved: number;
+  model?: string;
+}
+
+export async function fetchStar(): Promise<StarJob & { available: { exact: number; judge: number } }> {
+  const res = await fetch("/api/grow/star");
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as StarJob & { available: { exact: number; judge: number } };
+}
+
+export async function startStar(input: { k: number; temperature: number; exactOnly: boolean }): Promise<StarJob> {
+  const res = await fetch("/api/grow/star/run", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) throw new Error(await errorText(res));
+  return ((await res.json()) as { job: StarJob }).job;
+}
+
+export async function cancelStar(): Promise<StarJob> {
+  const res = await fetch("/api/grow/star/cancel", { method: "POST" });
+  if (!res.ok) throw new Error(await errorText(res));
+  return ((await res.json()) as { job: StarJob }).job;
 }
 
 /* ---------- Model engine switch (top bar) ---------- */

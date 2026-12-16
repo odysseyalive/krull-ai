@@ -51,7 +51,7 @@ const STEPS: Step[] = [
   { n: 1, title: "Ask & discover", tools: "Talk with Krull · SearXNG, web reader", col: 1, row: 1, arrow: "right" },
   { n: 2, title: "Gather sources", tools: "Library (Kiwix), arXiv · PDF → text", col: 2, row: 1, arrow: "right" },
   { n: 3, title: "Theories & proofs", tools: "Grow documents in git · Krull tests each proof", col: 3, row: 1, arrow: "right" },
-  { n: 4, title: "Build a training set", tools: "Findings → examples · JSONL · or shown in the prompt", col: 4, row: 1, arrow: "none" },
+  { n: 4, title: "Build a training set", tools: "Findings → examples · STaR from proofs · or shown in the prompt", col: 4, row: 1, arrow: "none" },
   { n: 5, title: "Unload Krull", tools: "Engine stop · frees memory", col: 5, row: 3, arrow: "left" },
   { n: 6, title: "Train a LoRA", tools: "PyTorch ROCm · PEFT, TRL", col: 4, row: 3, arrow: "left" },
   { n: 7, title: "Merge & convert", tools: "PEFT merge · halogen quant → .hgn", col: 3, row: 3, arrow: "left" },
@@ -90,12 +90,12 @@ function stateOf(n: number, s: LoopState): { works: Works; detail: string } {
     case 3:
       return { works: "works", detail: s.theories ? plural(s.theories, "theory", "theories") : "No theories yet" };
     case 4: {
-      if (!s.training) return { works: "works", detail: "Krull drafts, you approve · examples in the prompt" };
+      if (!s.training) return { works: "works", detail: "Krull drafts or self-trains, you approve" };
       const total = s.training.waiting + s.training.approved + s.training.used;
       const prompt = s.promptExamples ? " · shown in its answers" : "";
       return {
         works: "works",
-        detail: total ? `${s.training.waiting} waiting · ${s.training.approved} approved${prompt}` : "No examples yet · Krull drafts, you approve",
+        detail: total ? `${s.training.waiting} waiting · ${s.training.approved} approved${prompt}` : "No examples yet · Krull drafts or self-trains, you approve",
       };
     }
     case 5:

@@ -6,6 +6,7 @@ import { GrowLoop, type EngineState } from "../components/GrowLoop";
 import { DraftExamples, GOOD_EXAMPLE, ResearchShelf } from "../components/GrowShelf";
 import { GrowRuns, type TrainSummary } from "../components/GrowRuns";
 import { GrowScores } from "../components/GrowScores";
+import { GrowStar } from "../components/GrowStar";
 import {
   GROW_EXPORT_MAX_BYTES,
   GROW_STATUSES,
@@ -156,6 +157,9 @@ export async function GrowPage(): Promise<HTMLElement> {
     updateLoop();
   });
   scores.setEngine(engineState);
+  /* Self-training (STaR) on the Training set panel; new passes reload the list. */
+  const star = GrowStar(() => void loadTraining());
+  star.setEngine(engineState);
 
   /* Panels refilled on their own; render() puts the same nodes back in place. */
   const shelf = ResearchShelf(load);
@@ -373,11 +377,12 @@ export async function GrowPage(): Promise<HTMLElement> {
     }
     const guide = proseList([
       ["What makes a good example", GOOD_EXAMPLE],
-      ["Where they come from", "Krull proposes them in the chat, or writes a few on its own when you press Draft examples on a supported proof or a discovery. Each one waits here until you approve or discard it."],
+      ["Where they come from", "Krull proposes them in the chat, writes a few on its own when you press Draft examples on a supported proof or a discovery, or keeps its own passing answers when you press Self-train from proofs below. Each one waits here until you approve or discard it."],
     ]);
     guide.classList.add("grow-training__guide");
     panel.append(guide);
     if (t.prompt) panel.append(promptExamplesBlock(t.prompt));
+    panel.append(star.el);
     const total = t.counts.waiting + t.counts.approved + t.counts.used;
     if (!total) {
       panel.append(
@@ -470,6 +475,14 @@ export async function GrowPage(): Promise<HTMLElement> {
         ["Answer", a],
         ["From", `${{ theory: "Theory", proof: "Proof", discovery: "Discovery" }[e.source.kind]}: ${e.source.title || e.source.id}`],
         ["Added", `${e.author === "krull" ? `Krull${e.model ? ` (${e.model})` : ""}` : "You"} · ${formatDate(e.added)}`],
+        ...(e.method === "star"
+          ? [[
+              "How it was made",
+              e.grade === "exact"
+                ? "Self-trained: one of Krull's own answers that matched the proof's expected result. An exact grade, so it can be trusted."
+                : "Self-trained, self-graded: Krull judged its own answer right, which is weak evidence. Read it before approving.",
+            ] as [string, string]]
+          : []),
       ]),
     );
     if (actions) {
@@ -1168,6 +1181,7 @@ export async function GrowPage(): Promise<HTMLElement> {
     if (!root.isConnected) return;
     renderRuns();
     scores.setEngine(engineState);
+    star.setEngine(engineState);
     updateLoop();
   };
 
