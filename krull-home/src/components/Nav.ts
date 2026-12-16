@@ -7,8 +7,8 @@ const LINKS: Array<{ href: string; label: string }> = [
   { href: "/", label: "Home" },
   { href: "/library", label: "Library" },
   { href: "/settings", label: "Settings" },
-  { href: "/about", label: "About" },
   { href: "/autopoiesis", label: "Autopoiesis" },
+  { href: "/about", label: "About" },
 ];
 
 export function Nav(currentPath: string): HTMLElement {
