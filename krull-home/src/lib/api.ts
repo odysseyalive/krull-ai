@@ -1005,6 +1005,155 @@ export async function cancelLibraryImport(id: string): Promise<void> {
   await importJson(await fetch(`/api/library/import/${encodeURIComponent(id)}`, { method: "DELETE" }));
 }
 
+/* ---------- Autopoiesis: training runs and scores (routes/autopoiesis.ts) ---------- */
+
+export interface TrainProgress {
+  phase: string;
+  step: number;
+  total: number | null;
+  loss: number | null;
+  /** Seconds left at the pace so far. */
+  eta: number | null;
+  epoch: number | null;
+  updated: string;
+  error?: string;
+}
+
+export interface TrainRun {
+  name: string;
+  base: { base: string; source: string; heretic: boolean; preparedAt: string } | null;
+  baseOk: boolean;
+  progress: TrainProgress | null;
+  run: {
+    status?: string;
+    examples?: number;
+    finalLoss?: number | null;
+    steps?: number;
+    startedAt?: string;
+    finishedAt?: string;
+    error?: string;
+    args?: Record<string, unknown>;
+  } | null;
+  command: { args: string[]; startedBy?: string; at?: string } | null;
+  copied: number | null;
+  adapter: boolean;
+  merged: boolean;
+  model: boolean;
+  state: "prepared" | "running" | "stopped" | "failed" | "trained" | "merged" | "done" | "unprepared";
+}
+
+export interface TrainCheck {
+  id: string;
+  ok: boolean;
+  label: string;
+  detail: string;
+}
+
+export interface TrainStatus {
+  checks: TrainCheck[];
+  approved: number;
+  minExamples: number;
+  image: { name: string; built: boolean };
+  engine: { backend: string | null; state: string };
+  free: number;
+  active: { name: string | null; container: string; startedAt: string | null; via: "page" | "cli" } | null;
+  runs: TrainRun[];
+}
+
+export interface TrainStartInput {
+  name: string;
+  epochs?: number;
+  rank?: number;
+  alpha?: number;
+  lr?: number;
+  maxLen?: number;
+}
+
+export async function fetchTrainStatus(): Promise<TrainStatus> {
+  const res = await fetch("/api/grow/train");
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as TrainStatus;
+}
+
+export async function startTrainRun(input: TrainStartInput): Promise<{ ok: true; container: string; resumed: boolean }> {
+  const res = await fetch("/api/grow/train/start", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as { ok: true; container: string; resumed: boolean };
+}
+
+export async function cancelTrainRun(): Promise<{ ok: true; stopped: boolean }> {
+  const res = await fetch("/api/grow/train/cancel", { method: "POST" });
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as { ok: true; stopped: boolean };
+}
+
+export async function fetchTrainLog(): Promise<string> {
+  const res = await fetch("/api/grow/train/log");
+  if (!res.ok) throw new Error(await errorText(res));
+  return ((await res.json()) as { log: string }).log;
+}
+
+export type ScoreVerdict = "pass" | "fail" | "unclear" | "error";
+
+export interface ScoreJob {
+  state: "idle" | "running" | "done" | "failed" | "cancelled";
+  version?: string;
+  done: number;
+  total: number;
+  current?: string;
+  startedAt?: string;
+  error?: string;
+  file?: string;
+}
+
+export interface ScoreRun {
+  file: string;
+  version: string;
+  label: string;
+  model: string;
+  variant: string;
+  backend: string;
+  servedModel: string;
+  startedAt: string;
+  finishedAt: string;
+  grader: { methods: string; note: string };
+  passed: number;
+  total: number;
+}
+
+export interface GrowScores {
+  job: ScoreJob;
+  current: { id: string; label: string } | null;
+  proofsWithCheck: number;
+  proofsTotal: number;
+  versions: Record<
+    string,
+    { runs: ScoreRun[]; latest: Array<{ id: string; title: string; verdict: ScoreVerdict; method: "exact" | "judge" }> }
+  >;
+}
+
+export async function fetchGrowScores(): Promise<GrowScores> {
+  const res = await fetch("/api/grow/scores");
+  if (!res.ok) throw new Error(await errorText(res));
+  return (await res.json()) as GrowScores;
+}
+
+export async function startGrowScoring(): Promise<ScoreJob> {
+  const res = await fetch("/api/grow/scores/run", { method: "POST" });
+  if (!res.ok) throw new Error(await errorText(res));
+  return ((await res.json()) as { job: ScoreJob }).job;
+}
+
+export async function cancelGrowScoring(): Promise<ScoreJob> {
+  const res = await fetch("/api/grow/scores/cancel", { method: "POST" });
+  if (!res.ok) throw new Error(await errorText(res));
+  return ((await res.json()) as { job: ScoreJob }).job;
+}
+
 /* ---------- Model engine switch (top bar) ---------- */
 
 /** "external": Strata, on the host, has no switch here. "starting"/"stopping": a change is under way. */

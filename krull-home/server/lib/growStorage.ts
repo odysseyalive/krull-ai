@@ -10,6 +10,8 @@
  *   data/heretic/halogen-models/           the published Halogen pack halogen quant needs
  *   data/heretic/calibration/<name>/       the calibration text a quant read
  *   data/heretic/cache/                    datasets and models a Heretic config reads
+ *   data/train/runs/<name>/                a LoRA run: its copy of the training set, checkpoints, adapter
+ *   data/train/work/<name>-merged/         a LoRA merged into BF16, before halogen quant
  *   data/grow/training/                    the training set (listed, never deleted here)
  *
  * The folders are tens of GB, so a listing with sizes is kept for a short
@@ -19,7 +21,8 @@
  * a symlink) and the delete both run in a child process as the owner of the
  * repo mount (repoOwner.ts, the precedent of commit 4f361b6), which cannot
  * open the Docker socket. Root keeps only the Docker questions: is the
- * engine running on this model, is a ./krull heretic container up.
+ * engine running on this model, is a ./krull heretic or ./krull train
+ * container up.
  *
  * A delete names an item id, never a path. The id must be in a listing made
  * right then; the path comes from that listing. The active model, a model
@@ -51,6 +54,8 @@ const DELETE_TIMEOUT_MS = 10 * 60_000;
 
 /** Compose services of the ./krull heretic tool (docker-compose.yml, profile heretic). */
 const HERETIC_SERVICES = new Set(["heretic", "heretic-gpu", "halogen-quant"]);
+/** Compose services of ./krull train (profile train); Krull Home's own run carries the label krull.train. */
+const TRAIN_SERVICES = new Set(["train", "train-gpu"]);
 
 export type StorageGroup = "models" | "heretic" | "training";
 
@@ -232,6 +237,8 @@ function main(op) {
   add("heretic-pack", "heretic", "halogen-models");
   for (const e of names("heretic/calibration")) add("heretic-calibration", "heretic/calibration", e);
   add("heretic-cache", "heretic", "cache");
+  for (const e of names("train/runs")) add("train-run", "train/runs", e);
+  for (const e of names("train/work")) if (/-merged$/.test(e)) add("train-merged", "train/work", e);
   add("training", "grow", "training");
   return { items, warnings };
 }
@@ -252,7 +259,9 @@ process.stdin.on("end", () => {
 `;
 
 interface Found {
-  kind: "model" | "heretic-src" | "heretic-bf16" | "heretic-run" | "heretic-pack" | "heretic-calibration" | "heretic-cache" | "training";
+  kind:
+    | "model" | "heretic-src" | "heretic-bf16" | "heretic-run" | "heretic-pack" | "heretic-calibration" | "heretic-cache"
+    | "train-run" | "train-merged" | "training";
   parent: string;
   name: string;
   link: boolean;
@@ -337,6 +346,8 @@ interface InUse {
   loaded: Set<string> | null;
   /** A ./krull heretic container is up; null when Docker could not be asked. */
   hereticRunning: boolean | null;
+  /** A training container (Krull Home's run, ./krull train) is up; null when Docker could not be asked. */
+  trainRunning: boolean | null;
 }
 
 function describe(f: Found, use: InUse): StorageItem {
@@ -352,7 +363,7 @@ function describe(f: Found, use: InUse): StorageItem {
   switch (f.link ? "link" : f.kind) {
     case "link":
       item = {
-        group: f.kind === "model" ? "models" : f.kind === "training" ? "training" : "heretic",
+        group: f.kind === "model" ? "models" : f.kind === "training" || f.kind.startsWith("train-") ? "training" : "heretic",
         label: f.name,
         what: "A symbolic link where a folder belongs. It points somewhere else, and Krull doesn't look inside it.",
         why: "Krull didn't make it. Someone put it here by hand, or a tool did.",
@@ -362,7 +373,7 @@ function describe(f: Found, use: InUse): StorageItem {
     case "model": {
       const m = f.manifest;
       const what = m
-        ? `A ${m.format === "hgn" ? "Halogen (.hgn)" : m.format === "gguf" ? "GGUF" : m.format} model for ${m.engine === "halogen" ? "Halogen" : m.engine === "llamacpp" ? "llama.cpp" : m.engine || "an engine"}${m.source === "heretic" ? ", made on this machine by ./krull heretic" : ", imported on the Settings page"}.`
+        ? `A ${m.format === "hgn" ? "Halogen (.hgn)" : m.format === "gguf" ? "GGUF" : m.format} model for ${m.engine === "halogen" ? "Halogen" : m.engine === "llamacpp" ? "llama.cpp" : m.engine || "an engine"}${m.source === "heretic" ? ", made on this machine by ./krull heretic" : m.source === "train" ? ", trained on this machine by ./krull train (a LoRA merged in)" : ", imported on the Settings page"}.`
         : f.name === HGN_DIR
           ? "The published Halogen pack the engine runs on a Strix Halo GPU, from ./krull install-model."
           : "A model folder from ./krull install-model (the llama.cpp GGUF files), or one without a krull-model.json.";
@@ -373,6 +384,8 @@ function describe(f: Found, use: InUse): StorageItem {
         again = m.heretic?.repo
           ? { can: false, how: `No. It was made here. It can be made again with ./krull heretic from ${m.heretic.repo}${m.heretic.revision ? `@${m.heretic.revision.slice(0, 12)}` : ""}, which takes hours and needs that download to still exist.` }
           : { can: false, how: "No. It was made here, and its recipe doesn't name a downloadable source." };
+      } else if (m?.source === "train") {
+        again = { can: false, how: `No. It was trained here. ./krull train can make it again from data/train/runs/${f.name} (its copy of the training set and its settings) and the same base, which takes hours.` };
       } else if (m?.hfRepo && /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(m.hfRepo)) {
         again = { can: true, how: `Yes, from Hugging Face (${m.hfRepo}, named in the model's README), while that repository is still published. Download it to a folder, then import it again on the Settings page.` };
       } else if (m) {
@@ -454,6 +467,24 @@ function describe(f: Found, use: InUse): StorageItem {
         again: { can: true, how: "Mostly, with ./krull heretic fetch, while those datasets are still published." },
       };
       break;
+    case "train-run":
+      item = {
+        group: "training",
+        label: `${f.name} (LoRA run)`,
+        what: "A training run: its own copy of the approved examples, its settings, checkpoints, the finished adapter, and its progress file.",
+        why: "The copy and settings make the run repeatable. The checkpoints let a stopped run resume instead of starting over, and the adapter is what the merge folds into the model.",
+        again: { can: false, how: "No. Deleting it loses the checkpoints and the adapter; a new run would start from the beginning." },
+      };
+      break;
+    case "train-merged":
+      item = {
+        group: "training",
+        label: `${f.name.replace(/-merged$/, "")} (merged BF16)`,
+        what: "A LoRA folded into the full-precision (BF16) weights by ./krull train merge, waiting for halogen quant to make a .hgn version of it.",
+        why: "It's the step before the finished model. Keeping it means a new quant doesn't have to merge again.",
+        again: { can: false, how: "No, but ./krull train merge makes it again from the run's adapter and the base, in about an hour." },
+      };
+      break;
     case "training":
       item = {
         group: "training",
@@ -472,6 +503,9 @@ function describe(f: Found, use: InUse): StorageItem {
   else if (f.kind === "model" && use.configured.has(f.name)) keep = "This is the version Krull is set to run. Switch to another version first.";
   else if (f.kind === "model" && use.loaded === null) keep = "Krull couldn't ask Docker whether the engine has it loaded, so it isn't deleted.";
   else if (f.kind === "model" && use.loaded?.has(f.name)) keep = "The engine has this version loaded right now.";
+  else if (f.kind.startsWith("train-") && use.trainRunning === null) keep = "Krull couldn't ask Docker whether a training run is going, so nothing here is deleted.";
+  else if (f.kind.startsWith("train-") && use.trainRunning) keep = "A training run is going and may be using this. Try again when it's done.";
+  else if (f.kind.startsWith("train-")) keep = undefined;
   else if (f.kind !== "model" && use.hereticRunning === null) keep = "Krull couldn't ask Docker whether ./krull heretic is running, so nothing here is deleted.";
   else if (f.kind !== "model" && use.hereticRunning) keep = "A ./krull heretic step is running and may be using this. Try again when it's done.";
   return { ...base, ...item, deletable: !keep, ...(keep ? { keep } : {}) };
@@ -535,9 +569,18 @@ async function hereticRunning(): Promise<boolean | null> {
   }
 }
 
+async function trainRunning(): Promise<boolean | null> {
+  try {
+    const list = await docker.listContainers();
+    return list.some((c) => c.Labels?.["krull.train"] !== undefined || TRAIN_SERVICES.has(c.Labels?.["com.docker.compose.service"] ?? ""));
+  } catch {
+    return null;
+  }
+}
+
 async function inUse(): Promise<InUse> {
-  const [configured, loaded, heretic] = await Promise.all([configuredModels(), loadedModels(), hereticRunning()]);
-  return { configured, loaded, hereticRunning: heretic };
+  const [configured, loaded, heretic, train] = await Promise.all([configuredModels(), loadedModels(), hereticRunning(), trainRunning()]);
+  return { configured, loaded, hereticRunning: heretic, trainRunning: train };
 }
 
 /* ---------- The listing, kept briefly ---------- */
@@ -592,7 +635,7 @@ export async function readStorage(fresh = false): Promise<StorageListing> {
 
 /** Ids as the listing makes them; anything else is refused before any listing runs. */
 export const STORAGE_ID_RE =
-  /^(?:(?:model|heretic-src|heretic-bf16|heretic-run|heretic-calibration):[A-Za-z0-9_@-][A-Za-z0-9._@-]{0,127}|heretic-pack|heretic-cache|training)$/;
+  /^(?:(?:model|heretic-src|heretic-bf16|heretic-run|heretic-calibration|train-run|train-merged):[A-Za-z0-9_@-][A-Za-z0-9._@-]{0,127}|heretic-pack|heretic-cache|training)$/;
 
 let deleting: Promise<unknown> = Promise.resolve();
 

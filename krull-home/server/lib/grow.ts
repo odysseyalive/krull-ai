@@ -1200,7 +1200,7 @@ async function commitWrites(
 ): Promise<CommitResult> {
   // The route refuses these with a 400; checked again so no caller can widen it.
   // Training files are named only by this module, never by a client's base.
-  if (!Object.keys(base).every((rel) => isDocPath(rel) || isTrainingPath(rel))) {
+  if (!Object.keys(base).every((rel) => isDocPath(rel) || isTrainingPath(rel) || SCORE_PATH_RE.test(rel))) {
     throw new Error("base names a path that is not a Grow document");
   }
   const rels = [...new Set([...Object.keys(base), ...plan.map((p) => p.rel)])];
@@ -1623,4 +1623,37 @@ export function moveTrainingExample(
     const subject = shortSubject(action === "approve" ? "Approve training example: " : "Discard training example: ", question);
     return commitWrites(author, used, plan, subject);
   });
+}
+
+/* ---------- Scores: scores/<version>/<timestamp>.json (growScore.ts) ---------- */
+
+/** A proof-suite result file; growScore.ts writes one per "Score this version". */
+export const SCORE_PATH_RE = /^scores\/[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}\/\d{4}-\d\d-\d\dT\d\d-\d\d-\d\dZ\.json$/;
+
+/** Add one new score file, one commit as "Krull (<model>)". A file already there is a conflict. */
+export function saveScoreFile(rel: string, text: string, subject: string): Promise<CommitResult> {
+  if (!SCORE_PATH_RE.test(rel)) return Promise.reject(new Error("not a score file path"));
+  return withLock(async () => {
+    await initRepo();
+    await assertSafeRepo(); // before any file is written, not only before git runs
+    return commitWrites("krull", { [rel]: null }, [{ rel, text }], shortSubject("Score: ", subject));
+  });
+}
+
+/** Every committed score file's text, by path. Read-only: no repo yet is none. */
+export async function readScoreFiles(): Promise<Record<string, string>> {
+  if (!(await hasRepo())) return {};
+  let listed: string;
+  try {
+    listed = await git(["ls-files", "-z", "--", "scores"]);
+  } catch (err) {
+    if (err instanceof GrowUnsafeRepoError) throw err;
+    return {}; // no commits yet
+  }
+  const rels = listed.split("\0").filter((r) => SCORE_PATH_RE.test(r)).slice(-500);
+  if (!rels.length) return {};
+  const texts = await readTexts(rels);
+  const out: Record<string, string> = {};
+  for (const rel of rels) if (texts[rel] !== null) out[rel] = texts[rel] as string;
+  return out;
 }

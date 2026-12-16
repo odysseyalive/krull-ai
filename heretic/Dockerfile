@@ -67,6 +67,9 @@ ADD --chmod=0644 --checksum=sha256:aceb3f132deb03c6bfbdf61a909a5268096d6ee3f76aa
 # Krull's own helper: fetches, or checks offline, the datasets and models a
 # Heretic config reads, because heretic-gpu runs with no network.
 COPY --chmod=0644 fetch_data.py /opt/krull-heretic/fetch_data.py
+# ADD/COPY --chmod=0644 gives the folders they create 0644 too, which the
+# non-root user every run uses cannot enter; open them up.
+RUN chmod 0755 /opt/krull-heretic /opt/krull-heretic/yanauto /opt/krull-heretic/configs
 
 # No USER: scripts/heretic.sh always runs it with --user <repo owner>, so
 # nothing under data/heretic/ is written as root (commit 4f361b6).

@@ -13,6 +13,11 @@
 #       Opt-in full Heretic run (heretic-llm 2.1.0) on the GPU. CFG is one of
 #       default (refusal removal), noslop, nosyco, terse, nohumor, emotions,
 #       or the path to a Heretic 2.x config.toml of your own. Hours.
+#   download --source SRC [--yes]
+#       Download the BF16 source only (no edit). ./krull train prepare
+#       --no-heretic uses it for a plain base.
+#   source-dir --source SRC
+#       Print where SRC's BF16 folder is (or would be) and exit.
 #   fetch --source SRC --name NAME [--config CFG] [--yes]
 #       Download what run needs (model, the config's datasets, classifier
 #       models, lm-eval tasks) on the network; run does this itself first.
@@ -78,7 +83,7 @@ GB_BASE=40        # published ht4 + ngram .hgn
 GB_OUT=40         # NAME.hgn + NAME-ngram.hgn
 
 die() { echo "ERROR: $*" >&2; exit 1; }
-usage() { sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; }
 
 ASSUME_YES=0
 confirm() {
@@ -104,62 +109,9 @@ check_owner() {
     done
 }
 
-# Third-party code in the tool containers runs as the repo owner and can
-# write symlinks into data/heretic/. This script runs as the same owner on
-# the host, so it never follows one: before it reads, copies, writes or
-# deletes anything there it calls
-#   no_links BASE TARGET [path|tree]
-# which dies unless TARGET is BASE or below it (by realpath too), no part of
-# its path from the repo root down is a symlink, and, for `tree` (the
-# default) when TARGET is a folder, nothing below it is a symlink
-# (find -P). `path` is for deletes and plain writes: rm -rf and mv never
-# follow a symlink inside a tree. Copies use -P. The containers are never
-# running while the host does this (each step is a finished `run --rm`).
-no_links() {
-    local base="$1" target="$2" mode="${3:-tree}" rel part p rb rt
-    case "$target/" in "$base"/*) ;; *) die "$target is outside $base; refusing" ;; esac
-    case "$base/" in "$PROJECT_DIR"/*) ;; *) die "$base is outside the repo; refusing" ;; esac
-    rel="${target#"$PROJECT_DIR"/}"
-    p="$PROJECT_DIR"
-    local IFS=/
-    for part in $rel; do
-        case "$part" in ""|.|..) die "$target is not a plain path; refusing" ;; esac
-        p="$p/$part"
-        [ ! -L "$p" ] || die "${p#"$PROJECT_DIR"/} is a symlink; refusing to follow it (remove it by hand after checking where it points)"
-    done
-    unset IFS
-    rb="$(realpath -m -- "$base")"; rt="$(realpath -m -- "$target")"
-    case "$rt/" in "$rb"/*) ;; *) die "$target resolves outside $base; refusing" ;; esac
-    if [ "$mode" = tree ] && [ -d "$target" ]; then
-        local hit
-        hit="$(find -P "$target" -type l -print -quit)"
-        [ -z "$hit" ] || die "${hit#"$PROJECT_DIR"/} is a symlink; refusing to follow it (remove it by hand after checking where it points)"
-    fi
-    return 0
-}
-
-# The GPU tools run as the repo owner, not root, so they reach /dev/kfd and
-# /dev/dri only through supplementary groups. Group names would resolve
-# inside the image, whose numbers need not match the host's (and an image
-# may have no `render` group at all), so pass the host devices' own group
-# ids unless KRULL_VIDEO_GID / KRULL_RENDER_GID are set in the shell or .env.
-gpu_groups() {
-    local v r dri
-    v="${KRULL_VIDEO_GID:-$(krull_env_get "$ENV_FILE" KRULL_VIDEO_GID)}"
-    r="${KRULL_RENDER_GID:-$(krull_env_get "$ENV_FILE" KRULL_RENDER_GID)}"
-    dri="$(ls /dev/dri/renderD* 2>/dev/null | head -1)"
-    [ -n "$v" ] || v="$(stat -c %g /dev/kfd)"
-    [ -n "$r" ] || r="$(stat -c %g "${dri:-/dev/kfd}")"
-    export KRULL_VIDEO_GID="$v" KRULL_RENDER_GID="$r"
-}
-
-# krull-halogen holds the model in the same shared memory the GPU tools need
-# (a BF16 Heretic run alone is about 70 GB); never stopped from here.
-refuse_if_engine_running() {
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx krull-halogen; then
-        die "krull-halogen is running and holds the GPU's shared memory, which $1 needs too. Stop it first with: docker stop krull-halogen (./krull start brings it back)"
-    fi
-}
+# no_links, gpu_groups, refuse_if_engine_running: shared with scripts/train.sh.
+# shellcheck source=lib/krull-tools.sh
+source "$SCRIPT_DIR/lib/krull-tools.sh"
 
 compose() { docker compose --project-directory "$PROJECT_DIR" -f "$PROJECT_DIR/docker-compose.yml" --profile heretic "$@"; }
 # run_tool SERVICE [docker compose run options] -- CMD...
@@ -305,6 +257,24 @@ cmd_apply() {
     write_provenance "$name" edit_basis
     echo "[+] BF16 result: data/heretic/work/$name-bf16"
     echo "    Next (on the Strix Halo machine): ./krull heretic quant --name $name --text YOUR_TEXT.jsonl"
+}
+
+cmd_download() {
+    local src=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --source) src="${2:-}"; shift 2 ;;
+            --yes) ASSUME_YES=1; shift ;;
+            *) die "unknown option for download: $1" ;;
+        esac
+    done
+    resolve_source "$src"; check_owner
+    [ -n "$SRC_REPO" ] || die "--source $src is a local folder; there is nothing to download"
+    if source_present; then echo "[=] ${SRC_DIR#"$PROJECT_DIR"/} is already there"; return 0; fi
+    disk_question "$GB_SOURCE" "BF16 source"
+    ensure_image
+    download_source
+    echo "[+] BF16 source: ${SRC_DIR#"$PROJECT_DIR"/}"
 }
 
 # set_config NAME CFG: sets CFG_IN, the config path inside the container. A
@@ -573,6 +543,9 @@ try:
     fd = os.open(prov, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(fd) as f: m["heretic"] = json.load(f)
 except (OSError, ValueError): pass
+# A merged LoRA from ./krull train (scripts/train.sh writes method "lora").
+if isinstance(m.get("heretic"), dict) and m["heretic"].get("method") == "lora":
+    m["source"] = "train"; m["train"] = m.pop("heretic")
 with open(os.path.join(stage, "krull-model.json"), "w") as f:
     json.dump(m, f, indent=2); f.write("\n")
 ' "$stage" "$name" "$bf16/krull-heretic.json" "$template"
@@ -641,7 +614,7 @@ cmd_clean() {
 # check and the cp/mv that follows it. The lock lives outside every folder a
 # tool container can write (they mount only data/heretic subfolders).
 case "${1:-}" in
-    apply|fetch|run|quant|clean)
+    apply|download|fetch|run|quant|clean)
         exec 9>"${XDG_RUNTIME_DIR:-/tmp}/krull-heretic-$(id -u).lock"
         flock -n 9 || die "another ./krull heretic command is running; wait for it to finish"
         ;;
@@ -649,6 +622,8 @@ esac
 
 case "${1:-}" in
     apply) shift; cmd_apply "$@" ;;
+    download) shift; cmd_download "$@" ;;
+    source-dir) [ "${2:-}" = --source ] || die "usage: source-dir --source SRC"; resolve_source "${3:-}"; echo "$SRC_DIR" ;;
     fetch) shift; cmd_fetch "$@" ;;
     run) shift; cmd_run "$@" ;;
     quant) shift; cmd_quant "$@" ;;

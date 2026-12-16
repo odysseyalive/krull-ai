@@ -20,6 +20,7 @@ usage() {
     echo "  logs <subcommand>        View and search SSE proxy session logs"
     echo "  bakeoff [model ...]      Head-to-head of Ollama models on this machine (--dry-run first)"
     echo "  heretic <command>        Make a Heretic model for Halogen (.hgn); see ./krull heretic help"
+    echo "  train <command>          Train a LoRA on the Grow training set into a new .hgn version; see ./krull train help"
     echo ""
     echo "Examples:"
     echo "  ./krull start"
