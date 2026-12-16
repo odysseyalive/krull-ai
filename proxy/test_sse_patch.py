@@ -1810,6 +1810,246 @@ def test_search_endpoint_library_first() -> bool:
     return ok
 
 
+# ---------------------------------------------------------------------------
+# Examples in the prompt (data/grow approved examples)
+# ---------------------------------------------------------------------------
+_EXAMPLES = [
+    ("sourdough", "How do I keep a sourdough starter alive?",
+     "Feed the sourdough starter flour and water daily; keep it warm."),
+    ("tides", "Why do ocean tides happen twice a day?",
+     "The moon's gravity raises two tidal bulges on opposite sides."),
+    ("rust-borrow", "What does the rust borrow checker enforce?",
+     "One mutable borrow or many shared borrows, never both at once."),
+    ("starter-flour", "Which flour is best for a sourdough starter?",
+     "Whole rye flour ferments fastest in a starter."),
+]
+
+
+def _grow_fixture(on: bool, examples=_EXAMPLES, extra_lines=()) -> str:
+    d = tempfile.mkdtemp(prefix="grow-test-")
+    os.makedirs(os.path.join(d, "training"))
+    with open(os.path.join(d, "grow.json"), "w") as f:
+        json.dump({"paperUrl": "", "theories": [], "stages": [],
+                   "settings": {"promptExamples": on}}, f)
+    with open(os.path.join(d, "training", "approved.jsonl"), "w") as f:
+        for i, q, a in examples:
+            f.write(json.dumps({"id": i, "messages": [{"role": "user", "content": q},
+                                                     {"role": "assistant", "content": a}],
+                                "source": {"kind": "proof", "id": "p", "title": "t"},
+                                "author": "user", "added": "2026-12-01"}) + "\n")
+        for line in extra_lines:
+            f.write(line + "\n")
+    return d
+
+
+def _use_grow(d: str) -> None:
+    sse_patch.GROW_DIR = d
+    sse_patch._GROW_CACHE.clear()
+    sse_patch.EXAMPLES_SNAPSHOT.clear()
+
+
+def _example_ids(block: str) -> list[str]:
+    return [i for i, q, _ in _EXAMPLES if q in block]
+
+
+def test_prompt_examples_selection() -> bool:
+    """The switch, the tf-idf pick, the budget, and the file guards."""
+    print("\n=== examples in the prompt: selection and file guards ===")
+    sp = sse_patch
+    saved = sp.GROW_DIR
+    ok = True
+    try:
+        _use_grow(_grow_fixture(on=False))
+        ok = _check("toggle off: no examples", sp.prompt_examples_for("sourdough starter"), []) and ok
+
+        _use_grow(_grow_fixture(on=True, extra_lines=["not json", json.dumps({"id": "BAD ID"})]))
+        picked = [e["id"] for e in sp.prompt_examples_for("my sourdough starter smells odd")]
+        ok = _check("toggle on: relevant ones, best first", picked, ["sourdough", "starter-flour"]) and ok
+        ok = _check("unrelated question: none", sp.prompt_examples_for("zebra migration routes"), []) and ok
+        ok = _check("stop words alone: none", sp.prompt_examples_for("what would they have done"), []) and ok
+        # Same numbers as growExamples.ts: words() and the budget formula.
+        ok = _check("words() drops stop words and short words",
+                    sp.example_words("What does the Rust borrow-checker do? ok"),
+                    ["rust", "borrow", "checker"]) and ok
+        ok = _check("budget: an eighth of the context, clamped",
+                    (sp.example_budget(8192), sp.example_budget(100), sp.example_budget(10**6)),
+                    (4096, 1000, 24000)) and ok
+
+        # Budget: long examples, a small context.
+        long = [(f"ex-{n}", f"sourdough question {n} " + "x" * 300, "sourdough answer " + "y" * 300)
+                for n in range(10)]
+        _use_grow(_grow_fixture(on=True, examples=long))
+        many = sp.prompt_examples_for("sourdough", context_tokens=10**6)
+        ok = _check("at most 6 per question", len(many), 6) and ok
+        few = sp.prompt_examples_for("sourdough", context_tokens=2000)  # budget 1000 chars
+        size = sum(len(e["messages"][0]["content"]) + len(e["messages"][1]["content"]) for e in few)
+        ok = _check("budget respected (<= 1000 chars)", (len(few), size <= 1000), (1, True)) and ok
+
+        # File guards: symlink, oversized, FIFO, symlinked directory.
+        d = _grow_fixture(on=True)
+        real = os.path.join(d, "training", "approved.jsonl")
+        os.rename(real, os.path.join(d, "elsewhere.jsonl"))
+        os.symlink(os.path.join(d, "elsewhere.jsonl"), real)
+        _use_grow(d)
+        ok = _check("symlinked approved.jsonl refused", sp.prompt_examples_for("sourdough starter"), []) and ok
+
+        d = _grow_fixture(on=True)
+        os.rename(os.path.join(d, "training"), os.path.join(d, "real-training"))
+        os.symlink(os.path.join(d, "real-training"), os.path.join(d, "training"))
+        _use_grow(d)
+        ok = _check("symlinked training/ refused", sp.prompt_examples_for("sourdough starter"), []) and ok
+
+        d = _grow_fixture(on=True)
+        link = d + "-link"
+        os.symlink(d, link)
+        _use_grow(link)
+        ok = _check("symlinked data/grow refused", sp.prompt_examples_for("sourdough starter"), []) and ok
+
+        d = _grow_fixture(on=True)
+        os.rename(os.path.join(d, "grow.json"), os.path.join(d, "g.json"))
+        os.symlink(os.path.join(d, "g.json"), os.path.join(d, "grow.json"))
+        _use_grow(d)
+        ok = _check("symlinked grow.json refused (switch reads off)",
+                    sp.prompt_examples_for("sourdough starter"), []) and ok
+
+        d = _grow_fixture(on=True, extra_lines=["#" * (1024 * 1024)])
+        _use_grow(d)
+        ok = _check("approved.jsonl over 1 MB refused", sp.prompt_examples_for("sourdough starter"), []) and ok
+
+        d = _grow_fixture(on=True)
+        os.remove(os.path.join(d, "training", "approved.jsonl"))
+        os.mkfifo(os.path.join(d, "training", "approved.jsonl"))
+        _use_grow(d)
+        ok = _check("FIFO refused without blocking", sp.prompt_examples_for("sourdough starter"), []) and ok
+
+        _use_grow("/nonexistent-grow-dir")
+        ok = _check("no data/grow: no examples", sp.prompt_examples_for("sourdough starter"), []) and ok
+
+        # Cache: an unchanged file is not re-parsed; a changed one is.
+        d = _grow_fixture(on=True)
+        _use_grow(d)
+        sp.prompt_examples_for("sourdough")
+        calls = []
+        orig = sp._parse_approved
+        sp._parse_approved = lambda raw: calls.append(1) or orig(raw)
+        try:
+            sp.prompt_examples_for("sourdough")
+            ok = _check("unchanged file: not re-read", calls, []) and ok
+            with open(os.path.join(d, "grow.json"), "w") as f:
+                json.dump({"settings": {"promptExamples": False}}, f)
+            ok = _check("switch flipped off on disk: seen at once",
+                        sp.prompt_examples_for("sourdough"), []) and ok
+        finally:
+            sp._parse_approved = orig
+    finally:
+        _use_grow(saved)
+    return ok
+
+
+def test_prompt_examples_inlet() -> bool:
+    """Where and when the block goes in, for both client profiles and the
+    tools-less path: right before the question, picked only on a real user
+    turn, re-sent byte-identical on its tool rounds, never on a tool turn
+    alone."""
+    import asyncio
+    import copy
+    print("\n=== examples in the prompt: placement and timing ===")
+    sp = sse_patch
+    saved = (sp.GROW_DIR, sp.ENABLE_KIWIX, sp.ENABLE_WEB_SEARCH, sp.ENABLE_MAP_SEARCH)
+    sp.ENABLE_KIWIX = sp.ENABLE_WEB_SEARCH = sp.ENABLE_MAP_SEARCH = False
+    ok = True
+
+    def tool(name):
+        return {"type": "function", "function": {"name": name, "description": "d",
+                "parameters": {"type": "object", "properties": {}}}}
+
+    cc_tools = [tool(n) for n in ("Bash", "Read", "Edit", "Glob")]
+    sysmsg = {"role": "system", "content": "harness prompt\n<env>\n  Working directory: /nonexistent-dir\n</env>"}
+    question = {"role": "user", "content": [
+        {"type": "text", "text": "<system-reminder>CLAUDE.md says: tides and rust</system-reminder>"},
+        {"type": "text", "text": "my sourdough starter smells odd, why?"}]}
+    tail = [{"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "Bash", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"}]
+
+    def run(msgs, tools, profile="claude-code"):
+        tok = sp._current_client_profile.set(profile)
+        try:
+            return asyncio.run(sp.apply_filters(copy.deepcopy(msgs), has_tools=bool(tools), tools=tools))
+        finally:
+            sp._current_client_profile.reset(tok)
+
+    def block_index(out):
+        return next((i for i, m in enumerate(out) if m.get("role") == "system"
+                     and sp.EXAMPLES_TAG in sp._content_text(m.get("content"))), None)
+
+    try:
+        _use_grow(_grow_fixture(on=False))
+        out = run([sysmsg, question], cc_tools)
+        ok = _check("toggle off: no block", block_index(out), None) and ok
+
+        for profile, tools, guidance in (("claude-code", cc_tools, sp.TOOL_GUIDANCE),
+                                         ("opencode", _OPENCODE_TOOLS, sp.OPENCODE_TOOL_GUIDANCE)):
+            _use_grow(_grow_fixture(on=True))
+            out = run([sysmsg, question], tools, profile)
+            bi = block_index(out)
+            ok = _check(f"{profile}: block right before the question",
+                        (bi is not None, bi == len(out) - 2 if bi is not None else None,
+                         out[-1]["content"] == question["content"]), (True, True, True)) and ok
+            ok = _check(f"{profile}: guidance still at position 0", out[0]["content"], guidance) and ok
+            pc = next(i for i, m in enumerate(out) if "[Krull Project Context]" in sp._content_text(m.get("content")))
+            ok = _check(f"{profile}: block after the project context", bi > pc, True) and ok
+            ok = _check(f"{profile}: picked from the typed text, not the reminder",
+                        _example_ids(out[bi]["content"]), ["sourdough", "starter-flour"]) and ok
+
+            # Tool round of the same question: the same bytes, same place,
+            # and turn N is a prefix of turn N+1.
+            out2 = run([sysmsg, question] + tail, tools, profile)
+            ok = _check(f"{profile}: tool round re-sends the identical block, turn N is a prefix",
+                        [json.dumps(m, sort_keys=True) for m in out2[:len(out)]]
+                        == [json.dumps(m, sort_keys=True) for m in out], True) and ok
+
+        # A tool round whose question never got a block picks none.
+        _use_grow(_grow_fixture(on=True))
+        out = run([sysmsg, question] + tail, cc_tools)
+        ok = _check("tool-result turn alone: nothing picked", block_index(out), None) and ok
+
+        # LiteLLM's split of a tool_result turn: user text after a tool
+        # message is not a new question.
+        _use_grow(_grow_fixture(on=True))
+        split = [sysmsg, {"role": "user", "content": "hello there"}] + tail + [
+            {"role": "user", "content": "sourdough starter notes from the hook"}]
+        out = run(split, cc_tools)
+        ok = _check("user text right after a tool result: not a question", block_index(out), None) and ok
+
+        # A new question drops the previous question's block and gets its own.
+        _use_grow(_grow_fixture(on=True))
+        first = run([sysmsg, question], cc_tools)
+        follow = [sysmsg, question] + tail + [
+            {"role": "assistant", "content": "It is hungry."},
+            {"role": "user", "content": "and why do ocean tides happen?"}]
+        out = run(follow, cc_tools)
+        blocks = [i for i, m in enumerate(out) if m.get("role") == "system"
+                  and sp.EXAMPLES_TAG in sp._content_text(m.get("content"))]
+        ok = _check("new question: one block, before the new question, for it",
+                    (len(blocks), blocks[0] == len(out) - 2 if blocks else None,
+                     _example_ids(out[blocks[0]]["content"]) if blocks else None),
+                    (1, True, ["tides"])) and ok
+        ok = _check("first turn had a block too", block_index(first) is not None, True) and ok
+
+        # Tools-less path (no tools): same placement.
+        _use_grow(_grow_fixture(on=True))
+        out = run([{"role": "user", "content": "rust borrow checker rules?"}], None)
+        bi = block_index(out)
+        ok = _check("tools-less: block right before the question",
+                    (bi == len(out) - 2, _example_ids(out[bi]["content"]) if bi is not None else None),
+                    (True, ["rust-borrow"])) and ok
+    finally:
+        sp.GROW_DIR, sp.ENABLE_KIWIX, sp.ENABLE_WEB_SEARCH, sp.ENABLE_MAP_SEARCH = saved
+        _use_grow(saved[0])
+    return ok
+
+
 def main() -> int:
     results = [
         test_meta_question_detector(),
@@ -1838,6 +2078,8 @@ def main() -> int:
         test_client_profile_filters(),
         test_project_context_snapshot_prefix_stable(),
         test_project_context_snapshot_per_conversation(),
+        test_prompt_examples_selection(),
+        test_prompt_examples_inlet(),
     ]
     passed = sum(results)
     total = len(results)

@@ -217,6 +217,13 @@ install_function \
     "filter"
 
 install_function \
+    "prompt_examples" \
+    "Examples in the Prompt" \
+    "Shows approved Autopoiesis training examples as worked examples when the Autopoiesis page's switch is on (asks the SSE proxy)" \
+    "$FUNCTIONS_DIR/prompt_examples.py" \
+    "filter"
+
+install_function \
     "voice_guard" \
     "Voice Guard" \
     "Shapes output toward natural conversational voice; strips em-dashes, stock openers/closers, and AI tells" \
