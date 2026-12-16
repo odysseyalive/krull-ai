@@ -89,6 +89,7 @@ type ChatEvent =
   | { type: "source"; source: ChatSource }
   | { type: "proposal"; proposal: Proposal }
   | { type: "examples"; examples: ShownExample[] }
+  | { type: "web"; open: boolean; note: string }
   | { type: "error"; message: string }
   | { type: "done" };
 
@@ -104,6 +105,8 @@ interface Message {
   proposals: Array<{ proposal: Proposal; state: ProposalState; note?: string }>;
   /** The approved examples Krull saw first, when "Use approved examples in Krull's answers" is on. */
   examples?: ShownExample[];
+  /** Library first, web fallback: whether the web was used for this reply and why, when Krull tried it. */
+  web?: string;
   error?: string;
   /** "Compare two answers": a second answer to the same question, and what the user chose. */
   compare?: Compare;
@@ -541,6 +544,7 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
         else if (ev.type === "source") reply.sources.push(ev.source);
         else if (ev.type === "proposal") reply.proposals.push({ proposal: ev.proposal, state: "open" });
         else if (ev.type === "examples") reply.examples = ev.examples;
+        else if (ev.type === "web") reply.web = ev.note;
         else if (ev.type === "error") reply.error = ev.message;
         paint();
       }, ctrl.signal);
@@ -610,7 +614,8 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
     const error = el("p", "grow-chat__error");
     const shown = el("div", "grow-chat__sources-wrap");
     const compare = el("div", "grow-chat__compare-wrap");
-    node.append(statusLine, shown, body, cards, sources, error, compare);
+    const web = el("p", "grow-chat__web-note");
+    node.append(statusLine, shown, body, cards, sources, web, error, compare);
 
     const update = (status?: string): void => {
       statusLine.hidden = status === undefined;
@@ -620,6 +625,8 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
       sources.replaceChildren(...(m.sources.length ? [sourceList(m)] : []));
       shown.replaceChildren(...(m.examples?.length ? [examplesList(m.examples)] : []));
       cards.replaceChildren(...m.proposals.map((p) => proposalCard(p)));
+      web.hidden = !m.web;
+      web.textContent = m.web ?? "";
       error.hidden = !m.error;
       error.textContent = m.error ?? "";
       compare.replaceChildren(...compareView(m, status !== undefined));

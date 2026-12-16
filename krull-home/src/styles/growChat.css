@@ -230,3 +230,7 @@
 .grow-chat__compare-label { margin: 0 0 0.35rem; font-size: 0.78rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink-faint); }
 .grow-chat__compare-note { margin: 0.6rem 0 0; font-size: 0.82rem; color: var(--ink-dim); }
 .grow-chat__compare-actions { flex-wrap: wrap; }
+
+/* Library first, web fallback: whether the reply used the web, and why. */
+.grow-chat__web-note { margin: 0.35rem 0 0; font-size: 0.78rem; color: var(--ink-faint); }
+.grow-chat__web-note[hidden] { display: none; }
