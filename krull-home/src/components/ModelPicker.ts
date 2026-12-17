@@ -9,10 +9,11 @@ import {
 import { toast } from "./Toast";
 
 /**
- * The model card. Krull installs one model, Qwen4-35B-A3B, on the engine
- * the hardware check picked when ./krull start ran (Halogen on an AMD Strix
- * Halo with 48 GiB+ unified memory, Strata on another supported GPU,
- * llama.cpp on the CPU). There is no engine chooser: the card states the
+ * The model card. Krull runs an imported model, or the starter model
+ * Qwen4-35B-A3B when none is imported, on the engine the hardware check
+ * picked when ./krull start ran (Halogen on an AMD Strix Halo with
+ * 48 GiB+ unified memory, Strata on another supported GPU, llama.cpp on
+ * the CPU). There is no engine chooser: the card states the
  * facts from .env and offers the one action that fits.
  *
  *   llama.cpp, not installed  → Install (runs scripts/install-model.sh here)
@@ -104,7 +105,7 @@ export function ModelPicker(): HTMLElement {
   const sub = document.createElement("p");
   sub.className = "model-picker__sub";
   sub.textContent =
-    "Krull ships with Qwen4-35B-A3B, on the engine it picked from your hardware when ./krull start ran. To run a model you already have, import it below.";
+    "Krull runs the model you choose, so import yours below. Until you do, it uses the starter model, Qwen4-35B-A3B, on the engine it picked from your hardware when ./krull start ran.";
   head.append(eyebrow, title, sub);
   wrap.append(head);
 

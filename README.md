@@ -16,7 +16,7 @@ When the network is down, when the company is gone, when the API has been turned
 
 - **A homepage** at `http://localhost:8000` — three big doors to the AI chat, the maps, and the offline knowledge base, plus a Library of Alexandria for browsing and installing knowledge packages and a Settings page for editing your `.env` without touching a terminal.
 - **Open WebUI** — browser-based chat with RAG, web search, tools, and pipelines.
-- **Qwen4-35B-A3B** — the local language model, run by Strata on a supported GPU or by llama.cpp on the CPU. Krull picks the engine from your hardware.
+- **Your model**: bring the one you want to run and import it on the Settings page, either a GGUF file or a Halogen `.hgn` on a Strix Halo. Krull looks at your hardware and picks the engine for you: Halogen or Strata on a supported GPU, llama.cpp on the CPU. Don't have a model yet? `./krull install-model` grabs Qwen4-35B-A3B so you have something to start with.
 - **LiteLLM** — API gateway so Claude Code can talk to local models through the same filters as the chat UI.
 - **Offline maps** — terrain, NOAA nautical charts, FAA VFR sectionals, place search, distance measurement.
 - **Kiwix** — Wikipedia, Project Gutenberg, Stack Exchange, dev docs, survival manuals — anything you can download as a ZIM.
@@ -68,6 +68,8 @@ cd krull-ai
 First run checks your hardware, picks the engine, pulls Docker images (~10 GB), starts every service, and brings up the homepage. Takes a few minutes. It does not download the model; that's the next step.
 
 ### Install the model
+
+Already have a model? Import it on the homepage's Settings page and skip this step. A GGUF runs on llama.cpp, and a Halogen `.hgn` runs on the GPU of a Strix Halo. If you don't have one yet, this downloads Qwen4-35B-A3B as a starter model:
 
 ```bash
 ./krull install-model
@@ -128,15 +130,15 @@ The **Update** button in the top-right of the Krull Home nav (visible on every p
 
 ### First things to do
 
-1. **Install the model.** If you skipped `./krull install-model`, open the homepage's **Settings** page. The model card at the top says which engine the hardware check picked. On the CPU engine, click **Install** (a partial download resumes). On a Strata or Halogen machine the card shows the host command to run, with a Copy button. Once the model is ready, **Set as chat default** makes it the default for new Open WebUI chats.
+1. **Pick your model.** Open the homepage's **Settings** page. If you already have a model, import it there. If not, the model card at the top tells you which engine the hardware check picked for the starter model. On the CPU engine, click **Install** (if the download gets cut off, it picks up where it left off). On a Strata or Halogen machine, the card gives you the host command to run, with a Copy button. Once the model is ready, **Set as chat default** makes it the default for new Open WebUI chats.
 2. **Install some knowledge.** From the homepage, click **Library of Alexandria**. Browse the Knowledge / Wikipedia / Maps tabs. Click Install on anything that looks useful. The download bar fills, the affected service auto-restarts, and the new content shows up in the corresponding door. Sites Kiwix has no ZIM for, such as ComfyUI's docs, are under **Built from websites**: **Build** crawls the site on your machine and installs the result, and **Rebuild** crawls it again later for updates (see [TECHNICAL.md](TECHNICAL.md#building-a-zim-from-a-website) to add your own). Every installed item has a **Download** button, and **Back up and restore** at the bottom of the page lists all the files with their sizes and imports them again on a new install, so a fresh Krull does not have to download everything twice (see [TECHNICAL.md](TECHNICAL.md#backing-up-and-restoring-the-library)).
 3. **Check your settings.** Below the model card on the Settings page, every environment variable is editable inline. Click Save; click "Restart affected services" if needed.
 
 ### The model
 
-Krull runs one model: **Qwen4-35B-A3B** (Apache 2.0). It has 35B parameters in total but uses only about 3B for each token, so it runs far faster than its size suggests. Every Claude alias (sonnet, opus, haiku) and Open WebUI's chat point at it.
+Krull runs whatever model you choose. Import a GGUF or a Halogen `.hgn` on the Settings page and it becomes the model behind every Claude alias (sonnet, opus, haiku) and Open WebUI's chat. Until you import one, Krull uses its starter model, **Qwen4-35B-A3B** (Apache 2.0). It has 35B parameters in total but only uses about 3B for each token, which is why it runs a lot faster than its size would make you think. The tables below are for the starter model.
 
-There is no engine to choose. `scripts/detect-backend.sh` reads your hardware whenever you run `./krull start`, `./krull update` or `./krull install-model`, and writes its pick to `.env`:
+You don't have to pick the engine. `scripts/detect-backend.sh` reads your hardware whenever you run `./krull start`, `./krull update` or `./krull install-model`, and writes its pick to `.env`:
 
 | Your hardware | Engine | What it downloads | Context |
 |---|---|---|---|

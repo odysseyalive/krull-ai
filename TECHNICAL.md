@@ -93,7 +93,7 @@ Individual scripts in `scripts/` still work directly if needed. The Library of A
 
 ## Installing the model
 
-Krull ships one model, **Qwen4-35B-A3B**: 35B parameters in total, about 3B active per token, Apache 2.0. Every Claude alias in `litellm/config.yaml` and Open WebUI's chat connection point at it. There is no model or engine picker.
+Krull runs the model you import on the Settings page (see **Imported models** below). If you haven't imported one, it uses its starter model, **Qwen4-35B-A3B**: 35B parameters in total, about 3B active per token, Apache 2.0. Every Claude alias in `litellm/config.yaml` and Open WebUI's chat connection point at whichever model is active. You won't find an engine picker.
 
 ### How the engine is picked
 

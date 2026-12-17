@@ -12,7 +12,7 @@ usage() {
     echo "  engine stop|start|status Stop or start only the model engine, freeing its memory"
     echo "  setup                    Provision filters, install krull-claude and krull-opencode (run once)"
     echo "  update                   Pull latest images and recreate containers"
-    echo "  install-model            Install Qwen4 for this machine's engine (Strata or llama.cpp)"
+    echo "  install-model            Install the starter model (Qwen4) if you haven't imported one"
     echo "  pull-model <model ...>   Pull Ollama models with tuned parameters (deprecated)"
     echo "  download-wikipedia <pkg> Download Wikipedia ZIM files (mini|nopic|medicine|full)"
     echo "  download-knowledge <pkg> Download dev docs, Stack Exchange, and more"
