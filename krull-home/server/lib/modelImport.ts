@@ -1405,6 +1405,7 @@ export function llamaCommand(old: string[], kv: Record<string, string>): string[
   const cmd = ["-m", `/models/${kv.KRULL_MODEL_FILE}`];
   if (kv.KRULL_MMPROJ_FILE) cmd.push("--mmproj", `/models/${kv.KRULL_MMPROJ_FILE}`);
   if (kv.KRULL_LORA_FILE) cmd.push("--lora", `/models/${kv.KRULL_LORA_FILE}`);
+  if (kv.KRULL_REASONING_EFFORT) cmd.push("--reasoning-effort", kv.KRULL_REASONING_EFFORT);
   if (kv.KRULL_DRAFT_FILE) cmd.push("--model-draft", `/models/${kv.KRULL_DRAFT_FILE}`, "--spec-type", kv.KRULL_DRAFT_TYPE);
   if (kv.KRULL_DRAFT_N_MAX) cmd.push("--spec-draft-n-max", kv.KRULL_DRAFT_N_MAX);
   cmd.push("-c", kv.KRULL_CONTEXT);

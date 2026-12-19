@@ -76,6 +76,7 @@ services:
       -m /models/${KRULL_MODEL_FILE:-${KRULL_MODEL:-qwen4-35b-a3b}/Qwen4-35B-A3B-${KRULL_MODEL_VARIANT:-UD-IQ3_XXS}-00001-of-00002.gguf}
       ${KRULL_MMPROJ_FILE:+--mmproj /models/$KRULL_MMPROJ_FILE}
       ${KRULL_LORA_FILE:+--lora /models/$KRULL_LORA_FILE}
+      ${KRULL_REASONING_EFFORT:+--reasoning-effort $KRULL_REASONING_EFFORT}
       -c ${KRULL_CONTEXT:-65536}
       --host 0.0.0.0 --port 8090
       ${KRULL_LLM_FLAGS:--ngl 0 -t 4 --jinja -lm mmap -lzm on --reasoning-format deepseek -np 1 -ub 2048 --cache-ram 4096}
@@ -133,6 +134,7 @@ services:
       -m /models/${KRULL_MODEL_FILE:-none}
       ${KRULL_MMPROJ_FILE:+--mmproj /models/$KRULL_MMPROJ_FILE}
       ${KRULL_LORA_FILE:+--lora /models/$KRULL_LORA_FILE}
+      ${KRULL_REASONING_EFFORT:+--reasoning-effort $KRULL_REASONING_EFFORT}
       ${KRULL_DRAFT_FILE:+--model-draft /models/$KRULL_DRAFT_FILE --spec-type $KRULL_DRAFT_TYPE}
       ${KRULL_DRAFT_N_MAX:+--spec-draft-n-max $KRULL_DRAFT_N_MAX}
       -c ${KRULL_CONTEXT:-65536}

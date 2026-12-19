@@ -51,7 +51,7 @@
 #           uses, when the model folder has its add-on file.
 # A missing or invalid manifest is a warning and the pick above. This script
 # never writes KRULL_ACTIVE_MODEL; it removes KRULL_MODEL_FILE (and
-# KRULL_MMPROJ_FILE, KRULL_DRAFT_*, KRULL_LORA_FILE, KRULL_LLM_HOST, KRULL_CRUCIBLE_*) when neither an imported
+# KRULL_MMPROJ_FILE, KRULL_DRAFT_*, KRULL_LORA_FILE, KRULL_REASONING_EFFORT, KRULL_LLM_HOST, KRULL_CRUCIBLE_*) when neither an imported
 # model nor the shipped Halogen pack is in use. KRULL_HALOGEN_DIR names the one data/models folder
 # krull-halogen mounts (the imported model's, or the shipped pack's).
 #
@@ -279,6 +279,7 @@ DRAFT_FILE=""
 DRAFT_TYPE=""
 DRAFT_N_MAX=""
 LORA_FILE=""
+REASONING_EFFORT=""
 HALOGEN_DIR=""
 # MODEL: the model id Krull asks the engine for. CRUCIBLE_*: the folder
 # krull-crucible mounts, its uncensored add-on and its user (crucible only).
@@ -461,7 +462,7 @@ vulkan_gpu() {
 
 # gguf_plan <gpu_mib> <ram_gib> <dir> <main> <mmproj|-> <draft|-> <lora|->:
 # reads the GGUF headers (plan in scripts/lib/model_files.py) and prints
-# "<gpu_context> <cpu_context> <need_mib> <draft_type> <lora> <cpu_need_mib>".
+# "<gpu_context> <cpu_context> <need_mib> <draft_type> <lora> <cpu_need_mib> <thinking_levels>".
 # gpu_context is the longest context (the model's own limit, else in steps of
 # 8K, from 1M down to 32K) whose weights, cache and working memory fit
 # gpu_mib, or 0 when none does; need_mib is what that context (or 32K) takes.
@@ -470,6 +471,8 @@ vulkan_gpu() {
 # draft_type is llama.cpp's --spec-type for the draft, - without one, or the
 # reason it is left out: unreadable, or nofit (the model fits only without it).
 # lora is ok, - without one, or misfit, with the reason on a second line.
+# thinking_levels are the reasoning_effort levels its chat template lists, any
+# when it takes one without listing them, - when it has none.
 # Cache per token, from llama.cpp's llama-kv-cache.cpp: fp16 keys and values
 # of each full-attention layer; sliding-window layers keep only their window,
 # recurrent layers nothing that grows. A layer of unknown kind counts in full.
@@ -505,11 +508,11 @@ if [ -n "$ACTIVE_MODEL" ]; then
             # KRULL_MODEL_VARIANT keeps naming the shipped GGUF, which
             # ./krull install-model and the Settings page read.
             BACKEND=llamacpp; VARIANT="$KRULL_GGUF_VARIANT"; CONTEXT=65536
-            LORA_STATE=""; CPU_NEED=0
+            LORA_STATE=""; CPU_NEED=0; LEVELS=-
             MODEL_FILE="$ACTIVE_MODEL/$MAIN"
             HALOGEN_DIR=""
             [ "$MMPROJ" = - ] || MMPROJ_FILE="$ACTIVE_MODEL/$MMPROJ"
-            [ "$PLAN_STATUS" -ne 0 ] || read -r _ _ _ _ LORA_STATE CPU_NEED <<< "$PLAN"
+            [ "$PLAN_STATUS" -ne 0 ] || read -r _ _ _ _ LORA_STATE CPU_NEED LEVELS <<< "$PLAN"
             if [ "$(uname -s)" = "Darwin" ]; then
                 :  # Docker on macOS has no GPU: the CPU at 64K
             elif [ "$PLAN_STATUS" -ne 0 ]; then
@@ -546,6 +549,21 @@ if [ -n "$ACTIVE_MODEL" ]; then
             # use 3 tokens of it. 6 was the best of the published runs, and
             # took one 30B from 13 to 18-31 tokens/s here (3 was not measured).
             [ "$DRAFT_TYPE" != draft-dflash ] || DRAFT_N_MAX=6
+            # How hard a model with thinking levels thinks when a request does not
+            # say. Left alone, a template may take its highest.
+            THINKING="$(krull_env_get "$ENV_FILE" KRULL_THINKING_LEVEL)"
+            # Not every model has medium (Qwen4 does not): those keep their default.
+            [ -n "$THINKING" ] || case ",$LEVELS," in ,any,|*,medium,*) THINKING=medium ;; *) THINKING=default ;; esac
+            if [ "$LEVELS" != - ] && [ "$THINKING" != default ]; then
+                case "$THINKING" in
+                    minimal|low|medium|high|xhigh|max)
+                        case ",$LEVELS," in
+                            ,any,|*",$THINKING,"*) REASONING_EFFORT="$THINKING"; note "thinking level $THINKING (KRULL_THINKING_LEVEL)" ;;
+                            *) why "this model has no thinking level $THINKING (it has ${LEVELS//,/, }); using its own default" ;;
+                        esac ;;
+                    *) why "KRULL_THINKING_LEVEL is not a thinking level; using the model's own default" ;;
+                esac
+            fi
             if [ "$BACKEND" != vulkan ] && [ "$DRAFT" != - ]; then
                 why "draft model $DRAFT is used on the GPU only"
             fi
@@ -647,6 +665,8 @@ if [ -n "$DRAFT_FILE" ]; then echo "KRULL_DRAFT_FILE=$DRAFT_FILE"; echo "KRULL_D
 if [ -n "$DRAFT_N_MAX" ]; then echo "KRULL_DRAFT_N_MAX=$DRAFT_N_MAX"; fi
 # KRULL_LORA_FILE: the LoRA add-on of the version in use (llama.cpp --lora).
 if [ -n "$LORA_FILE" ]; then echo "KRULL_LORA_FILE=$LORA_FILE"; fi
+# KRULL_REASONING_EFFORT: the thinking level of requests that name none (llama.cpp --reasoning-effort).
+if [ -n "$REASONING_EFFORT" ]; then echo "KRULL_REASONING_EFFORT=$REASONING_EFFORT"; fi
 # KRULL_LLM_HOST: the container llm-relay forwards to (krull-llm without it).
 LLM_HOST=""
 if [ "$BACKEND" = vulkan ]; then LLM_HOST=krull-llm-vulkan; echo "KRULL_LLM_HOST=$LLM_HOST"; fi
@@ -714,6 +734,11 @@ if [ "$WRITE" -eq 1 ]; then
         krull_env_set "$ENV_FILE" KRULL_LORA_FILE "$LORA_FILE"
     else
         krull_env_unset "$ENV_FILE" KRULL_LORA_FILE
+    fi
+    if [ -n "$REASONING_EFFORT" ]; then
+        krull_env_set "$ENV_FILE" KRULL_REASONING_EFFORT "$REASONING_EFFORT"
+    else
+        krull_env_unset "$ENV_FILE" KRULL_REASONING_EFFORT
     fi
     if [ -n "$LLM_HOST" ]; then
         krull_env_set "$ENV_FILE" KRULL_LLM_HOST "$LLM_HOST"

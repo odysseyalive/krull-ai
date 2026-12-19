@@ -125,6 +125,24 @@ export const ENV_SCHEMA: EnvField[] = [
     readOnly: true,
   },
   {
+    key: "KRULL_THINKING_LEVEL",
+    label: "Thinking level",
+    description:
+      "How hard an imported GGUF with thinking levels thinks when a request does not say: low, medium, high, or another level the model has; default leaves it to the model. Empty means medium, where the model has it. Higher is slower. Applies on the next ./krull start.",
+    kind: "text",
+    group: "Engine",
+    affects: [],
+  },
+  {
+    key: "KRULL_REASONING_EFFORT",
+    label: "Thinking level in use",
+    description: `The thinking level llama.cpp starts with, when the model has levels. ${DETECTED}`,
+    kind: "text",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
     key: "KRULL_GGUF_CPU",
     label: "Imported GGUFs on the CPU",
     description:

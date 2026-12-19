@@ -173,7 +173,7 @@ def value(v):
     kind = value(v[0])[0]
     return 9, struct.pack("<IQ", kind, len(v)) + b"".join(value(x)[1] for x in v)
 kv = {"general.architecture": arch, "tokenizer.ggml.tokens": ["<s>", "a", "b"]}
-kv.update((arch + "." + k, json.loads(v)) for k, v in (p.split("=", 1) for p in pairs))
+kv.update((k if k.startswith("tokenizer.") else arch + "." + k, json.loads(v)) for k, v in (p.split("=", 1) for p in pairs))
 with open(path, "wb") as f:
     f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, len(kv)))
     for k, v in kv.items():
@@ -379,6 +379,24 @@ for bad in '"x"' '{"a": 1}' '[1, null, {"uncensored": true}, {"path": "../x", "u
     rm -rf "$M/models/m"; loras "$bad"; detect; on_cpu m; lacks KRULL_LORA_FILE
 done
 rm -rf "$M/models/m"; llama8b m; detect; on_cpu m; lacks KRULL_LORA_FILE; ok
+
+new_case "Thinking level: medium unless set, only when the model's template takes it"
+strix 121 4 kfd; render 0000:c5:00.0; apu 0000:c5:00.0 113
+levels() {  # levels <template>
+    import_model m gguf model.gguf
+    gguf m model.gguf 4.6 llama context_length=131072 block_count=32 embedding_length=4096 attention.head_count=32 \
+        attention.head_count_kv=8 tokenizer.chat_template="\"$1\""
+    detect
+}
+levels "{{ messages }}"; on_vulkan m; lacks KRULL_REASONING_EFFORT
+levels "{% set m = {'low': 8, 'medium': 32, 'xhigh': 512} %}{{ reasoning_effort }}"; has KRULL_REASONING_EFFORT=medium
+levels "{% if reasoning_effort in ['low', 'high', 'xhigh'] %}"; lacks KRULL_REASONING_EFFORT; lacks "no thinking level"
+levels "{% set m = {'low': 8, 'medium': 32, 'xhigh': 512} %}{{ reasoning_effort }}"
+echo KRULL_THINKING_LEVEL=high >> "$M/env"; detect; lacks KRULL_REASONING_EFFORT; says "no thinking level high (it has low, medium, xhigh)"
+levels "{{ reasoning_effort | default('medium') }}"; has KRULL_REASONING_EFFORT=high
+printf 'KRULL_GGUF_CPU=1\n' >> "$M/env"; detect --write; OUT="$(cat "$M/env")"; has KRULL_REASONING_EFFORT=high
+echo KRULL_THINKING_LEVEL=default >> "$M/env"; detect --write; OUT="$(cat "$M/env")"; lacks KRULL_REASONING_EFFORT
+echo 'KRULL_THINKING_LEVEL=$(id)' >> "$M/env"; detect; lacks KRULL_REASONING_EFFORT=; says "is not a thinking level"; ok
 
 new_case "--write sets the add-on and the draft's block size, and removes both again"
 strix 121 4 kfd; render 0000:c5:00.0; apu 0000:c5:00.0 113; loras "$TWO"
