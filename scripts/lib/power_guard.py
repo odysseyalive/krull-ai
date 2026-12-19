@@ -3,8 +3,8 @@
     python3 -I power_guard.py start PID     (PID: the job's script)
 
 start puts z13ctl on profile "krull-job" (firmware mode balanced, 45 W, fans
-100%), waits until the fans are up, then leaves a watcher behind and returns.
-The watcher logs once a second, lowers the power when the GPU gets hot, stops
+following the temperature), waits until they run steadily, then leaves a
+watcher behind and returns. The watcher logs once a second, lowers the power when the GPU gets hot, stops
 the job when that is not enough, and puts the earlier profile back when PID
 and every container labelled krull.guard=PID have ended. Exit 1: the
 protection could not be switched on, so the job must not start.
@@ -21,13 +21,24 @@ BASE = "balanced"
 WATTS, LOW_WATTS = 45, 32
 HOT_C, COOL_C = 78, 68        # GPU: lower the power, raise it again
 STOP_GPU_C, STOP_CPU_C = 86, 95   # one busy core alone reads 85 C at 30 W
-MIN_RPM = 8000                # full speed is 8700-8800; another GZ302EA cut out at 6200-6500
-SPINUP_S = 45
+# Fan speed follows the chip: quiet while cool, full from 75 C.
+FAN_CURVE = ((40, 35), (45, 40), (50, 50), (55, 60), (60, 70), (65, 80), (70, 90), (75, 100))
+FULL_C = FAN_CURVE[-1][0] + 3     # past this the fans must really be at full speed
+IDLE_RPM, FULL_RPM = 2000, 8000   # least speed while cool, and while hot (full is 8700-8800)
+MAX_RPM = 10000               # the sensor read 13400, then 0, when the fans restarted
+STEADY_S, SPINUP_S = 10, 45
 COMFY = "http://127.0.0.1:8188"
 
 
 class GuardError(RuntimeError):
     pass
+
+
+def fans_ok(s):
+    """Both fans turning, at a speed that is possible and enough for the temperature.
+    The GPU's: one busy core alone reads 85 C at once, and the fans, which follow
+    the processor's sensor, climb only about 200 rpm a second."""
+    return (FULL_RPM if s["gpu_c"] >= FULL_C else IDLE_RPM) <= s["rpm"] <= MAX_RPM
 
 
 def say(msg):
@@ -74,7 +85,7 @@ class Laptop:
             self.z13("profile", "--create", PROFILE)
         self.set_profile(BASE)
         self.z13("tdp", "--set", str(watts), "--profile", PROFILE)
-        self.z13("fancurve", "--set", ",".join(f"{t}:100%" for t in (30, 40, 45, 50, 55, 60, 70, 80)),
+        self.z13("fancurve", "--set", ",".join(f"{t}:{p}%" for t, p in FAN_CURVE),
                  "--profile", PROFILE)
         self.set_profile(PROFILE)
 
@@ -157,14 +168,16 @@ class Guard:
         try:
             self.remember()
             self.lap.prepare(WATTS)
-            say(f"fans to 100%, {WATTS} W limit; waiting for the fans (about 30 s)")
+            say(f"fans follow the temperature, {WATTS} W limit; waiting for steady fans (about {STEADY_S} s)")
+            steady = 0
             for _ in range(SPINUP_S):
                 s = self.lap.read()
-                if self.lap.held() and s["rpm"] >= MIN_RPM:
+                steady = steady + 1 if self.lap.held() and fans_ok(s) else 0
+                if steady >= STEADY_S:
                     break
                 self.sleep(1)
             else:
-                raise GuardError(f"the fans did not reach {MIN_RPM} rpm (now {s['rpm']})")
+                raise GuardError(f"the fans did not hold a steady speed (now {s['rpm']} rpm)")
         except BaseException:
             self.restore()
             raise
@@ -234,7 +247,7 @@ class Guard:
         elif self.hot and s["gpu_c"] <= COOL_C:
             self.hot = False
             self.lap.set_watts(WATTS)
-        self.slow_fan = self.slow_fan + 1 if s["rpm"] < MIN_RPM else 0
+        self.slow_fan = 0 if fans_ok(s) else self.slow_fan + 1
         self.over_cap = self.over_cap + 1 if s["watts"] > WATTS + 12 else 0
         self.lost = 0 if self.lap.held() else self.lost + 1     # z13ctl's daemon restores a reset curve in ~2 s
         if self.lost >= 3:
@@ -246,7 +259,7 @@ class Guard:
             self.lost, self.slow_fan = 0, -25      # the fans need a moment to come back up
             say("the power mode was changed; protection taken back")
         elif self.slow_fan >= 15:
-            self.stop(f"the fans dropped to {s['rpm']} rpm")
+            self.stop(f"the fans read {s['rpm']} rpm with the GPU at {s['gpu_c']:.0f} C")
         elif self.over_cap >= 25:
             self.stop(f"the power limit did not hold ({s['watts']:.0f} W)")
 
