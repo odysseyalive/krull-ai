@@ -1,7 +1,7 @@
 /**
  * Checks krull-home/server/lib/modelImport.ts on GGUFs and on Mistral 5 Nano
- * (Crucible): which file becomes the model, which the draft, what is refused,
- * and what a switch changes. Imports into a temp folder; no network, no Docker. Run, with
+ * (Crucible): which file becomes the model, which the draft, what is refused.
+ * Imports into a temp folder; no network, no Docker. Run, with
  * krull-home's packages installed:
  *
  *     cd krull-home && npx tsx ../tools/test_model_import.mts
@@ -206,18 +206,6 @@ await check("LoRAs beside a Halogen pack or Mistral 5 Nano are left out; more th
   assert.match(g.notes.join(" "), /rename it.*more than one folder down/);
 });
 
-await check("switching models replaces the vision and draft files and keeps the tuning flags", () => {
-  const tail = ["--host", "0.0.0.0", "--port", "8090", "-ngl", "auto", "--spec-type", "ngram-mod", "-ub", "1024"];
-  const old = ["-m", "/models/a/a.gguf", "--mmproj", "/models/a/mmproj.gguf", "--model-draft", "/models/a/d.gguf", "--spec-type", "draft-dflash", "-c", "65536", ...tail];
-  const plain = lib.llamaCommand(old, { KRULL_MODEL_FILE: "b/b.gguf", KRULL_CONTEXT: "32768" });
-  assert.deepEqual(plain, ["-m", "/models/b/b.gguf", "-c", "32768", ...tail]);
-  const back = lib.llamaCommand(plain, { KRULL_MODEL_FILE: "a/a.gguf", KRULL_CONTEXT: "65536", KRULL_MMPROJ_FILE: "a/mmproj.gguf", KRULL_DRAFT_FILE: "a/d.gguf", KRULL_DRAFT_TYPE: "draft-dflash" });
-  assert.deepEqual(back, old);
-  const lora = lib.llamaCommand(old, { KRULL_MODEL_FILE: "b/b.gguf", KRULL_CONTEXT: "1", KRULL_LORA_FILE: "b/x.gguf", KRULL_DRAFT_FILE: "b/d.gguf", KRULL_DRAFT_TYPE: "draft-dflash", KRULL_DRAFT_N_MAX: "6", KRULL_REASONING_EFFORT: "medium" });
-  assert.deepEqual(lora, ["-m", "/models/b/b.gguf", "--lora", "/models/b/x.gguf", "--reasoning-effort", "medium", "--model-draft", "/models/b/d.gguf", "--spec-type", "draft-dflash", "--spec-draft-n-max", "6", "-c", "1", ...tail]);
-  assert.deepEqual(lib.llamaCommand(lora, { KRULL_MODEL_FILE: "b/b.gguf", KRULL_CONTEXT: "1" }), ["-m", "/models/b/b.gguf", "-c", "1", ...tail]);
-});
-
 const PARTS = { "consolidated-00001-of-00002.safetensors": 90, "consolidated-00002-of-00002.safetensors": 10 };
 const NANO = { ...PARTS, "consolidated.safetensors.index.json": 5, "params.json": 5, "tekken.json": 5 };
 const ABLATE = "ablation/abliteration_edit.safetensors";
@@ -245,55 +233,36 @@ await check("another Mistral model in the same file layout is refused by its par
   assert.match(s.error ?? "", /not Mistral 5 Nano/);
 });
 const envFile = path.join(repo, ".env");
-const env = () => fs.readFileSync(envFile, "utf8");
 await check("both versions can be chosen, normal unless asked", async () => {
   const s = await importAll("nano", nanoFiles({ dim: 3072, n_layers: 72, moe: { num_experts: 512 } }));
   assert.equal(s.state, "done", s.error ?? "");
-  // A stand-in for the hardware check: the real one is tested by tools/test_detect_backend.sh.
-  const detect = (file: string, note: string) =>
-    fs.writeFileSync(path.join(repo, "scripts/detect-backend.sh"), `echo KRULL_BACKEND=crucible; echo KRULL_MODEL_FILE=${file}; echo "# ${note}" >&2\n`);
-  detect("nano/consolidated.safetensors.index.json", "");
-  // Crucible already in use, so no container is touched.
-  fs.writeFileSync(envFile, "KRULL_BACKEND=crucible\n");
+  // A switch itself is scripts/switch-engine.sh's (tools/test_switch_engine.sh); here, what the page offers.
   const listed = async () => (await lib.listImported()).models.find((m) => m.name === "nano")!;
+  fs.writeFileSync(envFile, "KRULL_BACKEND=crucible\nKRULL_ACTIVE_MODEL=nano\nKRULL_UNCENSORED=0\n");
   assert.deepEqual((await listed()).uncensored, { available: true, active: false });
-
-  const normal = await lib.useImported("nano");
-  assert.match(normal.message, /the normal version.*\.\/krull start/);
-  assert.match(env(), /^KRULL_ACTIVE_MODEL=nano$/m);
-  assert.match(env(), /^KRULL_UNCENSORED=0$/m);
-
-  const un = await lib.useImported("nano", true);
-  assert.match(un.message, /the uncensored version.*\.\/krull start/);
-  assert.match(env(), /^KRULL_UNCENSORED=1$/m);
+  fs.writeFileSync(envFile, "KRULL_BACKEND=crucible\nKRULL_ACTIVE_MODEL=nano\nKRULL_UNCENSORED=1\n");
   assert.deepEqual((await listed()).uncensored, { available: true, active: true });
-
-  detect("", "imported model nano needs 80 GiB of unified memory on Crucible and this machine has 62; using the engine picked above");
-  assert.match((await lib.useImported("nano")).message, /did not pick it: .*needs 80 GiB/);
   await assert.rejects(lib.useImported("with-draft", true), /no uncensored version/);
 });
 await check("a GGUF's versions: normal, uncensored, or one other add-on, never two", async () => {
   const listed = async (n = "whole") => (await lib.listImported()).models.find((m) => m.name === n)!;
-  // The stand-in answers as the real check would; the engine in .env is another one, so no container is touched.
-  fs.writeFileSync(path.join(repo, "scripts/detect-backend.sh"), `. "${envFile}"; echo KRULL_BACKEND=vulkan; echo KRULL_MODEL_FILE=whole/big.gguf
-if [ "$KRULL_UNCENSORED" = 1 ]; then echo KRULL_LORA_FILE=whole/more/uncensored-b.gguf; elif [ -n "$KRULL_ADDON" ]; then echo KRULL_LORA_FILE=whole/$KRULL_ADDON; fi\n`);
-  fs.writeFileSync(envFile, "KRULL_BACKEND=\n");
+  const use = (more: string) => fs.writeFileSync(envFile, `KRULL_BACKEND=vulkan\nKRULL_ACTIVE_MODEL=whole\n${more}\n`);
+  use("KRULL_UNCENSORED=0");
   assert.deepEqual((await listed()).uncensored, { available: true, active: false });
   assert.deepEqual((await listed()).addons, [{ path: "more/a.gguf", name: "a", active: false }]);
-  await lib.useImported("whole", true);
-  assert.match(env(), /^KRULL_UNCENSORED=1$/m);
+  use("KRULL_UNCENSORED=1");
   assert.deepEqual((await listed()).uncensored, { available: true, active: true });
-  await lib.useImported("whole", false, "more/a.gguf");
-  assert.match(env(), /^KRULL_UNCENSORED=0$/m);
-  assert.match(env(), /^KRULL_ADDON=more\/a\.gguf$/m);
+  use("KRULL_UNCENSORED=0\nKRULL_ADDON=more/a.gguf");
   assert.equal((await listed()).addons![0].active, true);
   assert.equal((await listed()).uncensored!.active, false);
-  await lib.useImported("whole");
-  assert.match(env(), /^KRULL_ADDON=$/m);
   for (const bad of ["nosuch.gguf", "../whole/more/a.gguf", "$(id)"]) await assert.rejects(lib.useImported("whole", false, bad), /no such add-on/);
   // An old manifest has no versions and no new fields.
   const old = await listed("with-draft");
   assert.deepEqual([old.uncensored, old.addons], [undefined, undefined]);
+});
+await check("the starter model is offered only while an import is active and it is whole on the disk", async () => {
+  fs.writeFileSync(envFile, "KRULL_ACTIVE_MODEL=whole\n");
+  assert.equal((await lib.listImported()).starter, false);
 });
 await check("Crucible only where a Strix Halo is, with the reason elsewhere", () => {
   const here = { backend: "strata", strixHalo: false, activeModel: null, uncensored: false } as const;

@@ -28,7 +28,7 @@
 import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { getContainerState, restartContainer } from "./docker.js";
+import { startSwitch } from "./engineSwitch.js";
 import { type Job, pushEvent } from "./jobs.js";
 import { readEnvFile, getValue } from "./envFile.js";
 import { type EngineConfig, ggufShards, shardBytesOnDisk } from "./models.js";
@@ -36,7 +36,6 @@ import { type Owner, OwnerError, dropTo, handOver, repoOwner, runNodeAsOwner } f
 
 const REPO = process.env.KRULL_REPO ?? "/workspace";
 const WEBUI_URL = process.env.WEBUI_INTERNAL_URL ?? "http://krull-webui:8080";
-const LLM_CONTAINER = "krull-llm";
 
 /**
  * The throwaway .env, made and removed by the repo owner, never by root:
@@ -241,26 +240,15 @@ async function runModelInstall(job: Job, engine: EngineConfig): Promise<void> {
     }
     await progress("Model files complete");
 
-    // Start the engine the way the library restarts kiwix after a ZIM
-    // lands. krull-llm only exists once ./krull start has run with the
-    // cpu compose profile; otherwise that is the next step.
-    if ((await getContainerState(LLM_CONTAINER)) === "missing") {
-      pushEvent(job, {
-        phase: "done",
-        message: "Installed. Run ./krull start to start the engine.",
-        timestamp: Date.now(),
-      });
-      return;
-    }
     pushEvent(job, {
       phase: "restarting",
-      message: `Starting ${LLM_CONTAINER}`,
+      message: "Starting the engine",
       timestamp: Date.now(),
     });
     try {
-      await restartContainer(LLM_CONTAINER);
+      await startSwitch([]);
     } catch (err) {
-      fail(`Installed, but ${LLM_CONTAINER} did not start: ${(err as Error).message}`);
+      fail(`Installed, but the engine did not start: ${(err as Error).message}`);
       return;
     }
     pushEvent(job, {

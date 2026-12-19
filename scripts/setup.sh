@@ -5,9 +5,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 FUNCTIONS_DIR="$PROJECT_DIR/functions"
 
+# --chat-only: just point Open WebUI at the engine in .env (its connection,
+# window and default model). scripts/switch-engine.sh runs it after a switch;
+# the filters, the launchers and the rest do not depend on the engine.
+CHAT_ONLY=false
+[ "${1:-}" != --chat-only ] || CHAT_ONLY=true
+
 # API calls go through the container directly to avoid SPA routing issues
 WEBUI_CONTAINER="krull-webui"
 WEBUI_INTERNAL="http://localhost:8080"
+ENV_FILE="$PROJECT_DIR/.env"
 
 echo "Krull AI — Setup"
 echo ""
@@ -23,7 +30,7 @@ PW_DIR="$(dirname "$PROJECT_DIR")/e2e-proof-mcp"
 # shellcheck source=lib/e2e-proof-mcp.sh
 source "$SCRIPT_DIR/lib/e2e-proof-mcp.sh"
 echo ""
-ensure_e2e_proof_mcp "$PROJECT_DIR"
+$CHAT_ONLY || ensure_e2e_proof_mcp "$PROJECT_DIR"
 
 # --- Check container is running ---
 if ! docker inspect --format='{{.State.Status}}' "$WEBUI_CONTAINER" 2>/dev/null | grep -q "running"; then
@@ -107,6 +114,7 @@ webui_api() {
     fi
 }
 
+if ! $CHAT_ONLY; then  # up to "Point Open WebUI's saved connections"
 # --- Install Functions ---
 install_function() {
     local id="$1"
@@ -347,7 +355,6 @@ fi
 echo ""
 echo "Configuring LiteLLM → Open WebUI API key..."
 
-ENV_FILE="$PROJECT_DIR/.env"
 touch "$ENV_FILE"
 
 EXISTING_KEY=$(grep -E '^KRULL_WEBUI_API_KEY=' "$ENV_FILE" | head -n1 | cut -d= -f2-)
@@ -381,6 +388,8 @@ else
         echo "    KRULL_WEBUI_API_KEY=<key> to .env and run ./krull start."
     fi
 fi
+
+fi  # not --chat-only
 
 # --- Point Open WebUI's saved connections at the inference engine ---
 # Open WebUI copies OPENAI_API_BASE_URL and ENABLE_OLLAMA_API from compose
@@ -596,6 +605,7 @@ else
     fi
 fi
 
+if ! $CHAT_ONLY; then  # up to the sentinel
 # --- Install krull-claude and krull-opencode to ~/.local/bin ---
 echo ""
 echo "Installing krull-claude and krull-opencode CLIs..."
@@ -682,11 +692,14 @@ fi
 # Headed CAPTCHA solving is off by default; docker-compose.yml's web-broker
 # comment shows the Wayland mount that enables it.
 
+fi  # not --chat-only
+
 # --- Sentinel: mark setup complete so start.sh won't re-run it on every boot ---
 # It records the engine Open WebUI was pointed at, its window and the model id; start.sh
 # re-runs setup when .env no longer matches one of them (an engine switch), because Open WebUI keeps its saved connection over the env var.
 mkdir -p "$PROJECT_DIR/data"
 { date -Iseconds; echo "UPSTREAM_URL=$ENGINE_URL"; echo "KRULL_CONTEXT=$(krull_env_get "$ENV_FILE" KRULL_CONTEXT)"; echo "KRULL_MODEL=$MODEL_NOW"; } > "$PROJECT_DIR/data/.setup-complete"
+$CHAT_ONLY && exit 0
 
 echo ""
 echo "============================================"

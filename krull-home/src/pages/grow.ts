@@ -64,6 +64,10 @@ window.addEventListener("krull:engine", (e) => {
   onEngine?.();
 });
 
+/** Told when a model switch has ended, or a model was installed. */
+let onModels: (() => void) | null = null;
+window.addEventListener("krull:models-changed", () => onModels?.());
+
 /** Which panel each loop step scrolls to. */
 const STEP_PANEL: Record<number, string> = {
   1: "grow-ask",
@@ -704,14 +708,13 @@ export async function GrowPage(): Promise<HTMLElement> {
           use.disabled = true;
           use.textContent = "Switching…";
           try {
-            const r = await useImportedModel(m.name);
-            toast(r.message, r.applied ? "success" : "info", 9000);
-            window.dispatchEvent(new CustomEvent("krull:models-changed"));
+            // The top bar's Engine switch follows it and says how it ended.
+            await useImportedModel(m.name);
+            window.dispatchEvent(new CustomEvent("krull:engine-refresh"));
           } catch (err) {
             toast(`Couldn't switch: ${(err as Error).message}`, "error", 8000);
+            await loadVersions();
           }
-          await loadVersions();
-          void loadStorage(false);
         });
         action = use;
       }
@@ -730,7 +733,7 @@ export async function GrowPage(): Promise<HTMLElement> {
     panel.append(wrap);
     if (v.imported.some((m) => m.active)) {
       panel.append(
-        el("p", "grow-empty", "To go back to the shipped model, clear KRULL_ACTIVE_MODEL in .env, then run ./krull start on the host."),
+        el("p", "grow-empty", "To go back to the shipped model, choose it on the Settings page. It is listed there when it is on this machine."),
       );
     }
     panel.append(scores.el);
@@ -1278,6 +1281,11 @@ export async function GrowPage(): Promise<HTMLElement> {
     scores.setEngine(engineState);
     star.setEngine(engineState);
     updateLoop();
+  };
+  onModels = () => {
+    if (!root.isConnected) return;
+    void loadVersions();
+    void loadStorage(false);
   };
 
   /* ---------- Save and restore (an export zip of data/grow) ---------- */

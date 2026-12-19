@@ -53,9 +53,9 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { IS_ROOT, type Owner, dropTo, repoOwner, OwnerError } from "./repoOwner.js";
-import { DEFAULT_MODEL, HGN_DIR, readEngineConfig } from "./models.js";
+import { DEFAULT_MODEL, HGN_DIR, hgnPackFiles, shardBytesOnDisk, starterShards } from "./models.js";
 import { readEnvFile, getValue } from "./envFile.js";
-import { type EngineContainer, getContainerState, recreateEngine, stopEngine } from "./docker.js";
+import { startSwitch } from "./engineSwitch.js";
 
 const REPO = process.env.KRULL_REPO ?? "/workspace";
 const DATA_DIR = path.join(REPO, "data");
@@ -592,7 +592,7 @@ async function inspect(body: Readable, plan: boolean): Promise<{ asked: { name?:
     for (const p of [path.join(dir, "krull-model.json"), envFile]) await give(p);
     // A header longer than its head would read as damaged here.
     const cut = [found.main, found.draft, found.mmproj].some((p) => p !== undefined && found.facts[p]?.short);
-    const kv = cut ? null : await detectBackend(false, { KRULL_ENV_FILE: envFile, KRULL_MODELS_DIR: tmp, KRULL_PLAN: "1" }).catch(() => null);
+    const kv = cut ? null : await detectBackend({ KRULL_ENV_FILE: envFile, KRULL_MODELS_DIR: tmp, KRULL_PLAN: "1" }).catch(() => null);
     return { asked, found, kv };
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
@@ -607,7 +607,7 @@ async function planned(c: Classified, kv: Record<string, string>, name: string, 
   const found = extras.length ? ` Found: ${extras.join(", ")}.` : "";
   const window = Number(kv.KRULL_CONTEXT).toLocaleString("en-US");
   if (c.engine === "llamacpp" && (await hasNvidia())) {
-    return { runnable: "yes", why: `Runs with llama.cpp. ./krull start decides between the GPU and the CPU, because only the host can ask the NVIDIA driver for its memory.${found}` };
+    return { runnable: "yes", why: `Runs with llama.cpp. Krull asks the NVIDIA driver for its memory when you switch to the model, and then picks the GPU or the CPU.${found}` };
   }
   if (kv.KRULL_MODEL_FILE !== `${name}/${c.main}`) {
     const v = verdict(c.engine, here);
@@ -623,7 +623,7 @@ async function planned(c: Classified, kv: Record<string, string>, name: string, 
 
 /**
  * One node script, run as the repo owner, for every file operation under
- * data/models (and the in-place .env write). argv[1] is the JSON op.
+ * data/models. argv[1] is the JSON op.
  * Exit codes: 0 ok (last stdout line is the JSON result), 3 refused (stderr
  * says why), 4 offset conflict, 5 over the declared size, 6 name taken,
  * 7 checksum or format check failed.
@@ -782,19 +782,7 @@ function remove() {
   return { removed: true };
 }
 
-function envset() {
-  const s = lst(op.file);
-  if (!s || !s.isFile()) fail(3, ".env is missing or not a plain file");
-  const text = fs.readFileSync(op.file, "utf8");
-  const kept = text.split("\\n").filter((l, i, a) => !l.startsWith(op.key + "=") && !(i === a.length - 1 && l === ""));
-  kept.push(op.key + "=" + op.value);
-  const fd = fs.openSync(op.file, C.O_WRONLY | C.O_TRUNC | C.O_NOFOLLOW);
-  fs.writeSync(fd, kept.join("\\n") + "\\n");
-  fs.closeSync(fd);
-  return { ok: true };
-}
-
-const ops = { scan, list, prepare, write, finish, remove, envset };
+const ops = { scan, list, prepare, write, finish, remove };
 if (!ops[op.op]) fail(3, "unknown op");
 const r = ops[op.op]();
 if (r !== undefined) out(r);
@@ -1316,7 +1304,15 @@ function lorasOf(manifest: Record<string, unknown>): Lora[] {
     .map((l) => ({ path: l.path, name: typeof l.name === "string" && l.name ? l.name.slice(0, 80) : l.path, uncensored: l.uncensored === true }));
 }
 
-export async function listImported(): Promise<{ models: ImportedModel[]; here: Here }> {
+/** The starter model is whole on this disk, so a switch can go back to it. */
+async function starterOnDisk(here: Here): Promise<boolean> {
+  const files = here.strixHalo ? hgnPackFiles() : starterShards();
+  const have = await shardBytesOnDisk(files);
+  return files.every((f, i) => have[i] === f.expectedBytes);
+}
+
+/** `starter`: an imported model is active and the starter model is there to go back to. */
+export async function listImported(): Promise<{ models: ImportedModel[]; here: Here; starter: boolean }> {
   const here = await whereAmI();
   const r = await runWorker({ op: "list", models: MODELS_DIR }, { timeoutMs: 30_000 });
   if (r.code !== 0 || !r.result) throw workerError(r, "Reading data/models");
@@ -1348,7 +1344,7 @@ export async function listImported(): Promise<{ models: ImportedModel[]; here: H
     });
   }
   models.sort((a, b) => a.name.localeCompare(b.name));
-  return { models, here };
+  return { models, here, starter: here.activeModel !== null && (await starterOnDisk(here)) };
 }
 
 const DETECT_TIMEOUT_MS = 60_000;
@@ -1357,10 +1353,10 @@ const DETECT_TIMEOUT_MS = 60_000;
  * scripts/detect-backend.sh as the repo owner; returns its KEY=VALUE lines,
  * what it noted ("# ...") under "notes", and its PLAN_NOTE lines under "plan".
  */
-async function detectBackend(write: boolean, extra: Record<string, string> = {}): Promise<Record<string, string>> {
+async function detectBackend(extra: Record<string, string>): Promise<Record<string, string>> {
   const who = await owner();
   return new Promise((resolve, reject) => {
-    const child = spawn("bash", ["scripts/detect-backend.sh", ...(write ? ["--write"] : [])], {
+    const child = spawn("bash", ["scripts/detect-backend.sh"], {
       cwd: REPO,
       env: { PATH: process.env.PATH ?? "", HOME: "/tmp", KRULL_REPO: REPO, ...extra },
       stdio: ["ignore", "pipe", "pipe"],
@@ -1385,152 +1381,24 @@ async function detectBackend(write: boolean, extra: Record<string, string> = {})
   });
 }
 
-/** Each backend an imported model can run on: its container, and its name for messages. */
-const ENGINE: Record<string, { container: EngineContainer; label: string }> = {
-  llamacpp: { container: "krull-llm", label: "llama.cpp on the CPU" },
-  vulkan: { container: "krull-llm-vulkan", label: "llama.cpp on the GPU" },
-  halogen: { container: "krull-halogen", label: "Halogen" },
-  crucible: { container: "krull-crucible", label: "Crucible" },
-};
-
 /**
- * llama-server's command (docker-compose.yml) for another model: its file,
- * context, vision, add-on and draft files in place of the old ones. `kv` is what
- * detect-backend.sh printed. Only the part before --host is Krull's to
- * change; the tuning flags after it may be the user's own.
+ * Make an imported model the one the engine serves. This only checks the
+ * choice; scripts/switch-engine.sh does the rest (engineSwitch.ts), writes
+ * .env only once the hardware check has picked the model, and goes back if the
+ * engine does not start. It reports through switchStatus().
+ *
+ * `uncensored` picks that version (.env KRULL_UNCENSORED): for Mistral 5 Nano
+ * another model id on the same engine, for a GGUF its first uncensoring LoRA
+ * add-on. `addon` picks another add-on by path (KRULL_ADDON), and neither the
+ * normal version.
  */
-export function llamaCommand(old: string[], kv: Record<string, string>): string[] {
-  const host = old.indexOf("--host");
-  if (old.indexOf("-m") < 0 || host < 0) throw new Error("the engine's command has no -m model path");
-  const cmd = ["-m", `/models/${kv.KRULL_MODEL_FILE}`];
-  if (kv.KRULL_MMPROJ_FILE) cmd.push("--mmproj", `/models/${kv.KRULL_MMPROJ_FILE}`);
-  if (kv.KRULL_LORA_FILE) cmd.push("--lora", `/models/${kv.KRULL_LORA_FILE}`);
-  if (kv.KRULL_REASONING_EFFORT) cmd.push("--reasoning-effort", kv.KRULL_REASONING_EFFORT);
-  if (kv.KRULL_DRAFT_FILE) cmd.push("--model-draft", `/models/${kv.KRULL_DRAFT_FILE}`, "--spec-type", kv.KRULL_DRAFT_TYPE);
-  if (kv.KRULL_DRAFT_N_MAX) cmd.push("--spec-draft-n-max", kv.KRULL_DRAFT_N_MAX);
-  cmd.push("-c", kv.KRULL_CONTEXT);
-  return [...cmd, ...old.slice(host)];
-}
-
-/**
- * Make an imported model the one the engine serves:
- *   1. .env KRULL_ACTIVE_MODEL=<name>, written in place as the repo owner.
- *   2. detect-backend.sh, first without --write. The container cannot see
- *      everything the host sees (no nvidia-smi, never macOS), so it writes
- *      only when its pick is one the container can judge: the same engine
- *      as .env, or llama.cpp and Halogen (sysfs and /proc/meminfo, which
- *      the Strix Halo memory threshold reads, are visible). Otherwise the
- *      host decides on ./krull start (Strata runs on the host, so leaving it
- *      always goes there). A GGUF on a machine with an NVIDIA GPU is also the
- *      host's call: only there can the driver be asked for the GPU's memory.
- *   3. Same engine: recreate the engine container with the new model path.
- *      Engine switch: stop the old engine (compose up would leave it
- *      running) and ask for ./krull start, which also repoints chat.
- * Mistral 5 Nano has two versions: `uncensored` picks one, saved as .env
- * KRULL_UNCENSORED. The engine serves both, so only the id that chat and the
- * coding clients ask for changes, which ./krull start does.
- * A GGUF with LoRA add-ons works the same way: `uncensored` takes its first
- * uncensoring add-on, `addon` another one by path (.env KRULL_ADDON), and
- * neither the normal version. llama.cpp loads the add-on with the model.
- */
-export async function useImported(name: string, uncensored = false, addon = ""): Promise<{ applied: boolean; message: string }> {
+export async function useImported(name: string, uncensored = false, addon = ""): Promise<void> {
   checkName(name);
-  const { models, here } = await listImported();
+  const { models } = await listImported();
   const m = models.find((x) => x.name === name);
   if (!m) throw new ImportError(404, `No imported model named "${name}".`);
   if (m.verdict.runnable !== "yes") throw new ImportError(409, m.verdict.why);
   if (uncensored && !m.uncensored?.available) throw new ImportError(409, `"${name}" has no uncensored version in its folder.`);
-  const lora = addon ? m.addons?.find((a) => a.path === addon) : undefined;
-  if (addon && (!lora || uncensored)) throw new ImportError(409, `"${name}" has no such add-on to use.`);
-
-  const env = path.join(REPO, ".env");
-  const save = async (key: string, value: string): Promise<void> => {
-    const set = await runWorker({ op: "envset", file: env, key, value }, { timeoutMs: 30_000 });
-    if (set.code !== 0) throw workerError(set, "Writing .env");
-  };
-  await save("KRULL_ACTIVE_MODEL", name);
-  // Both keys describe the active model, so one left from another model is cleared.
-  if (m.uncensored || here.uncensored) await save("KRULL_UNCENSORED", uncensored ? "1" : "0");
-  if (addon || here.addon) await save("KRULL_ADDON", addon);
-
-  const { backend: before, context: contextBefore } = await readEngineConfig();
-  const dry = await detectBackend(false);
-  const picked = dry.KRULL_BACKEND ?? "";
-  const judgeable = (b: string | null) => b !== null && b in ENGINE;
-  if (
-    (m.engine === "llamacpp" && (await hasNvidia())) ||
-    (picked !== before && !(judgeable(picked) && (judgeable(before) || before === null)))
-  ) {
-    return {
-      applied: false,
-      message: `Saved "${name}" as the active model. This machine's engine is chosen on the host, so run ./krull start there to apply it.`,
-    };
-  }
-  const wrote = await detectBackend(true);
-  const expected = `${name}/${m.main}`;
-  if (wrote.KRULL_MODEL_FILE !== expected && m.engine === "crucible") {
-    const why = wrote.notes.split("\n").find((l) => l.includes(`model ${name} `))?.replace(/^# /, "");
-    return {
-      applied: false,
-      message: `Saved "${name}" as the active model, but the hardware check did not pick it: ${why ?? "run ./krull start on the host to see why"}.`,
-    };
-  }
-  if (wrote.KRULL_MODEL_FILE !== expected) {
-    return {
-      applied: false,
-      message: `Saved "${name}" as the active model, but the hardware check did not pick it up (KRULL_MODEL_FILE is "${wrote.KRULL_MODEL_FILE ?? ""}"). The scripts on this machine may predate model import: run ./krull update, then ./krull start.`,
-    };
-  }
-  const { container, label } = ENGINE[wrote.KRULL_BACKEND];
-  const asked = lora ? ` (with ${lora.name})` : m.uncensored ? ` (${uncensored ? "the uncensored" : "the normal"} version)` : "";
-  // The hardware check reads the add-on again and leaves out one that does not fit.
-  const dropped = m.engine === "llamacpp" && (uncensored || lora) && !wrote.KRULL_LORA_FILE;
-  const reason = wrote.notes.split("\n").find((l) => l.includes("add-on"))?.replace(/^# /, "");
-  const version = dropped ? ` (the normal version: ${reason ?? "its add-on could not be used"})` : asked;
-  if (before !== wrote.KRULL_BACKEND) {
-    const old = before ? ENGINE[before]?.container : undefined;
-    if (old) await stopEngine(old).catch(() => undefined);
-    return {
-      applied: false,
-      message: `Saved "${name}"${version} and switched the engine to ${label}. Run ./krull start on the host to start it and point chat at it.`,
-    };
-  }
-  if (container === "krull-crucible") {
-    return {
-      applied: false,
-      message: `Saved "${name}"${version}. Run ./krull start on the host: chat, krull-claude and krull-opencode use it from then on.`,
-    };
-  }
-  if ((await getContainerState(container)) === "missing") {
-    return { applied: false, message: `Saved "${name}"${version} as the active model. Run ./krull start on the host to start the engine with it.` };
-  }
-  await recreateEngine(container, (info) => {
-    if (container !== "krull-halogen") return { Cmd: llamaCommand(info.Config.Cmd ?? [], wrote) };
-    // krull-halogen mounts only the active model, at /models/<name>.
-    const retarget = (src: string): string | null => {
-      const dir = path.posix.dirname(src);
-      return path.posix.basename(dir) === "models" ? path.posix.join(dir, name) : null;
-    };
-    const binds = (info.HostConfig.Binds ?? []).map((b) => {
-      const [src, dst] = b.split(":");
-      const ns = dst?.startsWith("/models/") ? retarget(src) : null;
-      return ns ? `${ns}:/models/${name}:ro` : b;
-    });
-    const mounts = (info.HostConfig.Mounts ?? []).map((mt) => {
-      const ns = mt.Target?.startsWith("/models/") && mt.Source ? retarget(mt.Source) : null;
-      return ns ? { ...mt, Source: ns, Target: `/models/${name}`, ReadOnly: true } : mt;
-    });
-    const envs = (info.Config.Env ?? []).filter((e) => !e.startsWith("HALOGEN_CHECKPOINT="));
-    envs.push(`HALOGEN_CHECKPOINT=/models/${expected}`);
-    return { Env: envs, Binds: binds, Mounts: mounts };
-  });
-  // The proxy and Open WebUI keep the window they started with until ./krull start.
-  const resized =
-    container !== "krull-halogen" && Number(wrote.KRULL_CONTEXT) !== contextBefore
-      ? ` Its context window is now ${wrote.KRULL_CONTEXT} tokens: run ./krull start on the host so chat and coding clients use it.`
-      : "";
-  return {
-    applied: true,
-    message: `Restarting ${container} with "${name}"${version}. Loading takes a few minutes for a large model; then use "Set as chat default" above.${resized}`,
-  };
+  if (addon && (uncensored || !m.addons?.some((a) => a.path === addon))) throw new ImportError(409, `"${name}" has no such add-on to use.`);
+  await startSwitch(["--model", name, ...(uncensored ? ["--uncensored"] : []), ...(addon ? ["--addon", addon] : [])]);
 }
