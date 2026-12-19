@@ -66,7 +66,7 @@ router.post("/models/install", async (_req, res) => {
           ? "This machine runs Strata, which installs on the host: run ./krull install-model."
           : engine.backend === "halogen"
             ? "This machine runs Halogen, whose pack downloads on the host: run ./krull install-model."
-            : engine.backend === "vulkan"
+            : engine.backend === "vulkan" || engine.backend === "crucible"
               ? "An imported model is active, so there is nothing to install."
             : "No engine detected yet: run ./krull start on the host first.",
     });
@@ -90,7 +90,7 @@ router.post("/models/chat-default", async (_req, res) => {
     engine,
     engine.backend === "strata" ? await strataKey() : undefined,
   );
-  const modelId = pickEngineModelId(probe.modelIds);
+  const modelId = pickEngineModelId(probe.modelIds, engine);
   if (probe.status !== "ready" || !modelId) {
     res.status(409).json({ error: "The engine is not serving a model yet." });
     return;
@@ -181,7 +181,7 @@ router.get("/models/imported", async (_req, res) => {
 
 router.post("/models/imported/:name/use", async (req, res) => {
   try {
-    res.json(await useImported(req.params.name));
+    res.json(await useImported(req.params.name, req.query.uncensored === "1"));
   } catch (err) {
     sendError(res, err);
   }

@@ -126,8 +126,8 @@ export async function recreateContainerWithEnv(
  * load, which lives in the command (-m of krull-llm and krull-llm-vulkan) or
  * in the model mount and HALOGEN_CHECKPOINT (krull-halogen), so the caller patches those.
  */
-export type EngineContainer = "krull-llm" | "krull-llm-vulkan" | "krull-halogen";
-const ENGINES = new Set<string>(["krull-llm", "krull-llm-vulkan", "krull-halogen"]);
+export type EngineContainer = "krull-llm" | "krull-llm-vulkan" | "krull-halogen" | "krull-crucible";
+const ENGINES = new Set<string>(["krull-llm", "krull-llm-vulkan", "krull-halogen", "krull-crucible"]);
 
 export interface RecreatePatch {
   Env?: string[];

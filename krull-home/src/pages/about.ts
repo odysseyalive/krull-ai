@@ -8,7 +8,7 @@ interface OfflineRow {
 }
 
 const OFFLINE_MATRIX: OfflineRow[] = [
-  { component: "LLM inference (Halogen, Strata or llama.cpp)", status: "yes", notes: "Your model runs right here on your machine, on the GPU with Halogen, Strata or llama.cpp, or on the CPU with llama.cpp." },
+  { component: "LLM inference (Halogen, Strata, Crucible or llama.cpp)", status: "yes", notes: "Your model runs right here on your machine, on the GPU with Halogen, Strata, Crucible or llama.cpp, or on the CPU with llama.cpp." },
   { component: "Chat UI (Open WebUI)", status: "yes", notes: "Served locally." },
   { component: "Map viewer", status: "yes", notes: "Tiles served from Martin / PMTiles." },
   { component: "Map search", status: "yes", notes: "Place index + Photon geocoding, all local." },

@@ -16,7 +16,7 @@ When the network is down, when the company is gone, when the API has been turned
 
 - **A homepage** at `http://localhost:8000` — three big doors to the AI chat, the maps, and the offline knowledge base, plus a Library of Alexandria for browsing and installing knowledge packages and a Settings page for editing your `.env` without touching a terminal.
 - **Open WebUI** — browser-based chat with RAG, web search, tools, and pipelines.
-- **Your model**: bring the one you want to run and import it on the Settings page, either a GGUF file or a Halogen `.hgn` on a Strix Halo. Krull looks at your hardware and picks the engine for you: Halogen or Strata on a supported GPU, llama.cpp on the CPU, and llama.cpp on the GPU for an imported GGUF that fits. Don't have a model yet? `./krull install-model` grabs Qwen4-35B-A3B so you have something to start with.
+- **Your model**: bring the one you want to run and import it on the Settings page, either a GGUF file, or on a Strix Halo a Halogen `.hgn` or Mistral 5 Nano. Krull looks at your hardware and picks the engine for you: Halogen or Strata on a supported GPU, llama.cpp on the CPU, and llama.cpp on the GPU for an imported GGUF that fits. Don't have a model yet? `./krull install-model` grabs Qwen4-35B-A3B so you have something to start with.
 - **LiteLLM** — API gateway so Claude Code can talk to local models through the same filters as the chat UI.
 - **Offline maps** — terrain, NOAA nautical charts, FAA VFR sectionals, place search, distance measurement.
 - **Kiwix** — Wikipedia, Project Gutenberg, Stack Exchange, dev docs, survival manuals — anything you can download as a ZIM.
@@ -69,7 +69,7 @@ First run checks your hardware, picks the engine, pulls Docker images (~10 GB), 
 
 ### Install the model
 
-Already have a model? Import it on the homepage's Settings page and skip this step. A GGUF runs on llama.cpp, on your GPU when it fits, and a Halogen `.hgn` runs on the GPU of a Strix Halo. If you don't have one yet, this downloads Qwen4-35B-A3B as a starter model:
+Already have a model? Import it on the homepage's Settings page and skip this step. A GGUF runs on llama.cpp, on your GPU when it fits, and a Halogen `.hgn` or Mistral 5 Nano runs on the GPU of a Strix Halo. If you don't have one yet, this downloads Qwen4-35B-A3B as a starter model:
 
 ```bash
 ./krull install-model
@@ -100,7 +100,7 @@ Start Krull (auto-detects macOS):
 Two things to know:
 
 - **Ollama is no longer used.** Models a native Ollama stored in `~/.ollama` are not read and not removed.
-- **The hardware panel shows GPU or CPU, not your GPU's name.** It reports the engine the hardware check picked (Halogen, Strata and an imported GGUF on Vulkan mean GPU, plain llama.cpp means CPU) and your system RAM. If an imported GGUF was meant for the GPU and ended up on the CPU, the panel turns red and says so.
+- **The hardware panel shows GPU or CPU, not your GPU's name.** It reports the engine the hardware check picked (Halogen, Strata, Crucible and an imported GGUF on Vulkan mean GPU, plain llama.cpp means CPU) and your system RAM. If an imported GGUF was meant for the GPU and ended up on the CPU, the panel turns red and says so.
 
 ### Open the homepage
 
@@ -136,7 +136,7 @@ The **Update** button in the top-right of the Krull Home nav (visible on every p
 
 ### The model
 
-Krull runs whatever model you choose. Import a GGUF or a Halogen `.hgn` on the Settings page and it becomes the model behind every Claude alias (sonnet, opus, haiku) and Open WebUI's chat. Until you import one, Krull uses its starter model, **Qwen4-35B-A3B** (Apache 2.0). It has 35B parameters in total but only uses about 3B for each token, which is why it runs a lot faster than its size would make you think. The tables below are for the starter model.
+Krull runs whatever model you choose. Import a GGUF, a Halogen `.hgn` or Mistral 5 Nano on the Settings page and it becomes the model behind every Claude alias (sonnet, opus, haiku) and Open WebUI's chat. Until you import one, Krull uses its starter model, **Qwen4-35B-A3B** (Apache 2.0). It has 35B parameters in total but only uses about 3B for each token, which is why it runs a lot faster than its size would make you think. The tables below are for the starter model.
 
 You don't have to pick the engine. `scripts/detect-backend.sh` reads your hardware whenever you run `./krull start`, `./krull update` or `./krull install-model`, and writes its pick to `.env`:
 
@@ -157,6 +157,12 @@ On a Strix Halo, memory means system RAM plus the BIOS VRAM carve-out. Halogen k
 | Intel, integrated or Arc | The normal kernel driver; on Arc also `KRULL_GPU_MEM_GIB=<GiB>` in `.env`, because its driver doesn't report the memory size | **Untested** |
 
 To keep an imported GGUF on the CPU, set `KRULL_GGUF_CPU=1` in `.env` and run `./krull start`. On a small integrated GPU that can be the faster choice. If llama.cpp can't use the GPU after all, it carries on with the CPU, and `./krull start`, `./krull engine status` and the homepage warn you. See [Imported GGUFs on the GPU](TECHNICAL.md#imported-ggufs-on-the-gpu-vulkan).
+
+**Mistral 5 Nano on a Strix Halo.** Krull can run Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, about 63 GB on disk) on the [Crucible](https://github.com/jaedync/crucible-strix-halo) engine. It needs an AMD Strix Halo with 80 GiB or more of memory; on any other machine Krull says so and keeps the usual engine. It is never the default: you import the model's folder on the Settings page and choose it there.
+
+You get two versions from that one folder. **Use the normal version** gives you the model as Mistral made it. If the folder has the `ablation/abliteration_edit.safetensors` add-on, **Use the uncensored version** gives you the same model with its refusals removed, so it answers requests the normal one turns down. After either choice, run `./krull start`; chat, `krull-claude` and `krull-opencode` then use that version. Open WebUI's model list shows both, and the uncensored one ends in `-ablit`.
+
+So far the engine has run on one 128 GB ROG Flow Z13, at 36 to 70 tokens a second, with both versions. Not tried yet: pictures, a context window above 64K, a machine with less memory, and the whole route from the Settings page to a chat or coding session. See [Mistral 5 Nano on Crucible](TECHNICAL.md#mistral-5-nano-on-crucible).
 
 Strata packs, picked by GPU memory (unified memory on Apple silicon and on a Strix Halo below 48 GB):
 
@@ -185,7 +191,7 @@ After that, `./krull install-model` launches Strata with the right pack.
 
 #### Context window and auto-compact
 
-The hardware check sets the context window along with the engine: 64K on the CPU, 32K to 128K on Strata depending on the pack (table above), what the model allows and the GPU's memory holds for an imported GGUF on the GPU (at least 32K unless the model's own limit is lower, up to 1M), and on Halogen as much as the model allows and memory holds (1M on a 128 GB Strix Halo with Qwen4 35B-A3B, which keeps a KV cache in only 10 of its 40 layers). Claude Code and OpenCode compact on their own: both launchers tell them the real window, and they use their built-in rules. The SSE proxy steps in only if a request would not fit the window at all. Claude Code 2.1.340 won't use a window smaller than 100K, so `krull-claude` sets the window to 100K (or the real window, if that's bigger) and adds a percentage that pulls Claude Code's compaction point back down. On the 64K CPU window, Claude Code compacts at about 48.8K tokens, just under the proxy's 49,152. There's nothing to tune by hand.
+The hardware check sets the context window along with the engine: 64K on the CPU, 32K to 128K on Strata depending on the pack (table above), what the model allows and the GPU's memory holds for an imported GGUF on the GPU (at least 32K unless the model's own limit is lower, up to 1M), 64K for Mistral 5 Nano on Crucible, and on Halogen as much as the model allows and memory holds (1M on a 128 GB Strix Halo with Qwen4 35B-A3B, which keeps a KV cache in only 10 of its 40 layers). Claude Code and OpenCode compact on their own: both launchers tell them the real window, and they use their built-in rules. The SSE proxy steps in only if a request would not fit the window at all. Claude Code 2.1.340 won't use a window smaller than 100K, so `krull-claude` sets the window to 100K (or the real window, if that's bigger) and adds a percentage that pulls Claude Code's compaction point back down. On the 64K CPU window, Claude Code compacts at about 48.8K tokens, just under the proxy's 49,152. There's nothing to tune by hand.
 
 ---
 
@@ -230,7 +236,7 @@ Once everything's downloaded, the entire stack works without internet:
 
 | Component | Offline? |
 |---|---|
-| LLM inference (Halogen, Strata or llama.cpp) | Yes |
+| LLM inference (Halogen, Strata, Crucible or llama.cpp) | Yes |
 | Chat UI (Open WebUI) | Yes |
 | Map viewer + map search | Yes |
 | Wikipedia / knowledge (Kiwix) | Yes |

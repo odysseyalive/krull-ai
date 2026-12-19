@@ -44,7 +44,7 @@ export const ENV_SCHEMA: EnvField[] = [
   {
     key: "KRULL_BACKEND",
     label: "Inference engine",
-    description: `strata (GPU), halogen (AMD Strix Halo GPU with 48 GiB+ unified memory, or an imported .hgn model), vulkan (an imported GGUF on the GPU, with llama.cpp) or llamacpp (CPU). ${DETECTED}`,
+    description: `strata (GPU), halogen (AMD Strix Halo GPU with 48 GiB+ unified memory, or an imported .hgn model), vulkan (an imported GGUF on the GPU, with llama.cpp), crucible (an imported Mistral 5 Nano, on an AMD Strix Halo GPU) or llamacpp (CPU). ${DETECTED}`,
     kind: "text",
     group: "Engine",
     affects: [],
@@ -96,6 +96,15 @@ export const ENV_SCHEMA: EnvField[] = [
     group: "Engine",
     affects: [],
     readOnly: true,
+  },
+  {
+    key: "KRULL_UNCENSORED",
+    label: "Uncensored Mistral 5 Nano",
+    description:
+      "1 makes chat, krull-claude and krull-opencode use the uncensored version of an imported Mistral 5 Nano; empty or 0 the normal one. Applies on the next ./krull start.",
+    kind: "text",
+    group: "Engine",
+    affects: [],
   },
   {
     key: "KRULL_GGUF_CPU",
@@ -163,7 +172,7 @@ export const ENV_SCHEMA: EnvField[] = [
   {
     key: "COMPOSE_PROFILES",
     label: "Compose profiles",
-    description: `cpu starts the krull-llm container, vulkan krull-llm-vulkan, halogen krull-halogen; legacy-ollama starts Ollama. ${DETECTED}`,
+    description: `cpu starts the krull-llm container, vulkan krull-llm-vulkan, halogen krull-halogen, crucible krull-crucible; legacy-ollama starts Ollama. ${DETECTED}`,
     kind: "text",
     group: "Engine",
     affects: [],

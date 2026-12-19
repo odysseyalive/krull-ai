@@ -40,9 +40,14 @@
 #   hgn  -> Halogen (krull-halogen, profile halogen) on AMD Strix Halo
 #           (gfx1151, PCI ID or KFD node, any memory) only; elsewhere a
 #           warning and the pick above.
+#   crucible -> Crucible (krull-crucible, profile crucible) for Mistral 5 Nano,
+#           on AMD Strix Halo with a KFD node and KRULL_CRUCIBLE_MIN_GIB (80)
+#           of unified memory only; elsewhere a warning and the pick above.
+#           .env KRULL_UNCENSORED=1 makes the uncensored version the one Krull
+#           uses, when the model folder has its add-on file.
 # A missing or invalid manifest is a warning and the pick above. This script
 # never writes KRULL_ACTIVE_MODEL; it removes KRULL_MODEL_FILE (and
-# KRULL_MMPROJ_FILE, KRULL_DRAFT_*, KRULL_LLM_HOST) when neither an imported
+# KRULL_MMPROJ_FILE, KRULL_DRAFT_*, KRULL_LLM_HOST, KRULL_CRUCIBLE_*) when neither an imported
 # model nor the shipped Halogen pack is in use. KRULL_HALOGEN_DIR names the one data/models folder
 # krull-halogen mounts (the imported model's, or the shipped pack's).
 #
@@ -65,7 +70,7 @@ WRITE=0
 case "${1:-}" in
     --write) WRITE=1 ;;
     "") ;;
-    -h|--help) sed -n '2,55p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,60p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
 esac
 
@@ -262,6 +267,12 @@ MMPROJ_FILE=""
 DRAFT_FILE=""
 DRAFT_TYPE=""
 HALOGEN_DIR=""
+# MODEL: the model id Krull asks the engine for. CRUCIBLE_*: the folder
+# krull-crucible mounts, its uncensored add-on and its user (crucible only).
+MODEL="$KRULL_DEFAULT_MODEL"
+CRUCIBLE_DIR=""
+CRUCIBLE_ABLATE=""
+CRUCIBLE_USER=""
 if $HAS_STRIX_HALO; then
     # Only the KFD node counts here, not the PCI ID alone: without /dev/kfd
     # the container cannot start, and Strata is the engine that still runs.
@@ -287,8 +298,9 @@ fi
 # read_manifest <name>: prints "<format> <main> <mmproj> <draft>" (- for none)
 # for a valid $MODELS_DIR/<name>/krull-model.json, or the reason it is not and
 # fails. <mmproj> is the first files[] entry named mmproj*.gguf (GGUF only),
-# <draft> the manifest's draft model (GGUF only); each is kept only if it is a
-# plain relative path that exists. A draft can never be the main file.
+# <draft> the manifest's draft model (GGUF) or uncensored add-on (crucible);
+# each is kept only if it is a plain relative path that exists. A draft can
+# never be the main file.
 read_manifest() {
     local dir="$MODELS_DIR/$1" out
     case "$1" in
@@ -301,11 +313,11 @@ import json, re, sys
 try:
     m = json.load(open(sys.argv[1]))
     fmt, engine, main = m["format"], m["engine"], m["main"]
-    ok = (fmt, engine) in (("gguf", "llamacpp"), ("hgn", "halogen"))
+    ok = (fmt, engine) in (("gguf", "llamacpp"), ("hgn", "halogen"), ("crucible", "crucible"))
 except (OSError, ValueError, KeyError, TypeError):
     print("krull-model.json needs format, engine and main"); sys.exit(1)
 if not ok:
-    print("format/engine must be gguf/llamacpp or hgn/halogen"); sys.exit(1)
+    print("format/engine must be gguf/llamacpp, hgn/halogen or crucible/crucible"); sys.exit(1)
 def plain(p):
     return isinstance(p, str) and re.fullmatch(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*", p) \
         and not any(s in (".", "..") for s in p.split("/"))
@@ -319,7 +331,7 @@ if fmt == "gguf" and isinstance(m.get("files"), list):
         if plain(p) and p != main and name.startswith("mmproj") and name.endswith(".gguf"):
             mmproj = p
             break
-draft = m.get("draft") if fmt == "gguf" else None
+draft = m.get({"gguf": "draft", "crucible": "ablate"}.get(fmt))
 if draft is not None and draft == main:
     print("main names the draft model, not the model itself"); sys.exit(1)
 print(fmt, main, mmproj or "-", draft if draft is not None and plain(draft) else "-")
@@ -332,7 +344,7 @@ print(fmt, main, mmproj or "-", draft if draft is not None and plain(draft) else
         mmproj=-
     fi
     if [ "$draft" != - ] && [ ! -f "$dir/$draft" ]; then
-        note "imported model $1: listed draft model $draft is missing; starting without it"
+        note "imported model $1: listed $([ "$fmt" = crucible ] && echo "uncensored add-on" || echo "draft model") $draft is missing; starting without it"
         draft=-
     fi
     echo "$fmt $main $mmproj $draft"
@@ -589,6 +601,33 @@ if [ -n "$ACTIVE_MODEL" ]; then
                 note "draft model $DRAFT is used on the GPU only"
             fi
             note "imported GGUF model $ACTIVE_MODEL ($MAIN$([ "$MMPROJ" = - ] || echo ", vision $MMPROJ")${DRAFT_FILE:+, draft $DRAFT}) on llama.cpp"
+        elif [ "$FORMAT" = crucible ]; then
+            # Its container needs /dev/kfd, so the PCI ID alone is not enough.
+            if ! kfd_gfx1151; then
+                $HAS_STRIX_HALO && WHY="found a Strix Halo, but its GPU driver's compute interface (/dev/kfd) is not up" \
+                    || WHY="this machine has no AMD Strix Halo GPU (gfx1151)"
+                note "imported model $ACTIVE_MODEL runs only on Crucible, on an AMD Strix Halo: $WHY; using the engine picked above"
+            elif [ "$STRIX_GIB" -lt "$KRULL_CRUCIBLE_MIN_GIB" ]; then
+                note "imported model $ACTIVE_MODEL needs ${KRULL_CRUCIBLE_MIN_GIB} GiB of unified memory on Crucible and this machine has ${STRIX_GIB}; using the engine picked above"
+            else
+                BACKEND=crucible; VARIANT=crucible; CONTEXT="$KRULL_CRUCIBLE_CONTEXT"
+                MODEL="$KRULL_CRUCIBLE_MODEL"
+                MODEL_FILE="$ACTIVE_MODEL/$MAIN"
+                HALOGEN_DIR=""
+                CRUCIBLE_DIR="$ACTIVE_MODEL"
+                # The engine runs as the folder's owner, with no capabilities.
+                CRUCIBLE_USER="$(stat -c %u:%g "$MODELS_DIR/$ACTIVE_MODEL")"
+                [ "$DRAFT" = - ] || CRUCIBLE_ABLATE="$ACTIVE_MODEL/$DRAFT"
+                WHICH="the normal version"
+                if [ "$(krull_env_get "$ENV_FILE" KRULL_UNCENSORED)" = 1 ]; then
+                    if [ -n "$CRUCIBLE_ABLATE" ]; then
+                        MODEL="$MODEL-ablit"; WHICH="the uncensored version (KRULL_UNCENSORED=1)"
+                    else
+                        note "KRULL_UNCENSORED=1, but $ACTIVE_MODEL has no uncensored add-on; using the normal version"
+                    fi
+                fi
+                note "imported model $ACTIVE_MODEL on Crucible (gfx1151, ${STRIX_GIB} GiB unified memory), $WHICH"
+            fi
         elif has_gfx1151; then
             # 128K, as Strata's ultra pack on the same box. Halogen's KV pool
             # (HALOGEN_KV_SLOTS x context) must hold it: checked on the Z13.
@@ -610,6 +649,9 @@ if [ "$BACKEND" = halogen ]; then
     note "Halogen context $CONTEXT (model limit, KV per token and ${STRIX_GIB} GiB unified memory)"
     UPSTREAM_URL="http://krull-halogen:8731/v1"
     TIMEOUT=""      # GPU engine: the proxy keeps its own 180/300 s defaults
+elif [ "$BACKEND" = crucible ]; then
+    UPSTREAM_URL="http://krull-crucible:8790/v1"
+    TIMEOUT=""      # as Halogen; a 15K-token prompt took 11.6 s to read
 elif [ "$BACKEND" = strata ]; then
     note "Strata on $BEST_WHAT (${BEST_GIB} GiB ${BEST_KIND} memory)"
     UPSTREAM_URL="http://host.docker.internal:${STRATA_PORT}/v1"
@@ -630,7 +672,7 @@ fi
 # No compaction limit: Claude Code and OpenCode compact on their own, given
 # KRULL_CONTEXT, and the proxy only guards against a request past it.
 KEYS=(KRULL_BACKEND KRULL_MODEL KRULL_MODEL_VARIANT KRULL_CONTEXT UPSTREAM_API UPSTREAM_URL)
-VALUES=("$BACKEND" "$KRULL_DEFAULT_MODEL" "$VARIANT" "$CONTEXT" openai "$UPSTREAM_URL")
+VALUES=("$BACKEND" "$MODEL" "$VARIANT" "$CONTEXT" openai "$UPSTREAM_URL")
 for i in "${!KEYS[@]}"; do
     echo "${KEYS[$i]}=${VALUES[$i]}"
 done
@@ -641,6 +683,12 @@ echo "UPSTREAM_TIMEOUT_SECONDS=$TIMEOUT"
 if [ -n "$MODEL_FILE" ]; then echo "KRULL_MODEL_FILE=$MODEL_FILE"; fi
 # KRULL_HALOGEN_DIR: the one data/models folder krull-halogen mounts.
 if [ -n "$HALOGEN_DIR" ]; then echo "KRULL_HALOGEN_DIR=$HALOGEN_DIR"; fi
+# KRULL_CRUCIBLE_DIR / _USER / _ABLATE: the folder krull-crucible mounts, the
+# uid:gid it runs as, and the uncensored add-on when the model has one.
+if [ -n "$CRUCIBLE_DIR" ]; then
+    echo "KRULL_CRUCIBLE_DIR=$CRUCIBLE_DIR"; echo "KRULL_CRUCIBLE_USER=$CRUCIBLE_USER"
+    if [ -n "$CRUCIBLE_ABLATE" ]; then echo "KRULL_CRUCIBLE_ABLATE=$CRUCIBLE_ABLATE"; fi
+fi
 # KRULL_MMPROJ_FILE: an imported GGUF's vision projector (llama.cpp --mmproj).
 if [ -n "$MMPROJ_FILE" ]; then echo "KRULL_MMPROJ_FILE=$MMPROJ_FILE"; fi
 # KRULL_DRAFT_FILE / KRULL_DRAFT_TYPE: an imported GGUF's draft model and its
@@ -652,16 +700,17 @@ if [ "$BACKEND" = vulkan ]; then LLM_HOST=krull-llm-vulkan; echo "KRULL_LLM_HOST
 
 # COMPOSE_PROFILES: `cpu` starts the krull-llm container (llamacpp only),
 # `vulkan` krull-llm-vulkan (vulkan only), `halogen` the krull-halogen
-# container (halogen only).
+# container (halogen only), `crucible` krull-crucible (crucible only).
 # Any other profile already in the list (e.g. legacy-ollama) is kept.
 PROFILES=""
 IFS=',' read -r -a existing <<< "$(krull_env_get "$ENV_FILE" COMPOSE_PROFILES)"
 for p in ${existing[@]+"${existing[@]}"}; do  # bash 3.2-safe empty array
-    [ -n "$p" ] && [ "$p" != cpu ] && [ "$p" != vulkan ] && [ "$p" != halogen ] && PROFILES="${PROFILES:+$PROFILES,}$p"
+    [ -n "$p" ] && [ "$p" != cpu ] && [ "$p" != vulkan ] && [ "$p" != halogen ] && [ "$p" != crucible ] && PROFILES="${PROFILES:+$PROFILES,}$p"
 done
 [ "$BACKEND" = llamacpp ] && PROFILES="${PROFILES:+$PROFILES,}cpu"
 [ "$BACKEND" = vulkan ] && PROFILES="${PROFILES:+$PROFILES,}vulkan"
 [ "$BACKEND" = halogen ] && PROFILES="${PROFILES:+$PROFILES,}halogen"
+[ "$BACKEND" = crucible ] && PROFILES="${PROFILES:+$PROFILES,}crucible"
 echo "COMPOSE_PROFILES=$PROFILES"
 
 if [ "$WRITE" -eq 1 ]; then
@@ -707,6 +756,18 @@ if [ "$WRITE" -eq 1 ]; then
         krull_env_set "$ENV_FILE" KRULL_HALOGEN_DIR "$HALOGEN_DIR"
     else
         krull_env_unset "$ENV_FILE" KRULL_HALOGEN_DIR
+    fi
+    if [ -n "$CRUCIBLE_DIR" ]; then
+        krull_env_set "$ENV_FILE" KRULL_CRUCIBLE_DIR "$CRUCIBLE_DIR"
+        krull_env_set "$ENV_FILE" KRULL_CRUCIBLE_USER "$CRUCIBLE_USER"
+    else
+        krull_env_unset "$ENV_FILE" KRULL_CRUCIBLE_DIR
+        krull_env_unset "$ENV_FILE" KRULL_CRUCIBLE_USER
+    fi
+    if [ -n "$CRUCIBLE_ABLATE" ]; then
+        krull_env_set "$ENV_FILE" KRULL_CRUCIBLE_ABLATE "$CRUCIBLE_ABLATE"
+    else
+        krull_env_unset "$ENV_FILE" KRULL_CRUCIBLE_ABLATE
     fi
     # The AMD GPU containers' group_add falls back to the names video/render,
     # which Docker resolves in the image's /etc/group, not the host's; an

@@ -54,6 +54,8 @@ function engineFacts(m: ModelStatus): string {
     parts.push("llama.cpp (GPU)");
   } else if (m.backend === "halogen") {
     parts.push("Halogen (AMD Strix Halo GPU)");
+  } else if (m.backend === "crucible") {
+    parts.push("Crucible (AMD Strix Halo GPU)");
   }
   if (m.imported) parts.push("imported");
   if (m.context) parts.push(`${Math.round(m.context / 1024)}K context`);

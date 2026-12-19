@@ -32,7 +32,7 @@ router.get("/system/hardware", async (_req, res) => {
 /**
  * The model engine's switch (the top bar's Engine toggle). It does what
  * ./krull engine stop|start does for the container that holds the model:
- * krull-halogen on Halogen, krull-llm on the CPU, krull-llm-vulkan for an
+ * krull-halogen on Halogen, krull-crucible on Crucible, krull-llm on the CPU, krull-llm-vulkan for an
  * imported GGUF on the GPU (krull-llm-relay is a
  * socat forwarder that holds no memory and is left alone). Stopping frees
  * the model's memory, for training or anything else, while the rest of
@@ -44,6 +44,7 @@ function engineContainer(backend: string | null): EngineContainer | null {
   if (backend === "halogen") return "krull-halogen";
   if (backend === "llamacpp") return "krull-llm";
   if (backend === "vulkan") return "krull-llm-vulkan";
+  if (backend === "crucible") return "krull-crucible";
   return null;
 }
 

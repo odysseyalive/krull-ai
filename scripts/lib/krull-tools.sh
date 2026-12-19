@@ -54,11 +54,12 @@ gpu_groups() {
     export KRULL_VIDEO_GID="$v" KRULL_RENDER_GID="$r"
 }
 
-# krull-halogen holds the model in the same shared memory the GPU tools need
-# (a BF16 Heretic run alone is about 70 GB); never stopped from here.
+# krull-halogen and krull-crucible hold the model in the same shared memory the
+# GPU tools need (a BF16 Heretic run alone is about 70 GB); never stopped from here.
 refuse_if_engine_running() {
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx krull-halogen; then
-        die "krull-halogen is running and holds the GPU's shared memory, which $1 needs too. Stop it first with: docker stop krull-halogen, or the Engine switch in Krull Home's top bar (./krull start brings it back)"
+    local name
+    if name="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -xE -m1 'krull-(halogen|crucible)')"; then
+        die "$name is running and holds the GPU's shared memory, which $1 needs too. Stop it first with: docker stop $name, or the Engine switch in Krull Home's top bar (./krull start brings it back)"
     fi
 }
 

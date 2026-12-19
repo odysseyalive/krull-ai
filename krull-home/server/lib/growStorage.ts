@@ -381,7 +381,7 @@ function describe(f: Found, use: InUse): StorageItem {
     case "model": {
       const m = f.manifest;
       const what = m
-        ? `A ${m.format === "hgn" ? "Halogen (.hgn)" : m.format === "gguf" ? "GGUF" : m.format} model for ${m.engine === "halogen" ? "Halogen" : m.engine === "llamacpp" ? "llama.cpp" : m.engine || "an engine"}${m.source === "heretic" ? ", made on this machine by ./krull heretic" : m.source === "train" ? ", trained on this machine by ./krull train (a LoRA merged in)" : ", imported on the Settings page"}.`
+        ? `A ${m.format === "hgn" ? "Halogen (.hgn)" : m.format === "gguf" ? "GGUF" : m.format === "crucible" ? "Mistral 5 Nano (safetensors)" : m.format} model for ${m.engine === "halogen" ? "Halogen" : m.engine === "llamacpp" ? "llama.cpp" : m.engine === "crucible" ? "Crucible" : m.engine || "an engine"}${m.source === "heretic" ? ", made on this machine by ./krull heretic" : m.source === "train" ? ", trained on this machine by ./krull train (a LoRA merged in)" : ", imported on the Settings page"}.`
         : f.name === HGN_DIR
           ? "The published Halogen pack the engine runs on a Strix Halo GPU, from ./krull install-model."
           : "A model folder from ./krull install-model (the llama.cpp GGUF files), or one without a krull-model.json.";
@@ -555,7 +555,7 @@ async function loadedModels(): Promise<Set<string> | null> {
     return m ? m[1] : null;
   };
   try {
-    for (const name of ["krull-llm", "krull-llm-vulkan", "krull-halogen"]) {
+    for (const name of ["krull-llm", "krull-llm-vulkan", "krull-halogen", "krull-crucible"]) {
       let info;
       try {
         info = await docker.getContainer(name).inspect();

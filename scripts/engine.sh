@@ -18,6 +18,7 @@ compose() { docker compose --project-directory "$PROJECT_DIR" "$@"; }
 # The compose services that are the engine for this backend.
 case "${KRULL_BACKEND:-llamacpp}" in
     halogen)  SERVICES=(halogen);        CONTAINERS=(krull-halogen) ;;
+    crucible) SERVICES=(crucible);       CONTAINERS=(krull-crucible) ;;
     llamacpp) SERVICES=(llm llm-relay);  CONTAINERS=(krull-llm krull-llm-relay) ;;
     vulkan)   SERVICES=(llm-vulkan llm-relay); CONTAINERS=(krull-llm-vulkan krull-llm-relay) ;;
     strata)
@@ -43,8 +44,9 @@ case "${1:-status}" in
         ;;
     start)
         echo "Starting the model engine (${KRULL_BACKEND})..."
+        krull_stop_other_engines "${KRULL_BACKEND:-llamacpp}"
         compose up -d --no-build "${SERVICES[@]}"
-        case "${KRULL_BACKEND}" in halogen|vulkan) echo "${CONTAINERS[0]} loads the model for a minute or more; ./krull engine status shows when it is healthy." ;; esac
+        case "${KRULL_BACKEND}" in halogen|vulkan|crucible) echo "${CONTAINERS[0]} loads the model for a minute or more; ./krull engine status shows when it is healthy." ;; esac
         ;;
     status)
         status

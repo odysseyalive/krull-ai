@@ -175,9 +175,10 @@ ensure_env_default FAA_EDITION             "03-19-2026"
 
 # Pick the inference engine from the hardware (Halogen on an AMD Strix Halo
 # that can hold its pack, Strata on another supported GPU, llama.cpp on the
-# CPU otherwise; an imported GGUF on llama.cpp, GPU or CPU) and write it to
+# CPU otherwise; an imported GGUF on llama.cpp, GPU or CPU, and an imported
+# Mistral 5 Nano on Crucible) and write it to
 # .env: KRULL_BACKEND, KRULL_MODEL, KRULL_CONTEXT, UPSTREAM_*, and
-# COMPOSE_PROFILES=cpu for the krull-llm container (halogen for krull-halogen, vulkan for krull-llm-vulkan).
+# COMPOSE_PROFILES=cpu for the krull-llm container (halogen for krull-halogen, vulkan for krull-llm-vulkan, crucible for krull-crucible).
 echo "[+] Detecting inference engine..."
 "$SCRIPT_DIR/detect-backend.sh" --write
 # shellcheck source=lib/krull-backend.sh
@@ -323,7 +324,11 @@ fi
 # Update LiteLLM config with current model from .env
 KRULL_MODEL="${KRULL_MODEL:-$KRULL_DEFAULT_MODEL}"
 echo "[+] Model: $KRULL_MODEL on $KRULL_BACKEND (variant: $KRULL_MODEL_VARIANT, context: $KRULL_CONTEXT)"
-sedi "s|model: openai/[^ ]*|model: openai/$KRULL_MODEL|g" "$PROJECT_DIR/litellm/config.yaml"
+# Crucible answers only to its own model id, and the proxy puts that in: here it
+# would leave a tracked file changed, which makes ./krull update refuse to run.
+ROUTE_MODEL="$KRULL_MODEL"
+[ "$KRULL_BACKEND" != crucible ] || ROUTE_MODEL="$KRULL_DEFAULT_MODEL"
+sedi "s|model: openai/[^ ]*|model: openai/$ROUTE_MODEL|g" "$PROJECT_DIR/litellm/config.yaml"
 
 # The web broker's image is built from the sibling ../e2e-proof-mcp checkout.
 # Ensure it BEFORE compose, so a fresh machine's first build has it (setup.sh
@@ -372,7 +377,7 @@ elif [ "$KRULL_BACKEND" = halogen ] && [ "${KRULL_HALOGEN_DIR:-}" = "$KRULL_HGN_
         echo "    Download it with: ./krull install-model   (krull-halogen cannot start until then)"
     fi
 elif [ -n "${KRULL_MODEL_FILE:-}" ]; then
-    # An imported model (KRULL_ACTIVE_MODEL), on llama.cpp or Halogen.
+    # An imported model (KRULL_ACTIVE_MODEL), on llama.cpp, Halogen or Crucible.
     if [ -f "$PROJECT_DIR/data/models/$KRULL_MODEL_FILE" ]; then
         echo "[+] Imported model ${KRULL_ACTIVE_MODEL:-}: data/models/$KRULL_MODEL_FILE found"
     else
@@ -380,14 +385,18 @@ elif [ -n "${KRULL_MODEL_FILE:-}" ]; then
     fi
     if [ "$KRULL_BACKEND" = halogen ]; then
         echo "    krull-halogen loads the model for several minutes; its health stays 'starting' until it answers."
+    elif [ "$KRULL_BACKEND" = crucible ]; then
+        case "$KRULL_MODEL" in
+            *-ablit) echo "    krull-crucible serves the UNCENSORED version ($KRULL_MODEL). For the normal one, set KRULL_UNCENSORED=0 in .env and run ./krull start." ;;
+            *) echo "    krull-crucible serves the normal version ($KRULL_MODEL)." ;;
+        esac
+        echo "    It loads for about half a minute; ./krull engine status shows when it is healthy."
+        krull_strata_warning
     elif [ "$KRULL_BACKEND" = vulkan ]; then
         echo "    krull-llm-vulkan runs it on the GPU with a $KRULL_CONTEXT-token context; a large model loads for several minutes."
         echo "    ./krull engine status shows when it is healthy, and says so if it ended up on the CPU."
         krull_vulkan_warning
-        if STRATA_BIN="$(krull_strata_bin)" && [ -n "$STRATA_BIN" ] \
-            && STRATA_STATUS="$("$STRATA_BIN" launch --status 2>&1)" && ! printf '%s' "$STRATA_STATUS" | grep -q 'Nothing from'; then
-            echo "[!] Strata is still running on the host and holds GPU memory this model needs; stop it with Strata's own command."
-        fi
+        krull_strata_warning
     fi
 else
     MISSING_SHARDS=0
@@ -409,6 +418,7 @@ SERVICES="krull-webui krull-searxng krull-web-broker krull-egress-proxy krull-li
 [ "$KRULL_BACKEND" = llamacpp ] && SERVICES="krull-llm krull-llm-relay $SERVICES"
 [ "$KRULL_BACKEND" = vulkan ] && SERVICES="krull-llm-vulkan krull-llm-relay $SERVICES"
 [ "$KRULL_BACKEND" = halogen ] && SERVICES="krull-halogen $SERVICES"
+[ "$KRULL_BACKEND" = crucible ] && SERVICES="krull-crucible $SERVICES"
 for svc in $SERVICES; do
     STATUS=$(docker inspect --format='{{.State.Status}}' "$svc" 2>/dev/null || echo "not found")
     if [ "$STATUS" = "running" ]; then
@@ -431,9 +441,12 @@ if [ ! -f "$PROJECT_DIR/data/.setup-complete" ]; then
 elif [ "$(krull_env_get "$PROJECT_DIR/data/.setup-complete" UPSTREAM_URL)" \
         != "$(krull_env_get "$ENV_FILE" UPSTREAM_URL)" ] \
     || [ "$(krull_env_get "$PROJECT_DIR/data/.setup-complete" KRULL_CONTEXT)" \
-        != "$(krull_env_get "$ENV_FILE" KRULL_CONTEXT)" ]; then
-    # The engine or its context window changed since setup last ran (a model
-    # import, or the hardware check picked another engine). Open WebUI keeps
+        != "$(krull_env_get "$ENV_FILE" KRULL_CONTEXT)" ] \
+    || { SETUP_MODEL="$(krull_env_get "$PROJECT_DIR/data/.setup-complete" KRULL_MODEL)"; [ -n "$SETUP_MODEL" ] \
+        && [ "$SETUP_MODEL" != "$(krull_env_get "$ENV_FILE" KRULL_MODEL)" ]; }; then
+    # The engine, its context window or its model id changed since setup last
+    # ran (a model import, the uncensored version switched on or off, or the
+    # hardware check picked another engine). Open WebUI keeps
     # the connection setup saved and ignores OPENAI_API_BASE_URL, so chat would
     # still ask the old engine, and sum up long chats at the old window's size.
     # setup.sh is idempotent (./krull update runs it every time).

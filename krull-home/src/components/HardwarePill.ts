@@ -16,7 +16,7 @@ import { toast } from "./Toast";
  * memory drops below 30% / 15% of total.
  *
  * GPU or CPU comes from the engine the hardware check picked (.env
- * KRULL_BACKEND): strata, halogen and vulkan mean GPU, llamacpp CPU. A
+ * KRULL_BACKEND): strata, halogen, crucible and vulkan mean GPU, llamacpp CPU. A
  * vulkan engine that fell back to the CPU says so, once as a toast too. The
  * gauge is always system RAM. The pill polls /api/system/hardware on mount and
  * then every 15 s so the gauge stays roughly current as the engine
@@ -125,10 +125,10 @@ export function HardwarePill(): HTMLElement {
       label.textContent = "GPU";
       return;
     }
-    if (hw.engine.gpu === "halogen") {
-      // Halogen on the AMD Strix Halo GPU (unified memory): the shipped pack or an imported model.
+    if (hw.engine.gpu === "halogen" || hw.engine.gpu === "crucible") {
+      // Halogen (the shipped pack or an imported model) or Crucible on the AMD Strix Halo GPU (unified memory).
       el.classList.add("hardware-pill--gpu");
-      el.title = `GPU inference with Halogen on AMD Strix Halo — ${ramLine}`;
+      el.title = `GPU inference with ${hw.engine.gpu === "crucible" ? "Crucible" : "Halogen"} on AMD Strix Halo — ${ramLine}`;
       label.textContent = "GPU";
       return;
     }

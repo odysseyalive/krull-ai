@@ -59,8 +59,8 @@ function progressBar(): { root: HTMLElement; set: (pct: number, label: string) =
   };
 }
 
-const FORMAT_LABEL: Record<string, string> = { gguf: "GGUF", hgn: "Halogen pack (.hgn)" };
-const ENGINE_LABEL: Record<string, string> = { llamacpp: "llama.cpp", halogen: "Halogen" };
+const FORMAT_LABEL: Record<string, string> = { gguf: "GGUF", hgn: "Halogen pack (.hgn)", crucible: "Mistral 5 Nano (safetensors)" };
+const ENGINE_LABEL: Record<string, string> = { llamacpp: "llama.cpp", halogen: "Halogen", crucible: "Crucible" };
 
 export function ModelImport(): HTMLElement {
   const wrap = el("section", "model-import");
@@ -208,6 +208,7 @@ export function ModelImport(): HTMLElement {
     fact("Format", `${FORMAT_LABEL[p.format]} for ${ENGINE_LABEL[p.engine]}`);
     fact("Model file", p.main);
     if (p.draft) fact("Draft model", p.draft);
+    if (p.ablate) fact("Uncensored version", "Included. You choose it after the import; the normal version is used until then.");
     fact("Size", `${formatBytes(p.totalBytes)} in ${p.files.length} file${p.files.length === 1 ? "" : "s"}`);
     fact("Free disk", `${formatBytes(p.freeBytes)} (needs ${formatBytes(p.needBytes)})`);
     box.append(facts);
@@ -403,15 +404,15 @@ export function ModelImport(): HTMLElement {
       const badge = el(
         "span",
         `model-card__badge${m.active ? " model-card__badge--active" : m.verdict.runnable === "yes" ? "" : " model-card__badge--pending"}`,
-        m.active ? "Active" : m.verdict.runnable === "yes" ? "Ready" : "Stored",
+        m.active ? (m.uncensored?.active ? "Active · uncensored" : "Active") : m.verdict.runnable === "yes" ? "Ready" : "Stored",
       );
       bottom.append(badge);
-      if (m.verdict.runnable === "yes" && !m.active) {
-        const use = button("Use this model", "primary", async () => {
+      const offer = (text: string, kind: "primary" | "ghost", uncensored = false): void => {
+        const use = button(text, kind, async () => {
           use.disabled = true;
           use.textContent = "Switching…";
           try {
-            const r = await useImportedModel(m.name);
+            const r = await useImportedModel(m.name, uncensored);
             toast(r.message, r.applied ? "success" : "info", 9000);
             window.dispatchEvent(new CustomEvent("krull:models-changed"));
           } catch (err) {
@@ -420,8 +421,17 @@ export function ModelImport(): HTMLElement {
           await refreshList();
         });
         bottom.append(use);
+      };
+      if (m.verdict.runnable === "yes") {
+        if (!m.active) offer(m.uncensored?.available ? "Use the normal version" : "Use this model", "primary");
+        else if (m.uncensored?.active) offer("Switch to the normal version", "ghost");
+        if (m.uncensored?.available && !m.uncensored.active) offer("Use the uncensored version", "ghost", true);
       }
-      li.append(top, facts, why, bottom);
+      li.append(top, facts, why);
+      if (m.uncensored?.available) {
+        li.append(el("p", "model-card__best-for", "The uncensored version has the model's refusals edited out, so it answers requests the normal one turns down."));
+      }
+      li.append(bottom);
       ul.append(li);
     }
     listWrap.replaceChildren(el("h3", "import-list__title", "Imported models"), ul);

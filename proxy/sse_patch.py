@@ -196,6 +196,13 @@ UPSTREAM_TIMEOUT_SECONDS = (
 # Bearer key for an OpenAI upstream launched with one (Strata). Empty sends
 # no Authorization header. Never logged.
 UPSTREAM_API_KEY = os.environ.get("UPSTREAM_API_KEY", "").strip()
+# Crucible (krull-crucible) needs two things no other engine does, so both hang
+# on the engine's name: one system message (one_system_message below), and its
+# own model id, where the other engines take any. LiteLLM's routes keep the
+# starter model's id, because ./krull update refuses to run on a changed
+# litellm/config.yaml; UPSTREAM_MODEL (.env KRULL_MODEL) replaces it.
+UPSTREAM_IS_CRUCIBLE = os.environ.get("UPSTREAM_ENGINE", "").strip().lower() == "crucible"
+UPSTREAM_MODEL = os.environ.get("UPSTREAM_MODEL", "").strip()
 # Log label only; "Ollama" keeps today's log text byte-identical.
 _UPSTREAM_LABEL = "Ollama" if UPSTREAM_API == "ollama" else "OpenAI upstream"
 
@@ -253,6 +260,8 @@ def _client_overflow_message(message: str) -> str:
         m = pattern.search(message)
         if m:
             return f"prompt is too long: {m.group(1)} tokens > {m.group(2)} maximum"
+    if "exceeds the context window" in message:  # Crucible
+        return f"prompt is too long: {message}"
     return message
 
 
@@ -6947,6 +6956,48 @@ def ollama_response_to_chat(ollama_resp: dict, model: str = "") -> dict:
 
 # ── OpenAI Chat Completions upstream (UPSTREAM_API=openai) ────────────────
 
+# System blocks that belong to the question after them, also to the first one.
+_QUESTION_TAGS = (LOOKUP_TAG, EXAMPLES_TAG)
+
+
+def one_system_message(messages: list) -> list:
+    """The messages with one system message, first, for Crucible, which
+    answers 400 to any other. functions/single_system.py does the same for
+    Open WebUI, which asks the engine directly; keep the two alike.
+
+    The system messages at the start are joined. A later one, or one that
+    belongs to a question, stays where it is, as user text in
+    <system-reminder> tags: moved to the front it would change the start of
+    the prompt, ahead of the tool list, and the engine would read all of it
+    again. The engine joins neighbouring user messages itself. One between a
+    tool call and its results waits until after them, since the engine takes
+    the results only together."""
+    front, waiting, out = [], [], []
+    for m in messages:
+        if m.get("role") == "system":
+            text = _content_text(m.get("content"))
+            if not text.strip():
+                continue
+            if not out and not text.startswith(_QUESTION_TAGS):
+                front.append(text)
+            else:
+                waiting.append({"role": "user", "content": f"<system-reminder>\n{text}\n</system-reminder>"})
+            continue
+        if m.get("role") != "tool":
+            out += waiting
+            waiting = []
+        out.append(m)
+    head = [{"role": "system", "content": "\n\n".join(front)}] if front else []
+    return head + out + waiting
+
+
+def _crucible_model(asked: str) -> str:
+    """The id to ask Crucible for: the one chosen in Krull, unless the caller
+    named one of this engine's own (normal, or -ablit for uncensored)."""
+    base = UPSTREAM_MODEL.removesuffix("-ablit")
+    return asked if not base or asked in (base, f"{base}-ablit") else UPSTREAM_MODEL
+
+
 def chat_to_openai_request(chat_body: dict) -> dict:
     """Convert a Chat Completions request to the body sent to an OpenAI
     Chat Completions upstream. Built FROM chat_to_ollama_request so every
@@ -6972,8 +7023,13 @@ def chat_to_openai_request(chat_body: dict) -> dict:
             msg["tool_calls"] = fixed_tcs
         messages.append(msg)
 
+    model = ollama_body["model"]
+    if UPSTREAM_IS_CRUCIBLE:
+        messages = one_system_message(messages)
+        model = _crucible_model(model)
+
     body = {
-        "model": ollama_body["model"],
+        "model": model,
         "messages": messages,
         "stream": ollama_body["stream"],
         "temperature": opts["temperature"],

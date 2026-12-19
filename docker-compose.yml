@@ -257,6 +257,82 @@ services:
       start_period: 20m
     stop_grace_period: 60s
 
+  # GPU inference engine for Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on
+  # AMD Strix Halo (gfx1151): Crucible, engine and API in one container.
+  # Started only on the crucible backend: scripts/detect-backend.sh writes
+  # COMPOSE_PROFILES=crucible when .env KRULL_ACTIVE_MODEL names an imported
+  # model whose krull-model.json says crucible, on a Strix Halo with /dev/kfd
+  # up and enough memory (KRULL_CRUCIBLE_MIN_GIB). Never the default.
+  #
+  # Image pinned by digest to v0.49.0 (read 2026-12-19). Mounts, network and
+  # devices as for halogen: one read-only folder, engine-internal only, no
+  # published port, nothing to download. It runs as that folder's owner with
+  # no capabilities. seccomp=unconfined is how it was tested, with ROCm's GPU
+  # calls; not tried without.
+  #
+  # --ablate loads the uncensored add-on when the folder has one
+  # (KRULL_CRUCIBLE_ABLATE). The engine then serves both versions at once, and
+  # each request's model id picks one: <id>, or <id>-ablit for uncensored.
+  # The proxy sends .env KRULL_MODEL. The engine checks the add-on's sha256 and
+  # exits when it is not the file it knows.
+  # --allowed-host: it answers only requests whose Host header is listed, the
+  # second for the health check. --streams 1: one request at a time.
+  # With too little free memory it starts with a smaller context than --ctx
+  # and says so in its log only.
+  crucible:
+    profiles: ["crucible"]
+    image: ${KRULL_CRUCIBLE_IMAGE:-ghcr.io/jaedync/crucible-strix-halo:v0.49.0@sha256:3aa963bb1214bae5f2d27eaef8bf40327b9cb95fd03b555696d9c29fd89e35a3}
+    container_name: krull-crucible
+    restart: "no"
+    networks:
+      - engine-internal
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    user: "${KRULL_CRUCIBLE_USER:-65534:65534}"
+    group_add:
+      - "${KRULL_VIDEO_GID:-video}"
+      - "${KRULL_RENDER_GID:-render}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=unconfined
+    ipc: host
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    volumes:
+      - type: bind
+        source: ./data/models/${KRULL_CRUCIBLE_DIR:-none}
+        target: /models/${KRULL_CRUCIBLE_DIR:-none}
+        read_only: true
+        bind:
+          create_host_path: false
+    command: >-
+      /models/${KRULL_CRUCIBLE_DIR:-none}
+      --host 0.0.0.0 --port 8790
+      --ctx ${KRULL_CONTEXT:-65536} --streams 1
+      --allowed-host krull-crucible:8790 --allowed-host 127.0.0.1:8790
+      ${KRULL_CRUCIBLE_ABLATE:+--ablate /models/$KRULL_CRUCIBLE_ABLATE}
+    # The image has no curl. The port opens only once the model is loaded (14
+    # to 24 s on a 128 GB Strix Halo), and /health answers 503 if the engine stops.
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/8790 &&
+          printf 'GET /health HTTP/1.1\r\nHost: 127.0.0.1:8790\r\nConnection: close\r\n\r\n' >&3 &&
+          read -r _ code _ <&3 && [ "$$code" = 200 ]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+      start_period: 5m
+    stop_grace_period: 60s
+
   # On-demand Heretic tool (./krull heretic, scripts/heretic.sh): makes a
   # Heretic-modified BF16 Qwen4-35B-A3B and has `halogen quant` turn it into
   # an imported Halogen (.hgn) model. Never part of the running stack: profile
@@ -313,8 +389,8 @@ services:
   # to stay offline; a config whose data is not cached stops with a message
   # naming it. No HF_TOKEN. The device, group, ipc and seccomp settings copy
   # Halogen's own `halogen quant` invocation (docs/quantize.md), the same GPU
-  # and ROCm userspace; seccomp=unconfined sits on the two GPU tool services
-  # only, never on the always-on engine. scripts/heretic.sh passes the host
+  # and ROCm userspace; of the engines only crucible, which nothing
+  # starts by default, has seccomp=unconfined too. scripts/heretic.sh passes the host
   # devices' group ids, since the tools run as the repo owner. No build:
   # scripts/heretic.sh builds krull-heretic through the heretic service first.
   heretic-gpu:
@@ -506,6 +582,9 @@ services:
         condition: service_started
         required: false
       halogen:
+        condition: service_started
+        required: false
+      crucible:
         condition: service_started
         required: false
     restart: "no"
@@ -737,6 +816,9 @@ services:
       halogen:
         condition: service_started
         required: false
+      crucible:
+        condition: service_started
+        required: false
     restart: "no"
     ports:
       # Loopback only: callers are the compose network (LiteLLM) and
@@ -775,6 +857,10 @@ services:
       - UPSTREAM_API=${UPSTREAM_API:-openai}
       - UPSTREAM_URL=${UPSTREAM_URL:-http://krull-llm:8090/v1}
       - UPSTREAM_TIMEOUT_SECONDS=${UPSTREAM_TIMEOUT_SECONDS:-}
+      # Crucible only: the proxy joins the system messages and asks for this
+      # model id (normal or uncensored). It ignores both on the other engines.
+      - UPSTREAM_ENGINE=${KRULL_BACKEND:-}
+      - UPSTREAM_MODEL=${KRULL_MODEL:-}
       # Strata's API key (empty on llamacpp, which runs without one).
       - UPSTREAM_API_KEY=${KRULL_STRATA_KEY:-}
       - OLLAMA_URL=http://krull-ollama:11434

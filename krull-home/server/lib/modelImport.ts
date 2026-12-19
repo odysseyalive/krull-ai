@@ -12,6 +12,11 @@
  *                   tokenizer/; optional n-gram, drafter and vision files;
  *                   sha256.txt verified when present: halogen-flash-server
  *                   (krull-halogen), AMD Strix Halo (gfx1151) only.
+ *   Mistral 5 Nano  the model's safetensors download: every part of
+ *                   consolidated-*.safetensors with its index, params.json and
+ *                   tekken.json, plus the optional uncensored add-on
+ *                   (CRUCIBLE_ABLATE): Crucible (krull-crucible), AMD Strix
+ *                   Halo with enough memory only.
  * Everything else is refused with a plain reason. Junk (hidden folders such
  * as .cache/ and .git, images, files no engine reads) is listed as skipped
  * and never uploaded. README/LICENSE and small text metadata (*.json, *.txt,
@@ -47,8 +52,8 @@ const DATA_DIR = path.join(REPO, "data");
 export const MODELS_DIR = path.join(DATA_DIR, "models");
 const SYSFS_ROOT = process.env.KRULL_SYSFS_ROOT ?? "/sys";
 
-export type ModelFormat = "gguf" | "hgn";
-export type ModelEngine = "llamacpp" | "halogen";
+export type ModelFormat = "gguf" | "hgn" | "crucible";
+export type ModelEngine = "llamacpp" | "halogen" | "crucible";
 
 export const ACCEPTED_FORMATS = [
   {
@@ -65,10 +70,17 @@ export const ACCEPTED_FORMATS = [
     engine: "Halogen",
     runsOn: "AMD Strix Halo GPU only, such as the ROG Z13.",
   },
+  {
+    format: "Mistral 5 Nano (safetensors)",
+    recognisedBy:
+      "The folder of NemoChonk-Nano-95B-A7B-Preview as downloaded: the consolidated .safetensors parts with their index, params.json and tekken.json. With ablation/abliteration_edit.safetensors inside, the uncensored version can be chosen too.",
+    engine: "Crucible",
+    runsOn: "AMD Strix Halo GPU only, with 80 GiB or more of memory.",
+  },
 ];
 
 export const REFUSED_FORMATS =
-  "Not accepted: Hugging Face safetensors folders, Ollama model folders, and Strata packs (Strata installs its own).";
+  "Not accepted: other Hugging Face safetensors folders, Ollama model folders, and Strata packs (Strata installs its own).";
 
 /** Folder and file names: plain, no leading dot (staging is .import-*), as detect-backend.sh requires. */
 const NAME_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
@@ -101,6 +113,8 @@ export interface Classified {
   main: string;
   /** GGUF only: the draft model beside it (speculative decoding), never the main file. */
   draft?: string;
+  /** Mistral 5 Nano only: the add-on file its uncensored version needs. */
+  ablate?: string;
   files: ManifestFile[];
   skipped: Array<{ path: string; reason: string }>;
   totalBytes: number;
@@ -119,6 +133,10 @@ const SPLIT_RE = /^(.+)-(\d{5})-of-(\d{5})\.gguf$/i;
  */
 const DRAFT_NAME = /(^|[-_.\s])(draft(er)?|dflash\d?|eagle3|dspark|lilicorr|speculator)([-_.\s]|$)|^mtp[-_.]/i;
 const HGN_SIDE = /(-ngram|-drafter[^/]*|-vision)\.hgn$/i;
+/** Mistral 5 Nano as Mistral publishes it; the index is the manifest's main file. */
+const CRUCIBLE_INDEX = "consolidated.safetensors.index.json";
+const CRUCIBLE_PART = /^consolidated-(\d{5})-of-(\d{5})\.safetensors$/;
+const CRUCIBLE_ABLATE = "ablation/abliteration_edit.safetensors";
 
 function checkPath(p: unknown): string {
   if (typeof p !== "string" || p.length === 0 || p.length > MAX_PATH) {
@@ -179,6 +197,8 @@ export function classify(input: unknown): Classified {
   const safetensors = has(/\.safetensors$/i) || has(/(^|\/)pytorch_model[^/]*\.bin$/i);
   const ollama = has(/(^|\/)blobs\/sha256[-:][0-9a-f]+$/i) || has(/(^|\/)manifests\/registry\.ollama\.ai\//i);
 
+  const crucible = [CRUCIBLE_INDEX, "params.json", "tekken.json"].every((p) => seen.has(p));
+
   const files: ManifestFile[] = [];
   const skipped: Array<{ path: string; reason: string }> = [];
   for (const f of all) {
@@ -186,7 +206,7 @@ export function classify(input: unknown): Classified {
     const base = parts[parts.length - 1];
     if (parts.some((s) => s.startsWith("."))) skipped.push({ path: f.path, reason: "hidden (cache or git data)" });
     else if (IMAGE_EXT.test(base)) skipped.push({ path: f.path, reason: "image" });
-    else if (/\.(gguf|hgn)$/i.test(base) || parts[0] === "tokenizer" || DOC_NAME.test(base) || META_EXT.test(base)) files.push(f);
+    else if (/\.(gguf|hgn)$/i.test(base) || parts[0] === "tokenizer" || (crucible && (CRUCIBLE_PART.test(f.path) || f.path === CRUCIBLE_ABLATE)) || DOC_NAME.test(base) || META_EXT.test(base)) files.push(f);
     else skipped.push({ path: f.path, reason: "not used by the engine" });
   }
 
@@ -196,7 +216,8 @@ export function classify(input: unknown): Classified {
   const hgns = top(/\.hgn$/i);
 
   if (ggufs.length && hgns.length) refuse("This folder holds both GGUF and Halogen files. Choose a folder with one model.");
-  if (!ggufs.length && !hgns.length) {
+  if (crucible && (ggufs.length || hgns.length)) refuse("This folder holds Mistral 5 Nano and another model. Choose a folder with one model.");
+  if (!ggufs.length && !hgns.length && !crucible) {
     if (nested.length) {
       refuse(`The model files sit in a subfolder (${nested[0].path}). Choose that subfolder instead.`);
     }
@@ -210,7 +231,19 @@ export function classify(input: unknown): Classified {
   let format: ModelFormat;
   let main: string;
   let draft: string | undefined;
-  if (ggufs.length) {
+  let ablate: string | undefined;
+  if (crucible) {
+    format = "crucible";
+    main = CRUCIBLE_INDEX;
+    const parts = files.map((f) => CRUCIBLE_PART.exec(f.path)).filter((m) => m !== null);
+    const total = parseInt(parts[0]?.[2] ?? "0", 10);
+    const have = new Set(parts.filter((m) => parseInt(m[2], 10) === total).map((m) => parseInt(m[1], 10)));
+    const missing = Array.from({ length: Math.min(total, MAX_FILES) }, (_, k) => k + 1).filter((k) => !have.has(k));
+    if (!total || missing.length || parts.length !== total) {
+      refuse(`The model is incomplete: it has ${parts.length} of ${total || "its"} consolidated .safetensors parts${missing.length ? ` (missing ${missing.slice(0, 20).join(", ")})` : ""}. Finish the download first.`);
+    }
+    if (files.some((f) => f.path === CRUCIBLE_ABLATE)) ablate = CRUCIBLE_ABLATE;
+  } else if (ggufs.length) {
     format = "gguf";
     const weights = ggufs.filter((f) => !/^mmproj/i.test(f.path));
     if (!weights.length) refuse("This folder only has an mmproj vision file, not the model itself.");
@@ -269,9 +302,10 @@ export function classify(input: unknown): Classified {
   }
   return {
     format: format!,
-    engine: format! === "gguf" ? "llamacpp" : "halogen",
+    engine: ({ gguf: "llamacpp", hgn: "halogen", crucible: "crucible" } as const)[format!],
     main: main!,
     ...(draft ? { draft } : {}),
+    ...(ablate ? { ablate } : {}),
     files,
     skipped,
     totalBytes: files.reduce((a, f) => a + f.bytes, 0),
@@ -402,6 +436,12 @@ function finish() {
       if (arch === "dflash" || arch === "eagle3") fail(7, f.path + " is a draft model (" + arch + "), not the model itself. Import it together with its model, with the word draft in its file name.");
     }
   }
+  if (op.format === "crucible") {
+    // Other Mistral models come as the same files; Krull runs Crucible for this one only.
+    let p = null;
+    try { p = JSON.parse(readSmall(path.join(st, "params.json"), 1 << 20) || "null"); } catch (_) {}
+    if (!p || p.n_layers !== 72 || p.dim !== 3072 || !p.moe || p.moe.num_experts !== 512) fail(7, "This is not Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview): params.json describes another model. It is the only safetensors model Krull runs.");
+  }
   const sums = {};
   const sumFile = op.files.find((f) => f.path === "sha256.txt");
   if (sumFile) {
@@ -432,7 +472,7 @@ function finish() {
     }
   }
   const files = op.files.map((f) => (sums[f.path] ? { path: f.path, bytes: f.bytes, sha256: sums[f.path] } : { path: f.path, bytes: f.bytes }));
-  const manifest = { format: op.format, engine: op.engine, main: op.main, draft: op.draft, files, importedAt: op.importedAt, source: "import" };
+  const manifest = { format: op.format, engine: op.engine, main: op.main, draft: op.draft, ablate: op.ablate, files, importedAt: op.importedAt, source: "import" };
   fs.unlinkSync(path.join(st, ".krull-import.json"));
   writeNew(path.join(st, "krull-model.json"), JSON.stringify(manifest, null, 2) + "\\n");
   const target = path.join(op.models, op.name);
@@ -569,6 +609,8 @@ export interface Here {
   /** true: AMD Strix Halo (gfx1151) seen in sysfs; false: not there; null: sysfs unreadable. */
   strixHalo: boolean | null;
   activeModel: string | null;
+  /** KRULL_UNCENSORED=1: Mistral 5 Nano's uncensored version is the one Krull uses. */
+  uncensored: boolean;
 }
 
 async function readText(p: string): Promise<string | null> {
@@ -621,6 +663,7 @@ export async function whereAmI(): Promise<Here> {
     backend: getValue(env, "KRULL_BACKEND") || null,
     strixHalo: await detectStrixHalo(),
     activeModel: NAME_RE.test(active) ? active : null,
+    uncensored: getValue(env, "KRULL_UNCENSORED") === "1",
   };
 }
 
@@ -633,6 +676,15 @@ export const HALOGEN_ELSEWHERE =
   "This is a Halogen pack. It needs an AMD Strix Halo GPU, such as the ROG Z13, and this machine does not have one. It is stored and ready to use on that machine.";
 
 export function verdict(engine: ModelEngine, here: Here): Verdict {
+  if (engine === "crucible") {
+    if (here.backend === "halogen" || here.backend === "crucible" || here.strixHalo === true) {
+      return { runnable: "yes", why: "Runs on this machine's AMD Strix Halo GPU with Crucible, if it has 80 GiB or more of memory." };
+    }
+    return {
+      runnable: here.strixHalo === false ? "no" : "unknown",
+      why: `This is Mistral 5 Nano, which needs an AMD Strix Halo GPU, such as the ROG Z13, with 80 GiB or more of memory. ${here.strixHalo === false ? "This machine does not have one." : "Krull cannot see this machine's GPU from inside its container, so it cannot offer to switch here."} It is stored and ready to use on that machine.`,
+    };
+  }
   if (engine === "llamacpp") return { runnable: "yes", why: "Runs on this machine with llama.cpp: on the GPU when the model fits its memory, otherwise on the CPU." };
   if (here.backend === "halogen" || here.strixHalo === true) {
     return { runnable: "yes", why: "Runs on this machine's AMD Strix Halo GPU with Halogen." };
@@ -670,6 +722,7 @@ function meta(s: Session) {
     engine: s.engine,
     main: s.main,
     draft: s.draft,
+    ablate: s.ablate,
     files: s.files,
     skipped: s.skipped,
     totalBytes: s.totalBytes,
@@ -887,6 +940,7 @@ export async function finishImport(id: string): Promise<void> {
           engine: s.engine,
           main: s.main,
           draft: s.draft,
+          ablate: s.ablate,
           files: s.files,
           importedAt: new Date().toISOString(),
           meta: meta(s),
@@ -935,6 +989,8 @@ export interface ImportedModel {
   importedAt: string | null;
   active: boolean;
   verdict: Verdict;
+  /** Mistral 5 Nano: whether the uncensored version can be chosen, and whether it is the one in use. */
+  uncensored?: { available: boolean; active: boolean };
 }
 
 export async function listImported(): Promise<{ models: ImportedModel[]; here: Here }> {
@@ -947,7 +1003,7 @@ export async function listImported(): Promise<{ models: ImportedModel[]; here: H
     const engine = manifest.engine;
     const main = manifest.main;
     if (!NAME_RE.test(name)) continue;
-    if (!((fmt === "gguf" && engine === "llamacpp") || (fmt === "hgn" && engine === "halogen"))) continue;
+    if (!((fmt === "gguf" && engine === "llamacpp") || (fmt === "hgn" && engine === "halogen") || (fmt === "crucible" && engine === "crucible"))) continue;
     if (typeof main !== "string" || !MAIN_RE.test(main)) continue;
     const files = Array.isArray(manifest.files) ? (manifest.files as Array<{ bytes?: unknown }>) : [];
     models.push({
@@ -959,6 +1015,9 @@ export async function listImported(): Promise<{ models: ImportedModel[]; here: H
       importedAt: typeof manifest.importedAt === "string" ? manifest.importedAt : null,
       active: here.activeModel === name,
       verdict: verdict(engine, here),
+      ...(fmt === "crucible"
+        ? { uncensored: { available: typeof manifest.ablate === "string", active: here.activeModel === name && here.uncensored && typeof manifest.ablate === "string" } }
+        : {}),
     });
   }
   models.sort((a, b) => a.name.localeCompare(b.name));
@@ -967,7 +1026,7 @@ export async function listImported(): Promise<{ models: ImportedModel[]; here: H
 
 const DETECT_TIMEOUT_MS = 60_000;
 
-/** scripts/detect-backend.sh as the repo owner; returns its KEY=VALUE lines. */
+/** scripts/detect-backend.sh as the repo owner; returns its KEY=VALUE lines, and what it noted ("# ...") under "notes". */
 async function detectBackend(write: boolean): Promise<Record<string, string>> {
   const who = await owner();
   return new Promise((resolve, reject) => {
@@ -985,7 +1044,7 @@ async function detectBackend(write: boolean): Promise<Record<string, string>> {
     child.on("error", (e) => reject(new Error(`detect-backend.sh did not start: ${e.message}`)));
     child.on("close", (code) => {
       if (code !== 0) return reject(new Error(`detect-backend.sh exited ${code}: ${err.trim().split("\n").pop() ?? ""}`));
-      const kv: Record<string, string> = {};
+      const kv: Record<string, string> = { notes: err };
       for (const line of out.split("\n")) {
         const m = /^([A-Z_][A-Z0-9_]*)=(.*)$/.exec(line.trim());
         if (m) kv[m[1]] = m[2];
@@ -1000,6 +1059,7 @@ const ENGINE: Record<string, { container: EngineContainer; label: string }> = {
   llamacpp: { container: "krull-llm", label: "llama.cpp on the CPU" },
   vulkan: { container: "krull-llm-vulkan", label: "llama.cpp on the GPU" },
   halogen: { container: "krull-halogen", label: "Halogen" },
+  crucible: { container: "krull-crucible", label: "Crucible" },
 };
 
 /**
@@ -1032,17 +1092,25 @@ export function llamaCommand(old: string[], kv: Record<string, string>): string[
  *   3. Same engine: recreate the engine container with the new model path.
  *      Engine switch: stop the old engine (compose up would leave it
  *      running) and ask for ./krull start, which also repoints chat.
+ * Mistral 5 Nano has two versions: `uncensored` picks one, saved as .env
+ * KRULL_UNCENSORED. The engine serves both, so only the id that chat and the
+ * coding clients ask for changes, which ./krull start does.
  */
-export async function useImported(name: string): Promise<{ applied: boolean; message: string }> {
+export async function useImported(name: string, uncensored = false): Promise<{ applied: boolean; message: string }> {
   checkName(name);
   const { models, here } = await listImported();
   const m = models.find((x) => x.name === name);
   if (!m) throw new ImportError(404, `No imported model named "${name}".`);
   if (m.verdict.runnable !== "yes") throw new ImportError(409, m.verdict.why);
+  if (uncensored && !m.uncensored?.available) throw new ImportError(409, `"${name}" has no uncensored version in its folder.`);
 
   const env = path.join(REPO, ".env");
-  const set = await runWorker({ op: "envset", file: env, key: "KRULL_ACTIVE_MODEL", value: name }, { timeoutMs: 30_000 });
-  if (set.code !== 0) throw workerError(set, "Writing .env");
+  const save = async (key: string, value: string): Promise<void> => {
+    const set = await runWorker({ op: "envset", file: env, key, value }, { timeoutMs: 30_000 });
+    if (set.code !== 0) throw workerError(set, "Writing .env");
+  };
+  await save("KRULL_ACTIVE_MODEL", name);
+  if (m.engine === "crucible") await save("KRULL_UNCENSORED", uncensored ? "1" : "0");
 
   const { backend: before, context: contextBefore } = await readEngineConfig();
   const dry = await detectBackend(false);
@@ -1059,6 +1127,13 @@ export async function useImported(name: string): Promise<{ applied: boolean; mes
   }
   const wrote = await detectBackend(true);
   const expected = `${name}/${m.main}`;
+  if (wrote.KRULL_MODEL_FILE !== expected && m.engine === "crucible") {
+    const why = wrote.notes.split("\n").find((l) => l.includes(`model ${name} `))?.replace(/^# /, "");
+    return {
+      applied: false,
+      message: `Saved "${name}" as the active model, but the hardware check did not pick it: ${why ?? "run ./krull start on the host to see why"}.`,
+    };
+  }
   if (wrote.KRULL_MODEL_FILE !== expected) {
     return {
       applied: false,
@@ -1066,12 +1141,19 @@ export async function useImported(name: string): Promise<{ applied: boolean; mes
     };
   }
   const { container, label } = ENGINE[wrote.KRULL_BACKEND];
+  const version = m.engine === "crucible" ? ` (${uncensored ? "the uncensored" : "the normal"} version)` : "";
   if (before !== wrote.KRULL_BACKEND) {
     const old = before ? ENGINE[before]?.container : undefined;
     if (old) await stopEngine(old).catch(() => undefined);
     return {
       applied: false,
-      message: `Saved "${name}" and switched the engine to ${label}. Run ./krull start on the host to start it and point chat at it.`,
+      message: `Saved "${name}"${version} and switched the engine to ${label}. Run ./krull start on the host to start it and point chat at it.`,
+    };
+  }
+  if (container === "krull-crucible") {
+    return {
+      applied: false,
+      message: `Saved "${name}"${version}. Run ./krull start on the host: chat, krull-claude and krull-opencode use it from then on.`,
     };
   }
   if ((await getContainerState(container)) === "missing") {

@@ -25,6 +25,10 @@ backend="$(env_get KRULL_BACKEND)"
 model="$(env_get KRULL_MODEL)"
 context="$(env_get KRULL_CONTEXT | grep -oE '[0-9]+' | head -1)"
 
+if [ "$backend" = crucible ]; then
+  echo "krull-codex can't reach Crucible, which publishes no port on this machine. Use krull-claude or krull-opencode." >&2
+  exit 1
+fi
 if [ "$backend" = strata ]; then
   port="${KRULL_STRATA_PORT:-$(env_get KRULL_STRATA_PORT)}"
   base_url="http://127.0.0.1:${port:-8080}/v1"

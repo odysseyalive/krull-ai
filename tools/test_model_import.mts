@@ -1,7 +1,7 @@
 /**
- * Checks the GGUF side of krull-home/server/lib/modelImport.ts: which file
- * becomes the model, which the draft, what is refused, and the engine command
- * for a switch. Imports into a temp folder; no network, no Docker. Run, with
+ * Checks krull-home/server/lib/modelImport.ts on GGUFs and on Mistral 5 Nano
+ * (Crucible): which file becomes the model, which the draft, what is refused,
+ * and what a switch changes. Imports into a temp folder; no network, no Docker. Run, with
  * krull-home's packages installed:
  *
  *     cd krull-home && npx tsx ../tools/test_model_import.mts
@@ -107,6 +107,77 @@ await check("switching models replaces the vision and draft files and keeps the 
   assert.deepEqual(plain, ["-m", "/models/b/b.gguf", "-c", "32768", ...tail]);
   const back = lib.llamaCommand(plain, { KRULL_MODEL_FILE: "a/a.gguf", KRULL_CONTEXT: "65536", KRULL_MMPROJ_FILE: "a/mmproj.gguf", KRULL_DRAFT_FILE: "a/d.gguf", KRULL_DRAFT_TYPE: "draft-dflash" });
   assert.deepEqual(back, old);
+});
+
+const PARTS = { "consolidated-00001-of-00002.safetensors": 90, "consolidated-00002-of-00002.safetensors": 10 };
+const NANO = { ...PARTS, "consolidated.safetensors.index.json": 5, "params.json": 5, "tekken.json": 5 };
+const ABLATE = "ablation/abliteration_edit.safetensors";
+await check("Mistral 5 Nano: its index is the main file, the add-on is kept, junk is not", () => {
+  const c = lib.classify(files({ ...NANO, [ABLATE]: 3, "README.md": 1, "logo.png": 1, "other/extra.safetensors": 9, ".cache/x": 1 }));
+  assert.deepEqual([c.format, c.engine, c.main, c.ablate, c.draft], ["crucible", "crucible", "consolidated.safetensors.index.json", ABLATE, undefined]);
+  assert.deepEqual(c.files.map((f) => f.path).sort(), [...Object.keys(NANO), ABLATE, "README.md"].sort());
+  assert.equal(lib.classify(files(NANO)).ablate, undefined);
+});
+await check("refused: Mistral 5 Nano with parts missing or beside a GGUF, and other safetensors folders", () => {
+  const { "consolidated-00002-of-00002.safetensors": _, ...cut } = NANO;
+  refused(cut, /incomplete: it has 1 of 2 .*missing 2/);
+  refused({ ...NANO, "consolidated-00001-of-00003.safetensors": 1 }, /incomplete/);
+  refused({ "consolidated.safetensors.index.json": 5, "params.json": 5, "tekken.json": 5 }, /incomplete/);
+  refused({ ...NANO, "m.gguf": 5 }, /Mistral 5 Nano and another model/);
+  refused({ "model-00001-of-00002.safetensors": 5, "config.json": 1 }, /Hugging Face safetensors folder/);
+});
+const nanoFiles = (params: object): Record<string, Buffer> => ({
+  ...Object.fromEntries([...Object.keys(NANO), ABLATE].map((f) => [f, Buffer.from("x")])),
+  "params.json": Buffer.from(JSON.stringify(params)),
+});
+await check("another Mistral model in the same file layout is refused by its params.json", async () => {
+  const s = await importAll("other-mistral", nanoFiles({ dim: 4096, n_layers: 32 }));
+  assert.equal(s.state, "failed");
+  assert.match(s.error ?? "", /not Mistral 5 Nano/);
+});
+const envFile = path.join(repo, ".env");
+const env = () => fs.readFileSync(envFile, "utf8");
+await check("both versions can be chosen, normal unless asked", async () => {
+  const s = await importAll("nano", nanoFiles({ dim: 3072, n_layers: 72, moe: { num_experts: 512 } }));
+  assert.equal(s.state, "done", s.error ?? "");
+  // A stand-in for the hardware check: the real one is tested by tools/test_detect_backend.sh.
+  fs.mkdirSync(path.join(repo, "scripts"));
+  const detect = (file: string, note: string) =>
+    fs.writeFileSync(path.join(repo, "scripts/detect-backend.sh"), `echo KRULL_BACKEND=crucible; echo KRULL_MODEL_FILE=${file}; echo "# ${note}" >&2\n`);
+  detect("nano/consolidated.safetensors.index.json", "");
+  // Crucible already in use, so no container is touched.
+  fs.writeFileSync(envFile, "KRULL_BACKEND=crucible\n");
+  const listed = async () => (await lib.listImported()).models.find((m) => m.name === "nano")!;
+  assert.deepEqual((await listed()).uncensored, { available: true, active: false });
+
+  const normal = await lib.useImported("nano");
+  assert.match(normal.message, /the normal version.*\.\/krull start/);
+  assert.match(env(), /^KRULL_ACTIVE_MODEL=nano$/m);
+  assert.match(env(), /^KRULL_UNCENSORED=0$/m);
+
+  const un = await lib.useImported("nano", true);
+  assert.match(un.message, /the uncensored version.*\.\/krull start/);
+  assert.match(env(), /^KRULL_UNCENSORED=1$/m);
+  assert.deepEqual((await listed()).uncensored, { available: true, active: true });
+
+  detect("", "imported model nano needs 80 GiB of unified memory on Crucible and this machine has 62; using the engine picked above");
+  assert.match((await lib.useImported("nano")).message, /did not pick it: .*needs 80 GiB/);
+  await assert.rejects(lib.useImported("with-draft", true), /no uncensored version/);
+});
+await check("Crucible only where a Strix Halo is, with the reason elsewhere", () => {
+  const here = { backend: "strata", strixHalo: false, activeModel: null, uncensored: false } as const;
+  assert.equal(lib.verdict("crucible", here).runnable, "no");
+  assert.match(lib.verdict("crucible", here).why, /needs an AMD Strix Halo GPU/);
+  assert.equal(lib.verdict("crucible", { ...here, strixHalo: true }).runnable, "yes");
+});
+await check("chat gets the chosen version's id, never the first listed", async () => {
+  const { pickEngineModelId } = await import("../krull-home/server/lib/models.js");
+  const ids = ["nano-95b", "nano-95b-ablit"];
+  const cfg = { backend: "crucible", model: "nano-95b", variant: "", context: 65536, upstreamUrl: "", activeModel: "nano", modelFile: "" } as const;
+  assert.equal(pickEngineModelId(ids, cfg), "nano-95b");
+  assert.equal(pickEngineModelId(ids, { ...cfg, model: "nano-95b-ablit" }), "nano-95b-ablit");
+  assert.equal(pickEngineModelId(["nano-95b"], { ...cfg, model: "nano-95b-ablit" }), undefined);
+  assert.equal(pickEngineModelId(["x", "Qwen4-a.gguf"], { ...cfg, backend: "llamacpp" }), "Qwen4-a.gguf");
 });
 
 console.log(`All ${passed} checks passed.`);

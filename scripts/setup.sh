@@ -230,6 +230,13 @@ install_function \
     "$FUNCTIONS_DIR/voice_guard.py" \
     "filter"
 
+install_function \
+    "single_system" \
+    "Single System Message" \
+    "Joins the system messages for Crucible, which takes only one; does nothing on the other engines" \
+    "$FUNCTIONS_DIR/single_system.py" \
+    "filter"
+
 # --- Disable auxiliary task generation ---
 # Open WebUI fires a separate /api/chat call for each of: chat title,
 # chat tags, follow-up question suggestions, and chat autocomplete.
@@ -471,7 +478,7 @@ def krull_managed(u, k):
         port = parts.port or (443 if parts.scheme == 'https' else 80)
     except ValueError:
         return False
-    return (host in ('krull-llm', 'krull-llm-vulkan', 'krull-halogen')
+    return (host in ('krull-llm', 'krull-llm-vulkan', 'krull-halogen', 'krull-crucible')
             or (host == 'host.docker.internal' and port == strata_port)
             or (host == 'api.openai.com' and not k))
 
@@ -549,9 +556,22 @@ esac
 
 # Default chat model: krull-home's chat-default endpoint asks the engine which
 # model it serves and saves that id as Open WebUI's default. A default the
-# user picked is left alone while Open WebUI still lists it.
+# user picked is left alone while Open WebUI still lists it, except the one
+# this script set before a change of KRULL_MODEL: Crucible lists the normal and
+# the uncensored version at the same time, and chat must follow the switch.
 # The model list goes in on stdin: with many connections it outgrows an env var.
+MODEL_NOW="$(krull_env_get "$ENV_FILE" KRULL_MODEL)"
+MODEL_BEFORE="$(krull_env_get "$PROJECT_DIR/data/.setup-complete" KRULL_MODEL)"
+if [ "$(krull_env_get "$ENV_FILE" KRULL_BACKEND)" = crucible ]; then
+    # It loads in about half a minute, and only then can the default be set.
+    echo "Waiting for krull-crucible to load (3 minutes at most)..."
+    for _ in $(seq 60); do
+        [ "$(docker inspect --format '{{.State.Health.Status}}' krull-crucible 2>/dev/null)" = starting ] || break
+        sleep 3
+    done
+fi
 DEFAULT_STATE=$( { webui_api GET "/api/models" || true; } | \
+    MODEL_NOW="$MODEL_NOW" MODEL_BEFORE="$MODEL_BEFORE" \
     CONFIG="$(webui_api GET "/api/v1/configs/models" || true)" python3 -c "
 import json, os, sys
 try:
@@ -559,7 +579,9 @@ try:
     chosen = [d for d in (json.loads(os.environ.get('CONFIG') or '').get('DEFAULT_MODELS') or '').split(',') if d]
 except (ValueError, AttributeError):
     chosen, ids = [], set()
-print('KEEP' if chosen and all(d in ids for d in chosen) else 'SET')
+before, now = os.environ['MODEL_BEFORE'], os.environ['MODEL_NOW']
+switched = before != now and chosen == [before]
+print('KEEP' if chosen and all(d in ids for d in chosen) and not switched else 'SET')
 " 2>/dev/null) || DEFAULT_STATE="SET"
 if [ "$DEFAULT_STATE" = KEEP ]; then
     echo "[=] Default chat model already set and available"
@@ -661,10 +683,10 @@ fi
 # comment shows the Wayland mount that enables it.
 
 # --- Sentinel: mark setup complete so start.sh won't re-run it on every boot ---
-# It records the engine Open WebUI was pointed at and its window; start.sh
-# re-runs setup when .env no longer matches either (an engine switch), because Open WebUI keeps its saved connection over the env var.
+# It records the engine Open WebUI was pointed at, its window and the model id; start.sh
+# re-runs setup when .env no longer matches one of them (an engine switch), because Open WebUI keeps its saved connection over the env var.
 mkdir -p "$PROJECT_DIR/data"
-{ date -Iseconds; echo "UPSTREAM_URL=$ENGINE_URL"; echo "KRULL_CONTEXT=$(krull_env_get "$ENV_FILE" KRULL_CONTEXT)"; } > "$PROJECT_DIR/data/.setup-complete"
+{ date -Iseconds; echo "UPSTREAM_URL=$ENGINE_URL"; echo "KRULL_CONTEXT=$(krull_env_get "$ENV_FILE" KRULL_CONTEXT)"; echo "KRULL_MODEL=$MODEL_NOW"; } > "$PROJECT_DIR/data/.setup-complete"
 
 echo ""
 echo "============================================"
@@ -678,6 +700,7 @@ echo "    - Auto Web Search (SearXNG)"
 echo "    - Auto Web Fetch (pasted links)"
 echo "    - Kiwix Knowledge Lookup"
 echo "    - Offline Map Search (Photon geocoding)"
+echo "    - Single System Message (Crucible only)"
 echo ""
 echo "  All filters are enabled globally."
 echo "  Adjust settings in Open WebUI:"

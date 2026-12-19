@@ -5,9 +5,11 @@
  * There is no choice to make here. scripts/detect-backend.sh runs on the
  * host (./krull start, ./krull update, ./krull install-model) and writes
  * the engine it picked into .env:
- *   KRULL_BACKEND        strata | llamacpp | vulkan | halogen
- *                        (vulkan: llama.cpp on the GPU, imported GGUFs only)
- *   KRULL_MODEL          qwen4-35b-a3b
+ *   KRULL_BACKEND        strata | llamacpp | vulkan | halogen | crucible
+ *                        (vulkan: llama.cpp on the GPU, imported GGUFs only;
+ *                        crucible: an imported Mistral 5 Nano only)
+ *   KRULL_MODEL          qwen4-35b-a3b, or on crucible the id the engine
+ *                        knows the chosen version by (-ablit: uncensored)
  *   KRULL_MODEL_VARIANT  Strata pack (compact|balanced|ultra) or GGUF quant
  *   KRULL_CONTEXT        context window in tokens
  *   UPSTREAM_URL         the engine's OpenAI API base (ends in /v1)
@@ -28,12 +30,14 @@ const LLM_URL = process.env.KRULL_LLM_URL ?? "http://krull-llm:8090";
 const VULKAN_URL = process.env.KRULL_VULKAN_URL ?? "http://krull-llm-vulkan:8090";
 /* krull-halogen, halogen-flash-server's OpenAI API, on the compose network. */
 const HALOGEN_URL = process.env.KRULL_HALOGEN_URL ?? "http://krull-halogen:8731";
+/* krull-crucible, Crucible's OpenAI API. It answers only to this name and port. */
+const CRUCIBLE_URL = process.env.KRULL_CRUCIBLE_URL ?? "http://krull-crucible:8790";
 
 export const DEFAULT_MODEL = "qwen4-35b-a3b";
 export const MODEL_LABEL = "Qwen4-35B-A3B";
 
-export type Backend = "strata" | "llamacpp" | "vulkan" | "halogen";
-const BACKENDS: readonly string[] = ["strata", "llamacpp", "vulkan", "halogen"];
+export type Backend = "strata" | "llamacpp" | "vulkan" | "halogen" | "crucible";
+const BACKENDS: readonly string[] = ["strata", "llamacpp", "vulkan", "halogen", "crucible"];
 
 export interface EngineConfig {
   /** null until detect-backend.sh has written .env (./krull start). */
@@ -77,6 +81,11 @@ export function isImported(engine: EngineConfig): boolean {
     engine.backend !== "strata" &&
     engine.modelFile.startsWith(`${engine.activeModel}/`)
   );
+}
+
+/** True when the engine serves Mistral 5 Nano and its uncensored version is the one chosen. */
+export function isUncensored(engine: EngineConfig): boolean {
+  return engine.backend === "crucible" && engine.model.endsWith("-ablit");
 }
 
 /**
@@ -245,9 +254,9 @@ export async function probeEngine(
     const modelIds = models?.status === 200 ? modelIdsOf(models.body) : [];
     return { status: modelIds.length > 0 ? "ready" : "loading", modelIds };
   }
-  if (engine.backend === "halogen") {
-    // Loads take minutes; until then the API does not answer /v1/models.
-    const res = await fetchWithTimeout(`${HALOGEN_URL}/v1/models`);
+  if (engine.backend === "halogen" || engine.backend === "crucible") {
+    // Until the model is loaded the API does not answer /v1/models.
+    const res = await fetchWithTimeout(`${engine.backend === "crucible" ? CRUCIBLE_URL : HALOGEN_URL}/v1/models`);
     if (res?.status === 200) {
       const modelIds = modelIdsOf(res.body);
       return { status: modelIds.length > 0 ? "ready" : "loading", modelIds };
@@ -272,8 +281,11 @@ export async function probeEngine(
 /**
  * The id to hand Open WebUI: the one the engine itself reports. llama-server
  * names the model after its file, so prefer an id that mentions the model.
+ * Crucible lists the normal and the uncensored version, and only the one
+ * chosen in Krull (KRULL_MODEL) is right.
  */
-export function pickEngineModelId(modelIds: string[]): string | undefined {
+export function pickEngineModelId(modelIds: string[], engine: EngineConfig): string | undefined {
+  if (engine.backend === "crucible") return modelIds.find((id) => id === engine.model);
   return (
     modelIds.find((id) => /qwen4/i.test(id)) ??
     modelIds.find((id) => id.toLowerCase().includes(DEFAULT_MODEL)) ??
@@ -313,7 +325,7 @@ export async function modelStatus(
   const imported = isImported(engine);
   const base = {
     key: imported ? engine.activeModel! : engine.model,
-    label: imported ? engine.activeModel! : MODEL_LABEL,
+    label: imported ? `${engine.activeModel!}${isUncensored(engine) ? " (uncensored)" : ""}` : MODEL_LABEL,
     backend: engine.backend,
     variant: engine.variant,
     context: engine.context,
@@ -324,7 +336,7 @@ export async function modelStatus(
 
   const probe = await probeEngine(engine, strataKey);
   if (probe.status === "ready") {
-    return { ...base, state: "ready", engineModelId: pickEngineModelId(probe.modelIds) };
+    return { ...base, state: "ready", engineModelId: pickEngineModelId(probe.modelIds, engine) };
   }
   if (engine.backend === "strata") return { ...base, state: "engine-down" };
   if (imported) {

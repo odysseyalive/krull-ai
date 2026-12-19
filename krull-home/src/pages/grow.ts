@@ -680,7 +680,7 @@ export async function GrowPage(): Promise<HTMLElement> {
         tbody.append(sub);
       }
     };
-    const engines: Record<string, string> = { llamacpp: "llama.cpp", halogen: "Halogen", strata: "Strata" };
+    const engines: Record<string, string> = { llamacpp: "llama.cpp", halogen: "Halogen", strata: "Strata", crucible: "Crucible" };
     // /api/models describes the shipped model only while no import is active.
     if (v.shipped && !v.shipped.imported && isInstalled(v.shipped)) {
       row(
@@ -715,7 +715,10 @@ export async function GrowPage(): Promise<HTMLElement> {
         });
         action = use;
       }
-      row(m.name, `${m.format === "hgn" ? "Halogen (.hgn)" : "GGUF"} · ${engines[m.engine] ?? m.engine}`, formatBytes(m.bytes), m.active, action);
+      const format = { hgn: "Halogen (.hgn)", gguf: "GGUF", crucible: "Mistral 5 Nano" }[m.format];
+      const uncensored = m.uncensored?.active ?? false;
+      // Scored apart: the server names the uncensored version's scores <name>-ablit (growScore.ts versionOf).
+      row(m.name, `${format} · ${engines[m.engine] ?? m.engine}${uncensored ? " · uncensored" : ""}`, formatBytes(m.bytes), m.active, action, uncensored ? `${m.name}-ablit` : m.name);
     }
     if (!tbody.children.length) {
       panel.append(el("p", "grow-empty", "No versions on disk yet. ./krull install-model downloads the shipped one."), scores.el);

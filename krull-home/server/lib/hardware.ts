@@ -31,8 +31,8 @@ export interface HardwareEngine {
   /** null until ./krull start has run the hardware check. */
   backend: Backend | null;
   variant: string;
-  /** "strata": a GPU Strata supports. "halogen": AMD Strix Halo with Halogen. "vulkan": llama.cpp on the GPU. "none": CPU. */
-  gpu: "strata" | "halogen" | "vulkan" | "none";
+  /** "strata": a GPU Strata supports. "halogen": AMD Strix Halo with Halogen. "vulkan": llama.cpp on the GPU. "crucible": AMD Strix Halo with Crucible. "none": CPU. */
+  gpu: "strata" | "halogen" | "vulkan" | "crucible" | "none";
   /** Set when the GPU engine is running the model on the CPU, in whole or in part. */
   warning?: string;
 }

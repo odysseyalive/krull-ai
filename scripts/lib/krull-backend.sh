@@ -1,6 +1,6 @@
 #!/bin/bash
-# Shared helpers for the inference-engine backend (Strata, llama.cpp or
-# Halogen). Sourced by scripts/detect-backend.sh, scripts/install-model.sh,
+# Shared helpers for the inference-engine backend (Strata, llama.cpp,
+# Halogen or Crucible). Sourced by scripts/detect-backend.sh, scripts/install-model.sh,
 # scripts/start.sh, scripts/update.sh, scripts/engine.sh and
 # scripts/heretic.sh. No URLs live here: the Kiwix gate
 # scans scripts/lib/*.sh, and the engine URLs are in detect-backend.sh.
@@ -38,6 +38,18 @@ KRULL_HGN_MAIN="qwen4-35b-a3b-ht4.hgn"
 # 64 GB box in with ~12 GiB left for the n-gram cache and keeps a 32 GB box
 # on Strata. Not measured on the hardware yet.
 KRULL_HGN_MIN_GIB=48
+
+# Crucible (krull-crucible) and the one model Krull runs on it, Mistral 5 Nano:
+# the id the engine gives it (with -ablit: the uncensored version, from the
+# add-on file in the same folder), the context it was measured at, and the
+# least unified memory (GiB) detect-backend.sh starts it with. At 64K context
+# it held 58.4 GB (54.4 GiB) with vision on a 128 GB Strix Halo; its prompt
+# cache (2 GiB), its own 9 GiB reserve and ~8 GiB for the rest of the stack and
+# the OS make about 74, and upstream names 96 GB machines as the smallest.
+# Only the 128 GB machine was run.
+KRULL_CRUCIBLE_MODEL="nemochonk-nano-95b-a7b-preview"
+KRULL_CRUCIBLE_CONTEXT=65536
+KRULL_CRUCIBLE_MIN_GIB=80
 
 # krull_hgn_files: prints the pack's files (paths inside the repo and inside
 # $KRULL_HGN_DIR), one per line: checkpoint, n-gram table, draft head v2
@@ -91,12 +103,22 @@ krull_env_unset() {
 # after a switch two engines would share the GPU or the RAM.
 krull_stop_other_engines() {
     local pair
-    for pair in llamacpp:krull-llm vulkan:krull-llm-vulkan halogen:krull-halogen; do
+    for pair in llamacpp:krull-llm vulkan:krull-llm-vulkan halogen:krull-halogen crucible:krull-crucible; do
         [ "${pair%%:*}" != "$1" ] || continue
         [ "$(docker inspect --format '{{.State.Running}}' "${pair#*:}" 2>/dev/null)" = true ] || continue
         echo "[+] Stopping ${pair#*:}, the engine used before"
         docker stop "${pair#*:}" >/dev/null || true
     done
+}
+
+# krull_strata_warning: says so when Strata still runs on the host and holds
+# GPU memory another engine needs; nothing stops it from here.
+krull_strata_warning() {
+    local bin out
+    bin="$(krull_strata_bin)" && [ -n "$bin" ] || return 0
+    out="$("$bin" launch --status 2>&1)" || return 0
+    printf '%s' "$out" | grep -q 'Nothing from' \
+        || echo "[!] Strata is still running on the host and holds GPU memory this model needs; stop it with Strata's own command."
 }
 
 # krull_vulkan_warning: on the vulkan backend, says so when llama-server is

@@ -44,7 +44,7 @@
  * the grader; only one of the two runs at a time (claimEngineJob).
  */
 import path from "node:path";
-import { readEngineConfig, probeEngine, pickEngineModelId, HGN_DIR, type EngineConfig } from "./models.js";
+import { readEngineConfig, probeEngine, pickEngineModelId, isUncensored, HGN_DIR, type EngineConfig } from "./models.js";
 import { readEnvFile, getValue } from "./envFile.js";
 import { readApprovedExamples, readGrow, readScoreFiles, saveScoreFile, type Proof, type TrainingExample } from "./grow.js";
 import { exampleBudget, exampleTurns, examplesNote, pickExamples } from "./growExamples.js";
@@ -118,7 +118,10 @@ export interface ScoreJob {
 
 /** What the engine runs now: the active import, or the shipped model of its backend. */
 export function versionOf(cfg: EngineConfig): { id: string; label: string } | null {
-  if (cfg.activeModel) return { id: cfg.activeModel, label: cfg.activeModel };
+  if (cfg.activeModel) {
+    const [id, label] = isUncensored(cfg) ? [`${cfg.activeModel}-ablit`, `${cfg.activeModel} (uncensored)`] : [cfg.activeModel, cfg.activeModel];
+    return { id, label };
+  }
   if (cfg.backend === "halogen") return { id: HGN_DIR, label: HGN_DIR };
   if (cfg.backend === "llamacpp" || cfg.backend === "strata") {
     const id = `${cfg.model}${cfg.variant ? `-${cfg.variant}` : ""}`;
@@ -142,7 +145,7 @@ export async function engine(cfg: EngineConfig): Promise<Engine> {
     : undefined;
   const probe = await probeEngine(cfg, key);
   if (probe.status === "loading") throw new ScoreError(409, "The engine is still loading the model. Try again in a minute.");
-  const model = pickEngineModelId(probe.modelIds);
+  const model = pickEngineModelId(probe.modelIds, cfg);
   if (probe.status !== "ready" || !model) throw new ScoreError(409, "The engine isn't running. Turn it on with the Engine switch in the top bar.");
   return {
     url: `${cfg.upstreamUrl.replace(/\/+$/, "")}/chat/completions`,

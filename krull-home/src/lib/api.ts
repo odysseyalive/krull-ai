@@ -172,7 +172,7 @@ export async function deletePackage(
   return (await res.json()) as { jobId: string; position: number };
 }
 
-export type Backend = "strata" | "llamacpp" | "vulkan" | "halogen";
+export type Backend = "strata" | "llamacpp" | "vulkan" | "halogen" | "crucible";
 export type ModelState =
   | "ready"
   | "loading"
@@ -217,7 +217,7 @@ export interface HardwareRam {
 export interface HardwareEngine {
   backend: Backend | null;
   variant: string;
-  gpu: "strata" | "halogen" | "vulkan" | "none";
+  gpu: "strata" | "halogen" | "vulkan" | "crucible" | "none";
   /** The GPU engine is running the model on the CPU, in whole or in part. */
   warning?: string;
 }
@@ -262,10 +262,11 @@ export interface ImportVerdict {
 }
 export interface ImportPreview {
   name: string;
-  format: "gguf" | "hgn";
-  engine: "llamacpp" | "halogen";
+  format: "gguf" | "hgn" | "crucible";
+  engine: "llamacpp" | "halogen" | "crucible";
   main: string;
   draft?: string;
+  ablate?: string;
   files: ImportFile[];
   skipped: Array<{ path: string; reason: string }>;
   totalBytes: number;
@@ -286,13 +287,15 @@ export interface ImportStatus {
 }
 export interface ImportedModel {
   name: string;
-  format: "gguf" | "hgn";
-  engine: "llamacpp" | "halogen";
+  format: "gguf" | "hgn" | "crucible";
+  engine: "llamacpp" | "halogen" | "crucible";
   main: string;
   bytes: number;
   importedAt: string | null;
   active: boolean;
   verdict: ImportVerdict;
+  /** Mistral 5 Nano: whether the uncensored version can be chosen, and whether it is the one in use. */
+  uncensored?: { available: boolean; active: boolean };
 }
 
 /** A refusal from the import API: the server's message plus its fields (code, pending, bytes…). */
@@ -387,8 +390,8 @@ export async function fetchImported(): Promise<{ models: ImportedModel[] }> {
   return importJson(await fetch("/api/models/imported"));
 }
 
-export async function useImportedModel(name: string): Promise<{ applied: boolean; message: string }> {
-  return importJson(await fetch(`/api/models/imported/${encodeURIComponent(name)}/use`, { method: "POST" }));
+export async function useImportedModel(name: string, uncensored = false): Promise<{ applied: boolean; message: string }> {
+  return importJson(await fetch(`/api/models/imported/${encodeURIComponent(name)}/use${uncensored ? "?uncensored=1" : ""}`, { method: "POST" }));
 }
 
 async function errorText(res: Response): Promise<string> {

@@ -861,6 +861,9 @@ def test_window_overflow_is_worded_for_clients() -> bool:
         ok = _check("overflow wording", err["message"],
                     "prompt is too long: 1100717 tokens > 1048576 maximum") and ok
         ok = _check("overflow keeps its type", err["type"], "invalid_request_error") and ok
+    crucible = sse_patch._upstream_status_error(
+        400, b'{"error": {"message": "the prompt exceeds the context window of 65536 tokens"}}')
+    ok = _check("overflow wording, Crucible", crucible["message"].startswith("prompt is too long: "), True) and ok
     other = sse_patch._upstream_status_error(400, b'{"error": {"message": "bad tool schema"}}')
     return _check("other errors untouched", other["message"], "bad tool schema") and ok
 
@@ -2731,6 +2734,118 @@ def test_background_jobs() -> bool:
     return ok
 
 
+def _crucible_refuses(messages: list) -> str | None:
+    """Crucible's own rules on message order, as its v0.49.0 source checks
+    them (nemochonk/prompt.rs): one system message, first, and a tool call's
+    results together, as many as there were calls."""
+    owed = 0
+    for i, m in enumerate(messages):
+        if m["role"] == "system" and i:
+            return f"messages[{i}]: use system first"
+        if m["role"] == "tool":
+            owed -= 1
+            if owed < 0:
+                return f"messages[{i}]: a result too many"
+            continue
+        if owed:
+            return f"messages[{i}]: Incomplete tool results."
+        owed = len(m.get("tool_calls") or [])
+    return "Incomplete tool results." if owed else None
+
+
+def test_crucible_single_system_message() -> bool:
+    """Crucible takes one system message, first. Every request to it is
+    reshaped, later turns keep the bytes of earlier ones, and the other
+    engines' requests don't change."""
+    import asyncio
+    import copy
+    print("\n=== Crucible: one system message ===")
+    sp, ok = sse_patch, True
+    base = "nemochonk-nano-95b-a7b-preview"
+    saved = (sp.UPSTREAM_IS_CRUCIBLE, sp.UPSTREAM_MODEL)
+
+    def build(msgs, model="qwen4-35b-a3b", crucible=True):
+        sp.UPSTREAM_IS_CRUCIBLE = crucible
+        before = copy.deepcopy(msgs)
+        body = sp.chat_to_openai_request({"model": model, "messages": msgs, "tools": _OPENCODE_TOOLS})
+        assert msgs == before, "the caller's messages were changed"
+        return body
+
+    def sys_(text):
+        return {"role": "system", "content": text}
+
+    calls = {"role": "assistant", "content": "", "tool_calls": [
+        {"id": c, "type": "function", "function": {"name": "shell", "arguments": "{}"}} for c in ("a", "b")]}
+    res = [{"role": "tool", "tool_call_id": c, "content": c} for c in ("a", "b")]
+    mixed = [sys_("one"), sys_([{"type": "text", "text": "two"}]), sys_(" "), _user("q1"), calls, res[0],
+             sys_("between"), res[1], sys_("after"), _user("q2"), sys_("last")]
+    tag = "<system-reminder>\n%s\n</system-reminder>"
+    try:
+        sp.UPSTREAM_MODEL = base
+        ok = _check("the engine would refuse it as it was", _crucible_refuses(mixed), "messages[1]: use system first") and ok
+        out = build(mixed)["messages"]
+        ok = _check("now it takes it", _crucible_refuses(out), None) and ok
+        ok = _check("order and text", [(m["role"], m["content"]) for m in out], [
+            ("system", "one\n\ntwo"), ("user", "q1"), ("assistant", ""), ("tool", "a"), ("tool", "b"),
+            ("user", tag % "between"), ("user", tag % "after"), ("user", "q2"), ("user", tag % "last")]) and ok
+        ok = _check("no system message: none added", build([_user("q")])["messages"], [_user("q")]) and ok
+        once = sp.one_system_message(mixed)
+        ok = _check("doing it twice changes nothing", sp.one_system_message(once), once) and ok
+
+        ok = _check("other engines: messages as before", build(mixed, crucible=False)["messages"], mixed) and ok
+        ok = _check("other engines: model as before", build(mixed, crucible=False)["model"], "qwen4-35b-a3b") and ok
+
+        for chosen in (base, f"{base}-ablit"):
+            sp.UPSTREAM_MODEL = chosen
+            ok = _check(f"LiteLLM's id becomes {chosen}", build([_user("q")])["model"], chosen) and ok
+            for own in (base, f"{base}-ablit"):
+                ok = _check("  an id of the engine's own is kept", build([_user("q")], own)["model"], own) and ok
+
+        # A coding session through the real filters: a question looked up in
+        # the Library, its tool round, a second question and its tool round.
+        # Each turn must start with the bytes of the one before it.
+        with _LookupWorld() as w:
+            sysmsg = _lookup_sys(_lookup_project())
+            q1 = _user("what's the best way to bake a loaf of bread in a dutch oven so the crust comes out crisp?")
+            turns = [[sysmsg, q1]]
+            turns.append(turns[-1] + _ROUND)
+            turns.append(turns[-1] + [{"role": "assistant", "content": "Use steam."},
+                                      _user("how do volcanoes form new islands?")])
+            turns.append(turns[-1] + _ROUND)
+            sent = [build(w.run(t)[0])["messages"] for t in turns]
+        for i, msgs in enumerate(sent):
+            ok = _check(f"turn {i + 1}: accepted", _crucible_refuses(msgs), None) and ok
+            if i:
+                ok = _check(f"turn {i + 1}: starts with turn {i}'s bytes",
+                            json.dumps(msgs[:len(sent[i - 1])]), json.dumps(sent[i - 1])) and ok
+        ok = _check("the first question's lookup stays beside it, out of the system message",
+                    (sent[0][-2]["role"], sp.LOOKUP_TAG in sent[0][-2]["content"], sp.LOOKUP_TAG in sent[0][0]["content"]),
+                    ("user", True, False)) and ok
+
+        # Open WebUI asks the engine itself, through its own copy.
+        filt = _load_function("single_system")
+        ok = _check("the chat filter does the same", filt.one_system_message(copy.deepcopy(mixed)),
+                    sp.one_system_message(mixed)) and ok
+        tagged = [sys_("one"), sys_(sp.EXAMPLES_TAG + " x"), _user("q")]
+        ok = _check("and so for a question's own blocks",
+                    (filt._QUESTION_TAGS, filt.one_system_message(tagged)),
+                    (sp._QUESTION_TAGS, sp.one_system_message(tagged))) and ok
+        f = filt.Filter.__new__(filt.Filter)
+        f.valves = types.SimpleNamespace(enabled=True)
+        env = os.environ.get("OPENAI_API_BASE_URL")
+        try:
+            for url, want in (("http://krull-crucible:8790/v1", sp.one_system_message(mixed)),
+                              ("http://krull-halogen:8731/v1", mixed)):
+                os.environ["OPENAI_API_BASE_URL"] = url
+                got = asyncio.run(f.inlet({"messages": copy.deepcopy(mixed)}))["messages"]
+                ok = _check(f"chat filter at {url}", got, want) and ok
+        finally:
+            os.environ.pop("OPENAI_API_BASE_URL") if env is None else os.environ.update(OPENAI_API_BASE_URL=env)
+    finally:
+        sp.UPSTREAM_IS_CRUCIBLE, sp.UPSTREAM_MODEL = saved
+    return ok
+
+
 def main() -> int:
     results = [
         test_meta_question_detector(),
@@ -2770,6 +2885,7 @@ def main() -> int:
         test_question_lookup(),
         test_lookup_privacy(),
         test_background_jobs(),
+        test_crucible_single_system_message(),
     ]
     passed = sum(results)
     total = len(results)

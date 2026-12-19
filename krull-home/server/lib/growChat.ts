@@ -1514,7 +1514,7 @@ export async function engine(): Promise<Engine> {
       : undefined;
   const probe = await probeEngine(cfg, key);
   if (probe.status === "loading") throw new ChatUnavailableError("The engine is still loading the model. Try again in a minute.");
-  const model = pickEngineModelId(probe.modelIds);
+  const model = pickEngineModelId(probe.modelIds, cfg);
   if (probe.status !== "ready" || !model) throw new ChatUnavailableError("The engine isn't answering. Check it on the Settings page.");
   return {
     url: `${cfg.upstreamUrl.replace(/\/+$/, "")}/chat/completions`,

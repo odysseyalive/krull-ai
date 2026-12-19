@@ -122,7 +122,7 @@ echo "Detecting inference engine..."
 "$SCRIPT_DIR/detect-backend.sh" --write
 # The detector may have removed these; a stale export would still win.
 unset COMPOSE_PROFILES UPSTREAM_TIMEOUT_SECONDS KRULL_MODEL_FILE KRULL_MMPROJ_FILE KRULL_HALOGEN_DIR \
-  KRULL_DRAFT_FILE KRULL_DRAFT_TYPE KRULL_LLM_HOST
+  KRULL_DRAFT_FILE KRULL_DRAFT_TYPE KRULL_LLM_HOST KRULL_CRUCIBLE_DIR KRULL_CRUCIBLE_ABLATE KRULL_CRUCIBLE_USER
 set -a
 # shellcheck disable=SC1091
 source .env || echo "Warning: .env could not be fully sourced; continuing."
@@ -204,7 +204,8 @@ check_litellm() { curl -sf -o /dev/null http://localhost:4000/; }
 check_proxy()   { curl -sf -o /dev/null http://localhost:4001/; }
 # The inference engine: krull-llm's /health on its loopback port (llamacpp;
 # 503 while the model loads), `strata launch --status` (strata), or
-# the container health of krull-halogen (halogen) or krull-llm-vulkan (vulkan).
+# the container health of krull-halogen (halogen), krull-crucible (crucible) or
+# krull-llm-vulkan (vulkan).
 check_engine() {
   if [ "${KRULL_BACKEND:-llamacpp}" = strata ]; then
     local bin out; bin="$(krull_strata_bin)"
@@ -212,11 +213,11 @@ check_engine() {
     # --status exits 0 even when nothing runs, so read what it says.
     out="$("$bin" launch --status 2>&1)" || return 1
     ! printf '%s' "$out" | grep -q 'Nothing from'
-  elif [ "${KRULL_BACKEND:-llamacpp}" = halogen ] || [ "${KRULL_BACKEND:-llamacpp}" = vulkan ]; then
-    # Both load for minutes (healthcheck start_period 20m), so a running
+  elif case "${KRULL_BACKEND:-llamacpp}" in halogen|crucible|vulkan) true ;; *) false ;; esac; then
+    # They can load for minutes (healthcheck start_period 20m), so a running
     # container that is still starting counts; unhealthy does not.
-    local st name=krull-halogen
-    [ "$KRULL_BACKEND" = halogen ] || name=krull-llm-vulkan
+    local st name="krull-$KRULL_BACKEND"
+    [ "$KRULL_BACKEND" != vulkan ] || name=krull-llm-vulkan
     st="$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$name" 2>/dev/null)" || return 1
     case "$st" in "running starting"|"running healthy") return 0 ;; *) return 1 ;; esac
   else

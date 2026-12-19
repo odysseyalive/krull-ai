@@ -385,7 +385,70 @@ new_case "Invalid KRULL_ACTIVE_MODEL on a 128 GB Strix Halo -> shipped Halogen p
 strix 31 96 kfd; echo "KRULL_ACTIVE_MODEL=../.." >> "$M/env"; detect
 has KRULL_BACKEND=halogen; has "$SHIPPED"; has "KRULL_HALOGEN_DIR=$KRULL_HGN_DIR"; ok
 
+# --- Imported Mistral 5 Nano: Crucible, on a Strix Halo with the memory only ---
+# crucible_model [ablate]: the model folder, with its uncensored add-on or not.
+crucible_model() {
+    local d="$M/models/m5n" add=""
+    mkdir -p "$d/ablation"; : > "$d/consolidated.safetensors.index.json"
+    if [ "${1:-}" = ablate ]; then
+        : > "$d/ablation/abliteration_edit.safetensors"
+        add=', "ablate": "ablation/abliteration_edit.safetensors"'
+    fi
+    echo "{\"format\": \"crucible\", \"engine\": \"crucible\", \"main\": \"consolidated.safetensors.index.json\"$add, \"files\": []}" > "$d/krull-model.json"
+    echo "KRULL_ACTIVE_MODEL=m5n" >> "$M/env"
+}
+CRUCIBLE_FILE=KRULL_MODEL_FILE=m5n/consolidated.safetensors.index.json
+
+new_case "Mistral 5 Nano on a 128 GB Strix Halo -> crucible, the normal version"
+strix 31 96 kfd; crucible_model ablate; detect
+has KRULL_BACKEND=crucible; has "KRULL_MODEL=$KRULL_CRUCIBLE_MODEL"; has KRULL_CONTEXT=65536; has "$CRUCIBLE_FILE"
+has UPSTREAM_URL=http://krull-crucible:8790/v1; has UPSTREAM_TIMEOUT_SECONDS=; has COMPOSE_PROFILES=crucible
+has KRULL_CRUCIBLE_DIR=m5n; has "KRULL_CRUCIBLE_USER=$(stat -c %u:%g "$M/models/m5n")"
+has KRULL_CRUCIBLE_ABLATE=m5n/ablation/abliteration_edit.safetensors; lacks KRULL_HALOGEN_DIR; lacks KRULL_DRAFT_FILE; ok
+
+new_case "KRULL_UNCENSORED=1 -> the uncensored version; 0 -> the normal one"
+strix 31 96 kfd; crucible_model ablate; echo KRULL_UNCENSORED=1 >> "$M/env"; detect
+has KRULL_BACKEND=crucible; has "KRULL_MODEL=$KRULL_CRUCIBLE_MODEL-ablit"
+echo KRULL_UNCENSORED=0 >> "$M/env"; detect; has "KRULL_MODEL=$KRULL_CRUCIBLE_MODEL"; ok
+
+new_case "KRULL_UNCENSORED=1 without the add-on, or with its file gone -> normal, with a note"
+strix 31 96 kfd; crucible_model; echo KRULL_UNCENSORED=1 >> "$M/env"; detect
+has "KRULL_MODEL=$KRULL_CRUCIBLE_MODEL"; lacks KRULL_CRUCIBLE_ABLATE; says "has no uncensored add-on"
+crucible_model ablate; rm "$M/models/m5n/ablation/abliteration_edit.safetensors"; detect
+has "KRULL_MODEL=$KRULL_CRUCIBLE_MODEL"; lacks KRULL_CRUCIBLE_ABLATE; says "listed uncensored add-on"; ok
+
+new_case "KRULL_UNCENSORED=1 with no Mistral 5 Nano active changes nothing"
+strix 31 96 kfd; echo KRULL_UNCENSORED=1 >> "$M/env"; detect
+has KRULL_BACKEND=halogen; has KRULL_MODEL=qwen4-35b-a3b; has "$SHIPPED"; lacks KRULL_CRUCIBLE; ok
+
+new_case "Mistral 5 Nano at exactly $KRULL_CRUCIBLE_MIN_GIB GiB -> crucible; one less -> the usual pick, with the reason"
+strix $((KRULL_CRUCIBLE_MIN_GIB - 1)) 1 kfd; crucible_model; detect; has KRULL_BACKEND=crucible
+strix $((KRULL_CRUCIBLE_MIN_GIB - 2)) 1 kfd; detect
+has KRULL_BACKEND=halogen; has KRULL_MODEL=qwen4-35b-a3b; has "$SHIPPED"; lacks KRULL_CRUCIBLE
+says "needs $KRULL_CRUCIBLE_MIN_GIB GiB of unified memory on Crucible and this machine has $((KRULL_CRUCIBLE_MIN_GIB - 1))"; ok
+
+new_case "Mistral 5 Nano on a Strix Halo without /dev/kfd, an NVIDIA card and a CPU -> the usual pick, with the reason"
+strix 31 96; crucible_model; detect; has KRULL_BACKEND=strata; lacks KRULL_CRUCIBLE; says "(/dev/kfd) is not up"
+rm -rf "$M/sys/bus/pci/devices/"*; meminfo 64; nvidia 8.9 24564; detect
+has KRULL_BACKEND=strata; lacks KRULL_CRUCIBLE; says "this machine has no AMD Strix Halo GPU"
+rm -rf "$M/sys/bus/pci/devices/"*; detect
+has KRULL_BACKEND=llamacpp; has KRULL_MODEL=qwen4-35b-a3b; lacks KRULL_CRUCIBLE; says "this machine has no AMD Strix Halo GPU"; ok
+
+new_case "A crucible manifest for another engine is refused"
+strix 31 96 kfd; crucible_model; sed -i 's/"engine": "crucible"/"engine": "llamacpp"/' "$M/models/m5n/krull-model.json"; detect
+has KRULL_BACKEND=halogen; says "format/engine must be"; ok
+
 # --- --write: keys set and removed ---
+new_case "--write to crucible and back to the starter model: its keys removed, the user's kept"
+strix 31 96 kfd; crucible_model ablate; echo KRULL_UNCENSORED=1 >> "$M/env"; echo "COMPOSE_PROFILES=legacy-ollama,halogen" >> "$M/env"; detect --write
+OUT="$(cat "$M/env")"
+has KRULL_BACKEND=crucible; has COMPOSE_PROFILES=legacy-ollama,crucible; has "KRULL_MODEL=$KRULL_CRUCIBLE_MODEL-ablit"
+has KRULL_CRUCIBLE_DIR=m5n; has KRULL_CRUCIBLE_ABLATE=m5n/ablation/abliteration_edit.safetensors
+echo KRULL_ACTIVE_MODEL= >> "$M/env"; detect --write
+OUT="$(cat "$M/env")"
+has KRULL_BACKEND=halogen; has COMPOSE_PROFILES=legacy-ollama,halogen; has KRULL_MODEL=qwen4-35b-a3b
+lacks KRULL_CRUCIBLE; has KRULL_UNCENSORED=1; ok
+
 new_case "--write on Strix Halo, then on a CPU machine: Halogen keys removed, other profiles kept"
 strix 31 96 kfd; echo "COMPOSE_PROFILES=legacy-ollama,halogen" >> "$M/env"; detect --write
 OUT="$(cat "$M/env")"
@@ -421,7 +484,7 @@ engine_stub "main: loading model"; warning; [ -z "$OUT" ] || fail "expected no w
 
 new_case "Switching engines stops the other engines only"
 engine_stub ""; OUT="$(PATH="$M/bin:$PATH"; krull_stop_other_engines vulkan; cat "$M/stopped")"
-has krull-llm; has krull-halogen; ! grep -qx krull-llm-vulkan "$M/stopped" || fail "stopped the engine in use"; ok
+has krull-llm; has krull-halogen; has krull-crucible; ! grep -qx krull-llm-vulkan "$M/stopped" || fail "stopped the engine in use"; ok
 
 # --- install-model.sh --dry-run ---
 # A Hugging Face tree listing of the pack at its revision, with each file's
