@@ -938,7 +938,7 @@ def test_openai_upstream_auth() -> bool:
             else:
                 want_here = want
             ok = _check(f"{label} key={'set' if key else 'empty'}", got, want_here) and ok
-    # The grounded-answer call (third model call site) goes through the same helper.
+    # The session summary (third model call site) goes through the same helper.
     saved = (sse_patch.UPSTREAM_API, sse_patch.UPSTREAM_API_KEY)
     try:
         sse_patch.UPSTREAM_API, sse_patch.UPSTREAM_API_KEY = "openai", "k-test"
@@ -1279,10 +1279,6 @@ def _render_upstream(chat_body: dict, builder) -> dict:
     data = copy.deepcopy(chat_body)
     data["messages"] = asyncio.run(sse_patch.apply_filters(
         data["messages"], has_tools=bool(data.get("tools")), tools=data.get("tools")))
-    data["messages"], capped = sse_patch.apply_hard_tool_cap(
-        data["messages"], data.get("tools"))
-    if capped is not None:
-        data["tools"] = capped
     if "tools" in data:
         data["tools"] = sse_patch.filter_tools(data["tools"])
     return builder(data)
@@ -2859,6 +2855,98 @@ def test_crucible_single_system_message() -> bool:
     return ok
 
 
+def test_long_job_is_never_stopped() -> bool:
+    """No filter ends a long run of tool calls: the tools stay, nothing tells
+    the model to stop calling them, and the limits follow the engine's window."""
+    import asyncio
+    print("\n=== a long job keeps its tools ===")
+    call = lambda n, cmd, out, name="shell": [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": f"c{n}", "type": "function",
+             "function": {"name": name, "arguments": json.dumps({"command": cmd})}}]},
+        {"role": "tool", "tool_call_id": f"c{n}", "content": out}]
+    tool = lambda name: {"type": "function", "function": {
+        "name": name, "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}
+    head = [{"role": "system", "content": "sys"},
+            {"role": "user", "content": "port the whole project, do not stop until it is done"}]
+    job = list(head)
+    for n in range(40):
+        job += call(n, f"step {n}", f"output {n} " + "x" * 4000)
+
+    async def no_lookup(messages, **kw):
+        return messages
+    saved = {n: getattr(sse_patch, n) for n in ("inject_kiwix", "inject_web_search", "NUM_CTX")}
+    sse_patch.inject_kiwix = sse_patch.inject_web_search = no_lookup
+    sse_patch.NUM_CTX = 1048576
+    run = lambda msgs: asyncio.run(sse_patch.apply_filters(
+        [dict(m) for m in msgs], has_tools=True, tools=[tool("shell"), tool("read")]))
+    try:
+        out = run(job)
+        added = "\n".join(str(m.get("content")) for m in out if m.get("role") != "tool")
+        banned = ("Do NOT emit more tool calls", "STOP making tool calls", "Do NOT call another tool",
+                  "text only", "DISABLED", "STOP this approach")
+        ok = _check("nothing tells it to stop", [b for b in banned if b in added], [])
+        ok = _check("told to take the next step", "[Krull Next Step]" in str(out[-1]["content"]), True) and ok
+        ok = _check("no loop seen in different calls", "[Krull Loop Break]" in added, False) and ok
+        ok = _check("temperature stays at 0", sse_patch.compute_session_temperature(job), 0.0) and ok
+        done = job + [{"role": "assistant", "content": "All done. " + "y" * 600},
+                      {"role": "user", "content": "thanks"}]
+        ok = _check("not added after an answer", any(
+            "[Krull Next Step]" in str(m.get("content")) for m in run(done)), False) and ok
+    finally:
+        for n, v in saved.items():
+            setattr(sse_patch, n, v)
+
+    _r, sent = _drive_openai("chat/completions", {"model": "m", "messages": job, "stream": False,
+                                                  "tools": [tool("shell")]},
+                             post_json={"choices": [{"index": 0, "finish_reason": "stop", "message": {
+                                 "role": "assistant", "content": "ok"}}], "usage": {}})
+    ok = _check("tools reach the engine after 40 tool turns",
+                [t["function"]["name"] for t in sent[-1][1].get("tools") or []], ["shell"]) and ok
+    return ok
+
+
+def test_repeated_call_is_a_loop() -> bool:
+    """A loop is the same call with the same result, not the same tool."""
+    print("\n=== loop detection ===")
+    def history(pairs):
+        out = []
+        for n, (cmd, res) in enumerate(pairs):
+            out += [{"role": "assistant", "content": "", "tool_calls": [
+                        {"id": f"c{n}", "function": {"name": "shell", "arguments": cmd}}]},
+                    {"role": "tool", "tool_call_id": f"c{n}", "content": res}]
+        return out
+    loop = lambda pairs: sse_patch.detect_tool_loop(history(pairs))
+    ok = _check("same call, same result", loop([("ls", "a")] * 5), ("shell", 5))
+    ok = _check("under the limit", loop([("ls", "a")] * 4), None) and ok
+    ok = _check("different calls", loop([(f"cat {n}", "a") for n in range(15)]), None) and ok
+    ok = _check("same tests, new result each time",
+                loop([("pytest", f"{n} failed") for n in range(15)]), None) and ok
+    ok = _check("two calls in turn", loop([("ls", "a"), ("pwd", "b")] * 5), ("shell", 5)) and ok
+    ok = _check("moved on", loop([("ls", "a")] * 9 + [("pwd", "b")]), None) and ok
+    ok = _check("an empty result is no failure", sse_patch._is_failure_result(""), False) and ok
+    ok = _check("an error is", sse_patch._is_failure_result("Error: no such thing"), True) and ok
+    return ok
+
+
+def test_result_cap_follows_the_window() -> bool:
+    """A tool result may take an eighth of the engine's window."""
+    import subprocess
+    print("\n=== tool result cap ===")
+    ok = True
+    for ctx, override, want in (("32768", "", 16384), ("65536", "", 32768), ("8192", "", 15000),
+                                ("1048576", "", 524288), ("1048576", "20000", 20000)):
+        code = ("import test_sse_patch as t; "
+                "print('CAP', t.sse_patch.KRULL_TOOL_RESULT_MAX_CHARS)")
+        env = {**os.environ, "OLLAMA_NUM_CTX": ctx, "KRULL_TOOL_RESULT_MAX_CHARS": override,
+               "PYTHONDONTWRITEBYTECODE": "1"}
+        r = subprocess.run([sys.executable, "-c", code], env=env, cwd=Path(__file__).parent,
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        got = [int(l.split()[1]) for l in r.stdout.splitlines() if l.startswith("CAP ")]
+        ok = _check(f"window {ctx}, override {override or 'none'}", got, [want]) and ok
+    return ok
+
+
 def main() -> int:
     results = [
         test_meta_question_detector(),
@@ -2899,6 +2987,9 @@ def main() -> int:
         test_lookup_privacy(),
         test_background_jobs(),
         test_crucible_single_system_message(),
+        test_long_job_is_never_stopped(),
+        test_repeated_call_is_a_loop(),
+        test_result_cap_follows_the_window(),
     ]
     passed = sum(results)
     total = len(results)

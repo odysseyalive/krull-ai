@@ -186,7 +186,7 @@ UPSTREAM_URL = (os.environ.get("UPSTREAM_URL", "").strip().rstrip("/")
 # Server root for non-/v1 passthrough paths (llama-server serves /health there).
 _UPSTREAM_ROOT = UPSTREAM_URL[:-3] if UPSTREAM_URL.endswith("/v1") else UPSTREAM_URL
 # Upstream read-timeout override in seconds, for slow (CPU) inference. Unset
-# keeps each call site's own default (180 s grounded answer, 300 s chat). The
+# keeps each call site's own default (300 s chat, 600 s session summary). The
 # override-else-default shape mirrors Claude Code's API_TIMEOUT_MS
 # (claude-scripts/services/api/claude.ts:808).
 UPSTREAM_TIMEOUT_SECONDS = (
@@ -340,33 +340,17 @@ NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "131072"))
 # model's loop damping. Env-overridable so a model swap can retune them.
 LOCAL_TEMP_CAP = float(os.environ.get("KRULL_LOCAL_TEMP_CAP", "0.6"))
 LOCAL_TOP_P_CAP = float(os.environ.get("KRULL_LOCAL_TOP_P_CAP", "0.8"))
-# Per-tool-result cap for the small-model adapter (task #16). A single
-# Read of a big file can dump tens of thousands of chars into the
-# conversation; after 5-6 such Reads the qwen 9B is past its working
-# attention window and stops emitting tool calls. Capping each result
-# independently keeps context growth linear in number of tool calls
-# rather than in tool result sizes.
+# Per-tool-result cap in characters: an eighth of the running engine's window
+# (NUM_CTX, at ~4 characters a token), never under 15000. One result cannot
+# crowd out the session, and a big window is not cut down to a small one's
+# size. KRULL_TOOL_RESULT_MAX_CHARS overrides it.
 KRULL_TOOL_RESULT_MAX_CHARS = int(
-    os.environ.get("KRULL_TOOL_RESULT_MAX_CHARS", "15000")
+    os.environ.get("KRULL_TOOL_RESULT_MAX_CHARS") or max(15000, NUM_CTX * 4 // 8)
 )
-# Size above which a single tool result is considered "large" and
-# triggers the synthesis directive on its own (even if it's the only
-# substantial result so far). Empirically, a single result this big
-# is enough to overwhelm the 9B model's working attention — after
-# receiving it, the model often emits an empty response because it
-# can't compress the data into an answer. The directive tells it to
-# synthesize NOW rather than call more tools.
+# Size above which a single tool result triggers the next-step directive on
+# its own (even if it's the only substantial result so far).
 KRULL_LARGE_RESULT_SYNTHESIS_THRESHOLD = int(
     os.environ.get("KRULL_LARGE_RESULT_SYNTHESIS_THRESHOLD", "5000")
-)
-# Stalled-progress threshold (task #23): if the model has made this
-# many consecutive tool-call turns without producing a final text
-# answer, the proxy injects a "stop and summarize" warning. Catches
-# spelunking loops where the model alternates between tools without
-# making progress (e.g. Read random offsets, Grep different patterns,
-# Read more offsets, Grep again, ...).
-KRULL_STALLED_PROGRESS_THRESHOLD = int(
-    os.environ.get("KRULL_STALLED_PROGRESS_THRESHOLD", "12")
 )
 
 STRIP_HEADERS = {"content-length", "content-encoding", "transfer-encoding", "connection"}
@@ -2361,67 +2345,49 @@ def _narrow_to_planning_tools(tools: list) -> list:
 # model picks a different tool the loop counter resets and temp returns
 # to 0. Generic: works for any tool, any skill, any project.
 
-LOOP_DETECTION_THRESHOLD = 5  # consecutive same-tool calls = loop
+LOOP_DETECTION_THRESHOLD = 5  # same call, same result, this many times = loop
+LOOP_WINDOW = 20  # how many recent tool calls are looked at
 
 
 def detect_tool_loop(messages: list) -> tuple[str, int] | None:
-    """Scan the assistant tool calls in the message history. If the most
-    recent N (>= LOOP_DETECTION_THRESHOLD) all use the same tool name,
-    return (tool_name, count). Otherwise return None.
+    """(tool_name, count) when the latest tool call has been made at least
+    LOOP_DETECTION_THRESHOLD times in the last LOOP_WINDOW calls with the same
+    arguments and the same result, else None.
 
-    Tool name only — we don't compare arguments. A model legitimately
-    calling Read on 10 different files would still be flagged, but
-    that's the right call: the rubric tells the model to do small
-    discrete tasks, and 10 sequential Reads is exactly the kind of
-    pattern that should make it pause and consider whether a different
-    tool (Glob, Grep) would be more efficient.
+    Arguments and results both count: a long job is mostly shell, read and
+    edit calls in a row, and running the tests again after an edit is
+    progress. Only a repeat that changes nothing is a loop, and one that
+    alternates between two such calls is still caught.
     """
-    tool_names: list[str] = []
+    results = {m.get("tool_call_id"): _content_text(m.get("content", ""))
+               for m in messages if m.get("role") == "tool"}
+    calls: list[tuple] = []
     for m in messages:
         if m.get("role") != "assistant":
             continue
-        tcs = m.get("tool_calls") or []
-        for tc in tcs:
-            if not isinstance(tc, dict):
-                continue
-            func = tc.get("function") if isinstance(tc.get("function"), dict) else None
-            if not func:
-                continue
-            name = func.get("name", "")
-            if name:
-                tool_names.append(name)
-
-    if len(tool_names) < LOOP_DETECTION_THRESHOLD:
+        for tc in m.get("tool_calls") or []:
+            func = tc.get("function") if isinstance(tc, dict) else None
+            if isinstance(func, dict) and func.get("name") and tc.get("id") in results:
+                calls.append((func["name"], json.dumps(func.get("arguments"), sort_keys=True),
+                              results[tc["id"]]))
+    if not calls:
         return None
-
-    # Walk backward from the end and count consecutive matches of the
-    # most recent tool name.
-    last = tool_names[-1]
-    count = 0
-    for name in reversed(tool_names):
-        if name == last:
-            count += 1
-        else:
-            break
-    if count >= LOOP_DETECTION_THRESHOLD:
-        return (last, count)
-    return None
+    count = calls[-LOOP_WINDOW:].count(calls[-1])
+    return (calls[-1][0], count) if count >= LOOP_DETECTION_THRESHOLD else None
 
 
 LOOP_BREAK_HINT_TEMPLATE = (
     "[Krull Loop Break]\n"
-    "You have called the {tool_name} tool {count} times in a row. "
-    "This pattern is not making progress. STOP this approach and "
-    "reconsider:\n"
-    "  - What information do you ACTUALLY need to answer the user?\n"
-    "  - Is there a DIFFERENT tool that could find it more directly?\n"
-    "  - Are you brute-forcing something that should be looked up?\n"
-    "  - Should you stop and ask the user for guidance?\n"
+    "You have made the same {tool_name} call {count} times and got the same "
+    "result each time. That result is already above: use it. Making the "
+    "call again will not change it.\n"
     "\n"
-    "Do NOT call {tool_name} again on your next turn unless you are "
-    "calling it with a fundamentally different intent. Try a different "
-    "tool, a different approach, or honestly tell the user what you "
-    "tried and why it isn't working.\n"
+    "Keep working on the user's request. Your next step is one of:\n"
+    "  - The next thing the task needs, now that you have this result\n"
+    "  - The same goal by a DIFFERENT route: other arguments, another "
+    "tool, or fixing what makes the result come out this way\n"
+    "  - Another open part of the task, with a note of what is blocked "
+    "here\n"
     "[End Krull Loop Break]"
 )
 
@@ -2526,7 +2492,7 @@ def inject_procedure_continuation(messages: list) -> list:
 
 def inject_loop_break(messages: list) -> list:
     """If a tool-call loop is detected, inject a system reminder telling
-    the model to stop and reconsider. Position: after Claude Code's
+    the model to carry on by another route. Position: after Claude Code's
     system prompt (same pattern as project context and hook error hint).
     Idempotent — won't double-inject if the hint is already present."""
     loop = detect_tool_loop(messages)
@@ -2545,18 +2511,11 @@ def inject_loop_break(messages: list) -> list:
 
 def compute_session_temperature(messages: list) -> float:
     """Pick the right sampling temperature for this request based on the
-    conversation state. Default 0.0 (deterministic). Two triggers for
-    escalation:
-
-      1. Tool-call loop (same tool N times in a row) — strongest signal
-         that the model is making the same mistake repeatedly.
-      2. Stalled progress (N consecutive tool turns without a text
-         answer) — catches the spelunking case where the model uses
-         varied tools but still isn't converging.
-
-    The strongest applicable escalation wins. Returns 0.0 for normal
-    operation. Returns > 0 only when intervention is needed. The
-    request handler passes the result through to Ollama via
+    conversation state: 0.0 (deterministic) for normal work, raised only
+    when the model keeps making the same call for the same result
+    (detect_tool_loop). A long run of tool calls is not a reason: above 0.0
+    the model more often stops to ask instead of acting (see the /responses
+    handler). The request handler passes the result through via
     chat_body['temperature']."""
     loop = detect_tool_loop(messages)
     if loop is not None:
@@ -2566,16 +2525,6 @@ def compute_session_temperature(messages: list) -> float:
         if count >= 8:
             return 0.4
         return 0.2
-
-    stats = count_tool_call_stats(messages)
-    stalled = stats["consecutive"]
-    if stalled >= KRULL_STALLED_PROGRESS_THRESHOLD:
-        # Escalate proportionally to how stuck the workflow is
-        if stalled >= KRULL_STALLED_PROGRESS_THRESHOLD + 6:  # ≥18
-            return 0.6
-        if stalled >= KRULL_STALLED_PROGRESS_THRESHOLD + 3:  # ≥15
-            return 0.4
-        return 0.2  # 12-14 stalled turns — light nudge
 
     return 0.0
 
@@ -2613,16 +2562,14 @@ _FAILURE_PATTERNS = [
 def _is_failure_result(content: str) -> bool:
     """Heuristic: does this tool result look like a failure?
 
-    Two ways to fail: known failure patterns (regex match), or content
-    is suspiciously short (< 10 chars after stripping — probably an
-    empty result or a one-word error). Conservative thresholds —
-    we'd rather miss a real failure than false-alarm legitimate output.
+    Known failure patterns only. An empty or very short result is not one:
+    mkdir, git add, a write and a check that "must print nothing" all
+    succeed that way. Conservative: we'd rather miss a real failure than
+    false-alarm legitimate output.
     """
     if not isinstance(content, str):
         return False
     stripped = content.strip()
-    if len(stripped) < 10:
-        return True
     for pat in _FAILURE_PATTERNS:
         if pat.search(stripped):
             return True
@@ -2791,12 +2738,13 @@ DATA_STARVATION_HINT_TEMPLATE = (
     "easily verify — that is the worst possible failure mode for an "
     "assistant claiming to be grounded in real sources.\n"
     "\n"
-    "Instead, on your next turn, do ONE of the following:\n"
-    "  1. Tell the user honestly: 'I tried [list of attempts] and "
-    "they failed because [reasons]. I do not have the data to answer "
-    "this confidently. Here is what I know I CANNOT verify: [...]'\n"
-    "  2. Ask the user for guidance on a different approach\n"
-    "  3. Try a fundamentally DIFFERENT tool you have not yet tried\n"
+    "Instead, keep working on the request without that data:\n"
+    "  1. Try a fundamentally DIFFERENT tool or source, or fix what makes "
+    "these calls fail\n"
+    "  2. Go on with the parts of the request that do not need it, and "
+    "note the gap\n"
+    "  3. Only when nothing else is left to do, tell the user what you "
+    "tried, why it failed and what you could not verify\n"
     "\n"
     "Do NOT invent details, scriptures, citations, definitions, "
     "names, dates, or facts. An honest 'I could not retrieve this' "
@@ -2892,7 +2840,7 @@ def inject_approach_exhausted_directive(messages: list) -> list:
 
 def inject_data_starvation_warning(messages: list) -> list:
     """If the model's recent tool calls are mostly failures, inject a
-    concrete warning telling it to refuse honestly instead of inventing.
+    concrete warning telling it to get the data another way, never to invent it.
     Position: after Claude Code's system prompt (same pattern as the
     other 'detect bad state and warn' filters). Idempotent."""
     failures, total, summaries = _count_recent_tool_failures(messages, n=5)
@@ -2919,58 +2867,39 @@ def inject_data_starvation_warning(messages: list) -> list:
     return _insert_after_system_messages(messages, hint)
 
 
-# ── Synthesis directive ─────────────────────────────────────────────────
+# ── Next-step directive ─────────────────────────────────────────────────
 #
 # Complementary to data starvation (which fires when tools FAIL): this
-# fires when tools SUCCEED but the model might still hedge instead of
-# synthesizing from the data it has.
+# fires when tools SUCCEED and the model has plenty to work from. Small
+# models then go wrong in two ways: they stop to report progress with the
+# job half done, or they answer vaguely ("the materials don't specify...")
+# from results that hold the answer. The directive says which of the two
+# this turn is, the next step or the answer, and never rules tools out: it
+# once did, and that ended every longer coding session after a few calls.
 #
-# Observed pattern on qwen 9B: the model reads 3-4 substantial files,
-# has all the information it needs, but produces a hedging meta-answer
-# ("the materials don't specify...", "check Canvas for details...") instead
-# of extracting and citing the specific content from its tool results.
-# Claude Opus, given the same data through the same pipeline, synthesizes
-# a detailed specific answer.
-#
-# This is a behavioral gap, not a data gap. The nudge tells the model
-# HOW to use the data: extract specifics, cite details, don't defer to
-# external systems when the retrieved content already contains the answer.
-#
-# Detection: ≥3 non-failure tool results with >200 chars each AND no
-# substantial text answer (>500 chars without tool_calls) produced yet.
-# This means it fires starting from the turn where the model has enough
-# data to work with and hasn't yet given a real answer — typically the
-# "final synthesis" turn.
+# Detection: the model is mid-work (the last message is a tool result) and
+# has ≥3 non-failure tool results with ≥200 chars each, or one large one.
 #
 # Position: appended at the END of the messages array. This is the
 # highest-attention slot — the last thing the model reads before
 # generating. Same technique as the slash command recency reminder.
 
-SYNTHESIS_DIRECTIVE = (
-    "[Krull Synthesis Directive]\n"
-    "Your tool calls have returned substantial content. Your NEXT "
-    "response MUST be text output that answers the user's request. "
-    "Do NOT emit more tool calls on this turn. Do NOT emit an empty "
-    "response. Write the answer now.\n"
+NEXT_STEP_DIRECTIVE = (
+    "[Krull Next Step]\n"
+    "If any part of the user's request is still to be done, do the next "
+    "step NOW with a tool call. Do NOT stop to report progress, announce a "
+    "plan or ask whether to continue: a reply without a tool call ends the "
+    "session's work. There is room for as many steps as the job needs.\n"
     "\n"
-    "When you write:\n"
+    "Only when everything the user asked for is done, or the one thing "
+    "left needs a decision only the user can make, write your answer:\n"
     "- Extract and cite SPECIFIC details from the tool results: "
-    "vocabulary, names, dates, definitions, steps, code, line numbers\n"
-    "- If the retrieved content contains the answer to the user's "
-    "question, give that answer directly and specifically\n"
+    "names, dates, definitions, steps, code, line numbers\n"
     "- Do NOT say 'the materials don't specify' or 'check [external "
-    "system]' when the content you retrieved actually does contain "
-    "the information — reread your tool results above\n"
-    "- Structure your answer around the specific content you found, "
-    "not around meta-commentary about what the materials do or "
-    "don't contain\n"
-    "- If a tool returned many candidates (e.g., multiple matches "
-    "per input), pick the best one per input and synthesize — do "
-    "not list them all, do not call the tool again with different "
-    "arguments\n"
-    "- If the data genuinely does not contain the answer, say "
-    "specifically what IS in the data and what is missing\n"
-    "[End Krull Synthesis Directive]"
+    "system]' when the results above contain the information\n"
+    "- If the results genuinely do not contain it, say specifically what "
+    "IS there and what is missing\n"
+    "[End Krull Next Step]"
 )
 
 
@@ -2979,8 +2908,7 @@ def _count_substantial_tool_results(messages: list) -> int:
 
     'Substantial' means ≥200 chars of non-failure content — enough to
     contain real information rather than just an error message or a
-    tiny snippet. Used by the synthesis directive to decide whether
-    the model has accumulated enough data to synthesize from.
+    tiny snippet. Used by the next-step directive.
     """
     count = 0
     for m in messages:
@@ -2995,339 +2923,6 @@ def _count_substantial_tool_results(messages: list) -> int:
             continue
         count += 1
     return count
-
-
-def _last_tool_result_size(messages: list) -> int:
-    """Return the size (in chars) of the most recent tool result, or 0.
-
-    Used by the synthesis directive to trigger on a single large result
-    — one big dump is enough to overwhelm a small model's working
-    attention and cause it to stall, even if prior turns had small
-    results.
-    """
-    for m in reversed(messages):
-        if m.get("role") != "tool":
-            continue
-        content = m.get("content", "")
-        if not isinstance(content, str):
-            return 0
-        if _is_failure_result(content):
-            return 0
-        return len(content)
-    return 0
-
-
-def _has_substantial_text_answer(messages: list) -> bool:
-    """Has the model already produced a substantial text answer?
-
-    A 'substantial text answer' is an assistant text message (>500
-    chars, no tool_calls) that was NOT followed by any further tool
-    work in the conversation. If a `tool` role message appears after
-    it, the text was narration emitted alongside ongoing tool work,
-    not a resolution — the model kept working after it. Only text
-    that stands alone at the tail of the conversation (no subsequent
-    tool results) is treated as an answer already given. Used to
-    avoid injecting the synthesis directive or grounded-answer pass
-    on top of a completed response, while still firing when the model
-    is merely narrating between tool calls.
-    """
-    for m in reversed(messages):
-        role = m.get("role")
-        if role == "tool":
-            return False
-        if role != "assistant":
-            continue
-        if m.get("tool_calls"):
-            continue
-        content = _content_text(m.get("content", "") or "")
-        if len(content) > 500:
-            return True
-    return False
-
-
-# ── Grounded-answer pass (structured-output fabrication guard) ──────────
-#
-# Generic small-model fabrication guard, modeled on Claude Code's
-# SyntheticOutputTool (tools/SyntheticOutputTool/SyntheticOutputTool.ts).
-# That tool dynamically constructs a JSON schema and forces the model to
-# call it as the final action — schema validation guarantees the output
-# shape regardless of what the model would have free-text-generated.
-#
-# We use the same mechanism (Ollama's `format` parameter, empirically
-# confirmed to enforce JSON schema on qwen 9B without skill-specific
-# coupling) at the moment the model is expected to produce its final
-# answer. The schema is universal:
-#
-#   {answer: string, sources_used: [string, ...]}
-#
-# `sources_used` is the structural pressure: the model must commit to
-# which tool result content backs its answer. The proxy then verifies
-# each cited string is a real substring of any tool result in the
-# conversation. Citations that don't match real content are flagged.
-#
-# Why this passes the structural test:
-#   - Schema is content-type-agnostic (works for translation, code review,
-#     math, writing — every skill has answers and may or may not cite
-#     tool results)
-#   - No skill-shape assumption (no procedure parsing, no subdir
-#     enforcement, no required helper invocation)
-#   - Citation verification is mechanical (substring match), no semantic
-#     judgment from the proxy or any model
-#   - Skill-author opt-in not required — proxy applies universally
-#
-# Trigger: the same condition that fires synthesis_directive (model has
-# substantial tool results AND has not yet produced a substantial text
-# answer). That's the structural moment "the model should be answering
-# now."
-#
-# The pass converts the conversation history (assistant tool_calls + tool
-# messages) into flattened user/assistant text messages because Ollama on
-# qwen 9B returns empty content when format=schema is combined with the
-# tool-call message format. Empirically verified during design.
-
-GROUNDED_ANSWER_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "answer": {
-            "type": "string",
-            "description": (
-                "The response to the user's original request. Must be "
-                "complete, specific, and grounded in the tool results "
-                "from this conversation. If you cannot answer from the "
-                "tool results, say so plainly here."
-            ),
-        },
-        "sources_used": {
-            "type": "array",
-            "description": (
-                "Verbatim substrings copied from earlier tool results "
-                "that support the claims in `answer`. Each entry must "
-                "be a literal copy of text that appeared in a tool "
-                "result above. Empty array means the answer is not "
-                "grounded in any tool result (i.e. it relies on prior "
-                "knowledge or is uncertain)."
-            ),
-            "items": {"type": "string"},
-        },
-    },
-    "required": ["answer", "sources_used"],
-}
-
-
-def _has_active_skill_passages(messages: list) -> bool:
-    """True when a BM25-retrieved passage block is present in the
-    prompt. Passages count as a substantial grounding source alongside
-    tool results — the proxy fetched them from real skill files, the
-    model can cite from them verbatim, and citation verification
-    accepts substrings from them."""
-    for m in messages:
-        if m.get("role") != "system":
-            continue
-        if "[Active Skill Passages]" in _content_text(m.get("content", "")):
-            return True
-    return False
-
-
-def _should_force_grounded_answer(messages: list) -> bool:
-    """Fires only after the model has done multiple turns of tool work
-    AND accumulated substantial results. Stricter than
-    inject_synthesis_directive (which fires on the first large result)
-    because grounded enforcement strips the tools, so we must be sure
-    the model has had real opportunity to do its lookup work first.
-
-    Thresholds are lowered when the BM25 passage block is present:
-    retrieval pre-loads grounding content, so the model needs fewer
-    tool turns to be ready to answer, and the grounded-pass has
-    substantial verifiable content (passages themselves) even if the
-    model only ran 2 tool calls.
-
-    Suppressed during active slash-command procedure execution: when
-    the forcing directive is present in the system messages, the model
-    is inside a procedure that is driving it toward specific steps.
-    Preempting that with a structured-output pass cuts the procedure
-    short at the first substantial tool result (often step 1 of many).
-    Grounded's purpose is to catch hallucination *after* tool work has
-    stopped; during active procedure execution tool work is still
-    expected, so grounded is premature. The other safety nets
-    (approach_exhausted, data_starvation, stalled_progress, hard tool
-    cap) still apply, so failure modes are not un-protected — only
-    early preemption is removed."""
-    if _has_substantial_text_answer(messages):
-        return False
-    # Active-procedure suppression. Universal: any slash command the
-    # user invokes produces this marker; no skill name is inspected.
-    for m in messages:
-        if m.get("role") != "system":
-            continue
-        if "[Skill Execution — Next Action]" in _content_text(m.get("content", "")):
-            return False
-    tool_turns = sum(
-        1 for m in messages
-        if m.get("role") == "assistant" and m.get("tool_calls")
-    )
-    has_passages = _has_active_skill_passages(messages)
-    min_turns = 2 if has_passages else 4
-    if tool_turns < min_turns:
-        return False
-    substantial = _count_substantial_tool_results(messages)
-    min_substantial = 1 if has_passages else 2
-    return substantial >= min_substantial
-
-
-def _flatten_messages_for_format(messages: list) -> list:
-    """Convert a conversation that uses tool_calls + role=tool messages
-    into one that uses only role=user / role=assistant / role=system
-    text messages. Required because Ollama's format=schema combined
-    with the tool-call message format returns empty content on qwen
-    9B (verified empirically)."""
-    out = []
-    for m in messages:
-        role = m.get("role")
-        if role == "tool":
-            content = _content_text(m.get("content", ""))
-            tcid = m.get("tool_call_id", "")
-            out.append({
-                "role": "user",
-                "content": f"[Tool result for {tcid or '<call>'}]:\n{content}",
-            })
-            continue
-        if role == "assistant" and m.get("tool_calls"):
-            text_content = _content_text(m.get("content", ""))
-            tc_descriptions = []
-            for tc in m["tool_calls"]:
-                func = tc.get("function") or {}
-                name = func.get("name", "")
-                args = func.get("arguments", "")
-                if isinstance(args, dict):
-                    args = json.dumps(args)
-                tc_descriptions.append(f"  - {name}({str(args)[:200]})")
-            tc_text = "\n".join(tc_descriptions)
-            combined = (text_content + "\n" if text_content else "") + (
-                f"[Called tools]\n{tc_text}" if tc_descriptions else ""
-            )
-            out.append({"role": "assistant", "content": combined or "(tool call)"})
-            continue
-        # Plain message — pass through (system / user / assistant text-only)
-        out.append({
-            "role": role,
-            "content": _content_text(m.get("content", "")),
-        })
-    return out
-
-
-def _collect_tool_result_text(messages: list) -> str:
-    """Concatenate all tool result content plus any proxy-injected
-    passage blocks. Used to verify citations via substring match.
-    Passage blocks count as verifiable grounding because the proxy
-    read them from real skill files on disk."""
-    out = []
-    for m in messages:
-        role = m.get("role")
-        content = _content_text(m.get("content", ""))
-        if role == "tool":
-            out.append(content)
-        elif role == "system" and "[Active Skill Passages]" in content:
-            out.append(content)
-    return "\n".join(out)
-
-
-def _verify_citations(sources_used: list, all_tool_text: str) -> tuple[int, int]:
-    """Return (verified_count, total_count). A citation is verified if
-    it appears verbatim (case-sensitive substring) in the concatenated
-    tool result text. Empty/whitespace citations don't count."""
-    verified = 0
-    total = 0
-    for src in sources_used or []:
-        if not isinstance(src, str):
-            continue
-        s = src.strip()
-        if not s or len(s) < 3:
-            continue
-        total += 1
-        if s in all_tool_text:
-            verified += 1
-    return verified, total
-
-
-def _grounded_final_text(grounded, messages: list) -> str | None:
-    """The streamed text for a grounded-answer result: the answer plus a
-    citation-verification note, or None when the call failed or returned no
-    answer (the caller falls through to the normal stream)."""
-    if not (grounded and isinstance(grounded.get("answer"), str)):
-        return None
-    answer = grounded["answer"]
-    sources_used = grounded.get("sources_used") or []
-    all_tool_text = _collect_tool_result_text(messages)
-    verified, total = _verify_citations(sources_used, all_tool_text)
-    if total == 0:
-        citation_note = "\n\n[Note: answer not grounded in any cited tool result]"
-    elif verified == total:
-        citation_note = ""  # all good, no need to annotate
-    else:
-        citation_note = (
-            f"\n\n[Note: {verified}/{total} cited sources verified "
-            f"against tool results; {total - verified} could not be "
-            f"verified]"
-        )
-    proxy_log(
-        "FILTER",
-        f"+grounded_answer (cited {total} sources, "
-        f"{verified} verified, {len(answer)} chars)",
-        data={"sources_total": total, "sources_verified": verified,
-              "answer_chars": len(answer)},
-    )
-    return answer + citation_note
-
-
-async def _ollama_grounded_answer_call(
-    flattened_messages: list, model: str, num_ctx: int,
-) -> dict | None:
-    """Make a synchronous (non-streaming) Ollama call with format=schema
-    and no tools. Returns parsed JSON dict on success, None on failure."""
-    if UPSTREAM_API == "openai":
-        # Same request built through the shared policy (temperature 0, thinking
-        # off for a tool-less bounded call, max_tokens 1500); the schema goes in
-        # OpenAI's response_format. num_ctx has no per-request equivalent.
-        url = f"{UPSTREAM_URL}/chat/completions"
-        body = chat_to_openai_request({
-            "model": model,
-            "messages": flattened_messages,
-            "stream": False,
-            "max_tokens": 1500,
-        })
-        body["response_format"] = {
-            "type": "json_schema",
-            "json_schema": {"name": "grounded_answer",
-                            "schema": GROUNDED_ANSWER_SCHEMA},
-        }
-    else:
-        url = f"{OLLAMA_URL}/api/chat"
-        body = {
-            "model": model,
-            "messages": flattened_messages,
-            "stream": False,
-            "format": GROUNDED_ANSWER_SCHEMA,
-            "options": {
-                "temperature": 0.0,
-                "num_ctx": num_ctx,
-                "num_predict": 1500,
-            },
-        }
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(_upstream_timeout(180.0), connect=10.0)) as client:
-            resp = await client.post(url, json=body, headers=_upstream_headers())
-            if resp.status_code >= 400:
-                return None
-            data = _as_ollama_response(resp.json())
-            content = data.get("message", {}).get("content", "")
-            if not isinstance(content, str) or not content.strip():
-                return None
-            try:
-                return json.loads(content)
-            except json.JSONDecodeError:
-                return None
-    except (httpx.RequestError, json.JSONDecodeError, ValueError):
-        return None
 
 
 # ── Procedure map (mechanical structure exposure) ───────────────────────
@@ -3523,285 +3118,26 @@ def inject_procedure_maps(messages: list) -> list:
     return messages
 
 
-def inject_synthesis_directive(messages: list) -> list:
-    """When the model has accumulated substantial tool results but hasn't
-    yet produced a real answer, inject a directive pushing it to
-    synthesize from the data rather than hedging.
+def inject_next_step_directive(messages: list) -> list:
+    """Mid-work, with plenty of results in hand, tell the model to take the
+    next step, or to answer from the results if the request is done. See
+    NEXT_STEP_DIRECTIVE.
 
-    This addresses a behavioral gap in smaller models: they retrieve
-    the data correctly (same tool-call pattern as larger models) but
-    then produce hedging meta-answers instead of specific synthesized
-    responses. The directive tells the model HOW to use the data it has.
-
-    Fires when EITHER:
-    - ≥3 non-failure tool results with ≥200 chars each (accumulated evidence), OR
-    - The most recent tool result is ≥KRULL_LARGE_RESULT_SYNTHESIS_THRESHOLD chars
-      (one big dump — enough to saturate working attention on its own)
-
-    In both cases, requires: no substantial text answer (>500 chars, no tool_calls)
-    yet in the conversation.
-
-    Position: appended at the END of messages for maximum attention.
-    Idempotent: won't double-inject if already present.
+    Fires when the last message is a tool result AND either:
+    - ≥3 non-failure tool results with ≥200 chars each, OR
+    - that last result is ≥KRULL_LARGE_RESULT_SYNTHESIS_THRESHOLD chars
     """
-    # Idempotent
-    for m in messages:
-        content = m.get("content", "")
-        if isinstance(content, str) and "[Krull Synthesis Directive]" in content:
-            return messages
-
-    if _has_substantial_text_answer(messages):
+    if not messages or messages[-1].get("role") != "tool":
         return messages
-
     substantial = _count_substantial_tool_results(messages)
-    last_size = _last_tool_result_size(messages)
-    large_last = last_size >= KRULL_LARGE_RESULT_SYNTHESIS_THRESHOLD
-
-    if substantial < 3 and not large_last:
+    last_size = len(_content_text(messages[-1].get("content", "")))
+    if substantial < 3 and last_size < KRULL_LARGE_RESULT_SYNTHESIS_THRESHOLD:
         return messages
 
-    messages.append({"role": "system", "content": SYNTHESIS_DIRECTIVE})
-    trigger = "large_last" if large_last and substantial < 3 else "accumulated"
-    proxy_log("FILTER", f"+synthesis_directive ({substantial} substantial results, "
-              f"last={last_size} chars, trigger={trigger})",
-              data={"substantial_results": substantial,
-                    "last_result_chars": last_size,
-                    "trigger": trigger})
+    messages.append({"role": "system", "content": NEXT_STEP_DIRECTIVE})
+    proxy_log("FILTER", f"+next_step ({substantial} substantial results, last={last_size} chars)",
+              data={"substantial_results": substantial, "last_result_chars": last_size})
     return messages
-
-
-# Stalled progress detection (task #23, revised for filler-text evasion).
-#
-# The original detector counted consecutive tool-call assistant turns,
-# resetting when any assistant message had >100 chars of text without
-# tool_calls. This missed a common pattern: the model emits short filler
-# text ("Let me look up these words...") between tool-call batches,
-# which resets the counter even though the model isn't actually answering.
-#
-# The new approach uses a WINDOWED RATIO: look at the last N assistant
-# messages and count what fraction are tool-call turns. If the ratio is
-# too high, the model is grinding. A single "real answer" (>500 chars,
-# no tool_calls) still resets, but filler doesn't.
-
-# Hard cap: after this many TOTAL tool-call assistant turns in the
-# conversation, strip tools entirely and force a text response.
-KRULL_TOOL_CALL_HARD_CAP = int(
-    os.environ.get("KRULL_TOOL_CALL_HARD_CAP", "20")
-)
-
-# Working-attention cap: strip tools when estimated prompt tokens exceed
-# this threshold AND the model has accumulated substantial tool results.
-# Small models like qwen 9B choke well before their nominal context size
-# (131K) — empirically they start producing empty output around 35–40K
-# prompt tokens. When we're in that zone with enough data already gathered,
-# stripping tools forces the model to synthesize rather than keep loading
-# more files. Generic: any skill, any workflow, any tool mix.
-KRULL_WORKING_ATTENTION_TOKENS = int(
-    os.environ.get("KRULL_WORKING_ATTENTION_TOKENS", "28000")
-)
-
-
-def count_tool_call_stats(messages: list) -> dict:
-    """Analyze tool-call patterns across assistant messages.
-
-    Returns:
-        total_tool_turns: total assistant messages with tool_calls
-        total_text_turns: total assistant messages without tool_calls
-        window_tool_turns: tool-call turns in the last WINDOW messages
-        window_size: how many assistant messages were in the window
-        consecutive: consecutive tool-call turns from the end (legacy)
-    """
-    WINDOW = 20  # look at last 20 assistant messages
-
-    assistant_msgs = [m for m in messages if m.get("role") == "assistant"]
-
-    total_tool = 0
-    total_text = 0
-    for m in assistant_msgs:
-        if m.get("tool_calls"):
-            total_tool += 1
-        else:
-            total_text += 1
-
-    # Windowed analysis
-    window = assistant_msgs[-WINDOW:] if len(assistant_msgs) > WINDOW else assistant_msgs
-    window_tool = 0
-    for m in window:
-        if m.get("tool_calls"):
-            window_tool += 1
-
-    # Consecutive from end (but filler-resistant: only a REAL answer
-    # of >500 chars with no tool_calls resets the counter)
-    consecutive = 0
-    for m in reversed(assistant_msgs):
-        tcs = m.get("tool_calls") or []
-        content_text = _content_text(m.get("content", "") or "").strip()
-        if tcs:
-            consecutive += 1
-            continue
-        # Only a substantial text-only response resets.
-        # 500 chars ≈ a real paragraph answer, not filler.
-        if len(content_text) > 500:
-            break
-        # Filler text — keep counting
-        consecutive += 1
-
-    return {
-        "total_tool_turns": total_tool,
-        "total_text_turns": total_text,
-        "window_tool_turns": window_tool,
-        "window_size": len(window),
-        "consecutive": consecutive,
-    }
-
-
-STALLED_PROGRESS_HINT_TEMPLATE = (
-    "[Krull Stalled Progress Warning]\n"
-    "You have made {count} tool-call turns without producing a real "
-    "answer to the user ({ratio}% of recent turns were tool calls). "
-    "This pattern means you are stuck in a loop — tools are running "
-    "but the workflow is not converging.\n"
-    "\n"
-    "STOP making tool calls. On your next turn, do ONE of these:\n"
-    "  1. SUMMARIZE what you found and what you still need. Be honest.\n"
-    "  2. Give your best answer with the data you already have.\n"
-    "  3. Ask the user for guidance.\n"
-    "\n"
-    "Do NOT call another tool. Do NOT emit filler text like "
-    "'Let me continue...' followed by more tool calls. The user is "
-    "waiting for a real response.\n"
-    "[End Krull Stalled Progress Warning]"
-)
-
-HARD_CAP_HINT = (
-    "[Krull Tool Call Limit Reached]\n"
-    "{reason} Tools have been DISABLED for this turn. You MUST "
-    "respond with text only.\n"
-    "\n"
-    "Use the tool results you have ALREADY gathered to produce the "
-    "user's answer now. Do not ask for more data — synthesize from "
-    "what's in this conversation. If the data is sufficient to answer, "
-    "give the answer directly and specifically (cite content, "
-    "vocabulary, definitions, steps you found). If something is "
-    "genuinely missing, say what you have and what you couldn't find.\n"
-    "\n"
-    "If you cannot synthesize a full answer, summarize:\n"
-    "- What the user asked for\n"
-    "- What you have completed\n"
-    "- What remains to be done\n"
-    "- Any errors or blockers encountered\n"
-    "\n"
-    "The user can then decide whether to continue.\n"
-    "[End Krull Tool Call Limit]"
-)
-
-
-def inject_stalled_progress_warning(messages: list) -> list:
-    """Detect stalled tool-call loops using windowed ratio analysis.
-
-    Fires when EITHER:
-    - The consecutive tool-call count (filler-resistant) exceeds threshold
-    - The windowed ratio (tool turns / window size) exceeds 80%
-      AND window has at least 8 assistant messages
-    """
-    stats = count_tool_call_stats(messages)
-
-    # Check windowed ratio
-    ratio_triggered = False
-    ratio_pct = 0
-    if stats["window_size"] >= 8:
-        ratio_pct = int(stats["window_tool_turns"] / stats["window_size"] * 100)
-        if ratio_pct >= 80:
-            ratio_triggered = True
-
-    consecutive_triggered = stats["consecutive"] >= KRULL_STALLED_PROGRESS_THRESHOLD
-
-    if not ratio_triggered and not consecutive_triggered:
-        return messages
-
-    # Idempotent — don't inject if already present
-    for m in messages:
-        if m.get("role") == "system" and "[Krull Stalled Progress Warning]" in _content_text(m.get("content", "")):
-            return messages
-
-    count = max(stats["consecutive"], stats["window_tool_turns"])
-    hint = STALLED_PROGRESS_HINT_TEMPLATE.format(count=count, ratio=ratio_pct)
-    trigger = "ratio" if ratio_triggered else "consecutive"
-    proxy_log("FILTER", f"+stalled_progress_warning ({trigger}: consecutive={stats['consecutive']} "
-              f"window={stats['window_tool_turns']}/{stats['window_size']} "
-              f"total={stats['total_tool_turns']})",
-              level="warn", data=stats)
-    return _insert_after_system_messages(messages, hint)
-
-
-def apply_hard_tool_cap(messages: list, tools: list | None) -> tuple[list, list | None]:
-    """If total tool-call turns OR estimated prompt tokens exceed their
-    caps, strip all tools and inject a message forcing a text-only
-    response.
-
-    Two triggers — either fires independently:
-    - total_tool_turns >= KRULL_TOOL_CALL_HARD_CAP (count-based)
-    - est_prompt_tokens >= KRULL_WORKING_ATTENTION_TOKENS (size-based)
-
-    The size trigger catches the common case where a small model hasn't
-    made many tool calls but has accumulated enough large results (big
-    Reads, flooded Bash outputs) to saturate its working attention. In
-    that state it typically emits empty output instead of synthesizing —
-    stripping tools forces it to produce text from what it already has.
-
-    Generic: works for any tool, any skill, any workflow.
-
-    Returns (messages, tools) — tools will be [] if cap is hit.
-    """
-    if not tools:
-        return messages, tools
-
-    stats = count_tool_call_stats(messages)
-    est_tokens = sum(_msg_tokens(m) for m in messages)
-
-    count_triggered = stats["total_tool_turns"] >= KRULL_TOOL_CALL_HARD_CAP
-    size_triggered = est_tokens >= KRULL_WORKING_ATTENTION_TOKENS
-
-    if not (count_triggered or size_triggered):
-        return messages, tools
-
-    # Only strip if there's actually substantial tool data to synthesize
-    # from. If we haven't gathered anything yet, stripping tools would
-    # force the model to answer from training knowledge, which is worse.
-    if size_triggered and not count_triggered:
-        if _count_substantial_tool_results(messages) < 1:
-            return messages, tools
-
-    # Already injected?
-    for m in messages:
-        if m.get("role") == "system" and "[Krull Tool Call Limit Reached]" in _content_text(m.get("content", "")):
-            return messages, []
-
-    if count_triggered:
-        reason = (
-            f"You have used {stats['total_tool_turns']} tool-call turns "
-            f"in this conversation (cap: {KRULL_TOOL_CALL_HARD_CAP})."
-        )
-        trigger_name = "count"
-    else:
-        reason = (
-            f"This conversation has grown to ~{est_tokens} tokens, past "
-            f"the working-attention threshold ({KRULL_WORKING_ATTENTION_TOKENS}) "
-            f"for this model. You already have substantial tool data."
-        )
-        trigger_name = "size"
-
-    hint = HARD_CAP_HINT.format(reason=reason)
-    proxy_log("FILTER", f"+hard_tool_cap (trigger={trigger_name}, "
-              f"tool_turns={stats['total_tool_turns']}, "
-              f"est_tokens={est_tokens}, stripping all tools)",
-              level="warn", data={"total_tool_turns": stats["total_tool_turns"],
-                                  "count_cap": KRULL_TOOL_CALL_HARD_CAP,
-                                  "est_tokens": est_tokens,
-                                  "size_cap": KRULL_WORKING_ATTENTION_TOKENS,
-                                  "trigger": trigger_name})
-    messages = _insert_after_system_messages(messages, hint)
-    return messages, []
 
 
 def maybe_lock_to_planning(messages: list, tools: list | None) -> list | None:
@@ -4786,14 +4122,9 @@ _TRUNCATION_MARKER = "[... truncated by Krull proxy"
 def truncate_large_tool_results(messages: list) -> list:
     """Cap each individual tool result at KRULL_TOOL_RESULT_MAX_CHARS.
 
-    Small models like the qwen 9B have a much smaller effective working
-    attention window than their nominal context size. A single Read of
-    a big file (e.g., a multi-megabyte cache, a long transcript, the
-    entire dictionary) dumps tens of thousands of chars into the
-    conversation, and after 5-6 such Reads the model is past its
-    working window and stops emitting useful tool calls. Capping each
-    result independently keeps context growth linear in *number* of
-    tool calls rather than in tool result sizes.
+    One huge result (a long transcript, an entire dictionary) must not
+    take the window from the rest of the session, so the cap is a share of
+    the running engine's window.
 
     Uses a head+tail strategy: keeps the first 75% and last 25% of the
     cap budget, with a clear marker showing what was dropped from the
@@ -6775,17 +6106,13 @@ async def apply_filters(
     messages = inject_procedure_continuation(messages)
     messages = inject_approach_exhausted_directive(messages)
     messages = inject_data_starvation_warning(messages)
-    messages = inject_stalled_progress_warning(messages)
     messages = truncate_large_tool_results(messages)
     messages = compact_context(messages)
-    # Synthesis directive goes LAST — after compact_context — so it lands
-    # at the very end of the messages array, the highest-attention slot.
-    # Must be after truncation (which may reduce tool result sizes) and
-    # after compaction (which may rearrange messages). The directive's
-    # detection logic counts substantial tool results in the final message
-    # state, so running it here sees the true picture.
-    messages = inject_synthesis_directive(messages)
-    # Path-miss recovery is appended last (after synthesis) so that when a
+    # The next-step directive goes after compact_context so it lands at the
+    # very end of the messages array, the highest-attention slot, and sees
+    # the results as the model will.
+    messages = inject_next_step_directive(messages)
+    # Path-miss recovery is appended last (after the next step) so that when a
     # path lookup just failed, the recovery instruction is the final,
     # highest-attention message the model sees before it responds.
     messages = inject_path_miss_recovery(messages)
@@ -8295,18 +7622,6 @@ async def proxy(request: Request, path: str):
             model=chat_body.get("model", ""),
         )
 
-        # Hard cap: if the model has exceeded the total tool-call limit,
-        # strip all tools and force a text-only response. This is the
-        # nuclear option when loop_break and stalled_progress both fail.
-        # Same conditional-assignment shape as the Chat Completions path
-        # below: a request that arrived without tools must keep the key
-        # absent, never gain a null one.
-        chat_body["messages"], capped_tools = apply_hard_tool_cap(
-            chat_body["messages"], chat_body.get("tools"),
-        )
-        if capped_tools is not None:
-            chat_body["tools"] = capped_tools
-
         # Adaptive temperature: if the model is in a tool-call loop,
         # elevate temperature to give it variance to break out. Returns
         # 0.0 for normal operation; chat_to_ollama_request only honors
@@ -8386,7 +7701,7 @@ async def proxy(request: Request, path: str):
 
         # Streaming: the response headers and response.created /
         # response.in_progress go out before any upstream wait, and every
-        # wait (the grounded-answer call, the upstream's response headers,
+        # wait (the upstream's response headers,
         # each chunk) runs inside the stream under a periodic
         # response.in_progress keepalive. A slow upstream (CPU prompt
         # reading takes minutes) then never looks like a dead connection to
@@ -8402,68 +7717,10 @@ async def proxy(request: Request, path: str):
             )
             adapter.start()
             keepalive_s = _stream_keepalive_seconds()
-            # Grounded-answer interception. Fires when the model is at the
-            # structural moment for a final answer (synthesis trigger met).
-            # Replaces the upstream streaming call with a non-streaming
-            # format=schema call, then synthesizes a streaming response from
-            # the unwrapped `answer` field. Citation verification appended
-            # as an annotation. See _should_force_grounded_answer comment
-            # block for the structural rationale.
-            grounded_messages = (
-                _flatten_messages_for_format(chat_body["messages"])
-                if _should_force_grounded_answer(chat_body["messages"]) else None
-            )
             _set_upstream_stream(upstream_body, True)
 
             async def stream_responses():
                 yield adapter.drain_sse()
-
-                if grounded_messages is not None:
-                    task = asyncio.ensure_future(_ollama_grounded_answer_call(
-                        grounded_messages, upstream_body.get("model", original_model), NUM_CTX,
-                    ))
-                    try:
-                        while not (await asyncio.wait({task}, timeout=keepalive_s))[0]:
-                            adapter.keepalive()
-                            yield adapter.drain_sse()
-                    finally:
-                        task.cancel()  # no-op once done
-                    try:
-                        grounded = task.result()
-                    except Exception as e:
-                        proxy_log("FILTER", f"+grounded_answer error: {e}", level="warn")
-                        grounded = None
-                    final_text = _grounded_final_text(grounded, chat_body["messages"])
-                    if final_text is not None:
-                        # Feed the answer through the adapter as a single Chat
-                        # Completions chunk; it emits the Responses API events.
-                        adapter.feed({"choices": [{
-                            "index": 0,
-                            "delta": {"role": "assistant", "content": final_text},
-                            "finish_reason": None,
-                        }]})
-                        adapter.feed({
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                            "usage": {
-                                "prompt_tokens": len(json.dumps(grounded_messages)) // 4,
-                                "completion_tokens": len(final_text) // 4,
-                            },
-                        })
-                        proxy_log(
-                            "STREAM",
-                            f"done content_chars={len(final_text)} tool_calls=0 "
-                            f"(grounded)",
-                            data={"content_chars": len(final_text), "tool_calls": 0,
-                                  "grounded": True},
-                        )
-                        yield adapter.drain_sse()
-                        return
-                    proxy_log(
-                        "FILTER",
-                        "+grounded_answer fallthrough (call failed or no JSON)",
-                        level="warn",
-                    )
-                    # Fall through to normal streaming path
 
                 tc_counter = 0  # Running tool call index across chunks
                 content_chars_total = 0
@@ -8593,12 +7850,6 @@ async def proxy(request: Request, path: str):
                 tools=data.get("tools"),
                 model=data.get("model", ""),
             )
-            # Hard cap: strip tools if model has exceeded total limit
-            data["messages"], capped_tools = apply_hard_tool_cap(
-                data["messages"], data.get("tools"),
-            )
-            if capped_tools is not None:
-                data["tools"] = capped_tools
             if "tools" in data:
                 data["tools"] = filter_tools(data["tools"])
 

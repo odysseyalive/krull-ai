@@ -928,6 +928,8 @@ Not verified on this machine: that the ROCm build's gfx1151 kernels train this m
 
 **A long answer stops mid-sentence:** Krull sets no reply limit for Claude Code and OpenCode: an answer, hidden thinking included, may use whatever is left of the context window (`KRULL_CONTEXT`). If one is still cut off, `logs/proxy.jsonl` says `CUT OFF at the token limit` and the client is told (`stop_reason: max_tokens`), so it asks the model to continue: Claude Code up to three times, OpenCode twice. On Halogen, run `./krull engine start` once after updating, so the engine's own limits (`HALOGEN_MAX_TOKENS_CAP`, `HALOGEN_MAX_TOKENS_DEFAULT`) follow the window.
 
+**The model stops in the middle of a long job:** no proxy filter ends a job or takes tools away. After a few tool results the proxy reminds the model to take the next step (`+next_step` in `logs/proxy.jsonl`). When the model makes the same call five times for the same result, it is pointed to another route (`+loop_break`). A single tool result may fill an eighth of the engine's window (`KRULL_CONTEXT`), then its middle is cut, with a note on how to read the rest (`+tool_result_truncate`). The only limit on the length of a job is the window, and a full window continues from a summary, below. If the model still stops, look at the instructions it works from: a plan that says to end the session after each stage is followed.
+
 **The context window is full:** everywhere, the model sums up the conversation and a new session goes on from that summary. All of it is sized from `KRULL_CONTEXT`.
 
 | Where | What happens |
