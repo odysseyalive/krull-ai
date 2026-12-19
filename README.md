@@ -162,7 +162,7 @@ To keep an imported GGUF on the CPU, set `KRULL_GGUF_CPU=1` in `.env` and run `.
 
 You get two versions from that one folder. **Use the normal version** gives you the model as Mistral made it. If the folder has the `ablation/abliteration_edit.safetensors` add-on, **Use the uncensored version** gives you the same model with its refusals removed, so it answers requests the normal one turns down. After either choice, run `./krull start`; chat, `krull-claude` and `krull-opencode` then use that version. Open WebUI's model list shows both, and the uncensored one ends in `-ablit`.
 
-So far the engine has run on one 128 GB ROG Flow Z13, at 36 to 70 tokens a second, with both versions. Not tried yet: pictures, a context window above 64K, a machine with less memory, and the whole route from the Settings page to a chat or coding session. See [Mistral 5 Nano on Crucible](TECHNICAL.md#mistral-5-nano-on-crucible).
+So far the engine has run on one 128 GB ROG Flow Z13, at 36 to 70 tokens a second, with both versions. Not tried yet: real photos (one plain test image worked), a context window above 64K, a machine with less memory, and the whole route from the Settings page to a chat or coding session. See [Mistral 5 Nano on Crucible](TECHNICAL.md#mistral-5-nano-on-crucible).
 
 Strata packs, picked by GPU memory (unified memory on Apple silicon and on a Strix Halo below 48 GB):
 
