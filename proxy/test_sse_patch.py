@@ -641,6 +641,19 @@ def test_openai_request_mapping() -> bool:
     ok = _check("think on, no client effort → none sent", "reasoning_effort" in on, False) and ok
     ok = _check("tool_call arguments re-stringified",
                 on["messages"][1]["tool_calls"][0]["function"]["arguments"], "{\"q\": 1}") and ok
+    # llama.cpp: "none" would raise Muse Glimmer to its highest level, and
+    # "minimal" is refused by templates without it.
+    saved = sse_patch.UPSTREAM_IS_LLAMACPP
+    try:
+        sse_patch.UPSTREAM_IS_LLAMACPP = True
+        off = sse_patch.chat_to_openai_request({"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        ok = _check("llama.cpp, think off", (off.get("chat_template_kwargs"), "reasoning_effort" in off),
+                    ({"enable_thinking": False}, False)) and ok
+        for asked, sent in (("minimal", "low"), ("high", "high")):
+            got = sse_patch.chat_to_openai_request({**_MAP_INPUT, "reasoning_effort": asked})
+            ok = _check(f"llama.cpp, {asked}", got.get("reasoning_effort"), sent) and ok
+    finally:
+        sse_patch.UPSTREAM_IS_LLAMACPP = saved
     ok = _check("caller's input not mutated",
                 _MAP_INPUT["messages"][1]["tool_calls"][0]["function"]["arguments"],
                 "{\"q\": 1}") and ok

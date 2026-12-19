@@ -141,7 +141,7 @@ def _parse(m, end, size, want_tensors):
     for _ in range(nkeys):
         k = text()
         if k is None: raise ValueError("a name in it is too long")
-        kv[k] = value(num("I"), not k.startswith("tokenizer."))
+        kv[k] = value(num("I"), k == "tokenizer.chat_template" or not k.startswith("tokenizer."))
     tensors = {}
     if want_tensors:
         for _ in range(ntensors):
@@ -355,6 +355,15 @@ def cache(kv):
     return grow, fixed
 
 
+def thinking_levels(kv):
+    """The reasoning_effort levels the model's chat template takes, as
+    "low,medium,high"; "any" when it does not list them, - when it has none."""
+    template = kv.get("tokenizer.chat_template")
+    if not isinstance(template, str) or "reasoning_effort" not in template: return "-"
+    named = [l for l in ("minimal", "low", "medium", "high", "xhigh", "max") if re.search("[\"']%s[\"']" % l, template)]
+    return ",".join(named) if len(named) > 1 else "any"
+
+
 def plan(gpu, ram, folder, main, mmproj, draft, lora="-"):
     """See gguf_plan in detect-backend.sh. Returns the exit status."""
     gpu, ram = int(gpu), int(ram)
@@ -407,7 +416,7 @@ def plan(gpu, ram, folder, main, mmproj, draft, lora="-"):
         else: extra = with_draft
     c = longest(65536, lambda c: (c * grow + fixed) * 1.1 <= (ram - 8) * 2**30) or min(limit, 32768)
     on_cpu = int(w_gpu * 1.05 + (c * grow + fixed) * 1.1)
-    print(g, c, need(g or min(limit, 32768)) // MIB, kind, with_lora, on_cpu // MIB)
+    print(g, c, need(g or min(limit, 32768)) // MIB, kind, with_lora, on_cpu // MIB, thinking_levels(kv))
     if why: print(why)
     return 0
 

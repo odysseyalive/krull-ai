@@ -213,8 +213,8 @@ await check("switching models replaces the vision and draft files and keeps the 
   assert.deepEqual(plain, ["-m", "/models/b/b.gguf", "-c", "32768", ...tail]);
   const back = lib.llamaCommand(plain, { KRULL_MODEL_FILE: "a/a.gguf", KRULL_CONTEXT: "65536", KRULL_MMPROJ_FILE: "a/mmproj.gguf", KRULL_DRAFT_FILE: "a/d.gguf", KRULL_DRAFT_TYPE: "draft-dflash" });
   assert.deepEqual(back, old);
-  const lora = lib.llamaCommand(old, { KRULL_MODEL_FILE: "b/b.gguf", KRULL_CONTEXT: "1", KRULL_LORA_FILE: "b/x.gguf", KRULL_DRAFT_FILE: "b/d.gguf", KRULL_DRAFT_TYPE: "draft-dflash", KRULL_DRAFT_N_MAX: "6" });
-  assert.deepEqual(lora, ["-m", "/models/b/b.gguf", "--lora", "/models/b/x.gguf", "--model-draft", "/models/b/d.gguf", "--spec-type", "draft-dflash", "--spec-draft-n-max", "6", "-c", "1", ...tail]);
+  const lora = lib.llamaCommand(old, { KRULL_MODEL_FILE: "b/b.gguf", KRULL_CONTEXT: "1", KRULL_LORA_FILE: "b/x.gguf", KRULL_DRAFT_FILE: "b/d.gguf", KRULL_DRAFT_TYPE: "draft-dflash", KRULL_DRAFT_N_MAX: "6", KRULL_REASONING_EFFORT: "medium" });
+  assert.deepEqual(lora, ["-m", "/models/b/b.gguf", "--lora", "/models/b/x.gguf", "--reasoning-effort", "medium", "--model-draft", "/models/b/d.gguf", "--spec-type", "draft-dflash", "--spec-draft-n-max", "6", "-c", "1", ...tail]);
   assert.deepEqual(lib.llamaCommand(lora, { KRULL_MODEL_FILE: "b/b.gguf", KRULL_CONTEXT: "1" }), ["-m", "/models/b/b.gguf", "-c", "1", ...tail]);
 });
 

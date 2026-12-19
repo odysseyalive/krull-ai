@@ -196,6 +196,8 @@ UPSTREAM_TIMEOUT_SECONDS = (
 # Bearer key for an OpenAI upstream launched with one (Strata). Empty sends
 # no Authorization header. Never logged.
 UPSTREAM_API_KEY = os.environ.get("UPSTREAM_API_KEY", "").strip()
+# llama.cpp takes thinking levels its own way (chat_to_openai_request).
+UPSTREAM_IS_LLAMACPP = os.environ.get("UPSTREAM_ENGINE", "").strip().lower() in ("llamacpp", "vulkan")
 # Crucible (krull-crucible) needs two things no other engine does, so both hang
 # on the engine's name: one system message (one_system_message below), and its
 # own model id, where the other engines take any. LiteLLM's routes keep the
@@ -7053,10 +7055,16 @@ def chat_to_openai_request(chat_body: dict) -> dict:
         body["chat_template_kwargs"] = {"enable_thinking": True}
         effort = str(chat_body.get("reasoning_effort") or "").strip().lower()
         if effort in ("minimal", "low", "medium", "high"):
-            body["reasoning_effort"] = effort
+            # llama-server answers 400 to a level the model's template lacks,
+            # and few have "minimal".
+            body["reasoning_effort"] = "low" if effort == "minimal" and UPSTREAM_IS_LLAMACPP else effort
     else:
         body["chat_template_kwargs"] = {"enable_thinking": False}
-        body["reasoning_effort"] = "none"
+        # A model that cannot stop thinking (Muse Glimmer) goes to its
+        # template's highest level on "none" in llama-server b13499; without
+        # the field it uses the level the engine was started with.
+        if not UPSTREAM_IS_LLAMACPP:
+            body["reasoning_effort"] = "none"
     return body
 
 
