@@ -400,6 +400,43 @@ webui_post_stdin() {
         --data-binary @- 2>/dev/null
 }
 
+# --- Keep long chats going: compaction at the engine's window ---
+# One setting, KRULL_CONTEXT, sizes both. Open WebUI's own compaction has the
+# model sum up the older messages once a chat fills 3/4 of the window (off by
+# default, and 80,000 tokens whatever the engine holds); the last quarter is
+# room for the reply. The Context Manager filter is the last resort behind it.
+CHAT_WINDOW="$(krull_env_get "$ENV_FILE" KRULL_CONTEXT | tr -cd '0-9')"
+CHAT_WINDOW="${CHAT_WINDOW:-65536}"
+echo ""
+echo "Setting chat compaction for a $CHAT_WINDOW-token window..."
+# merge_json <json>: the JSON object on stdin with these keys set; fails on anything else.
+merge_json() {
+    python3 -c "
+import sys, json
+cfg = json.load(sys.stdin) or {}
+cfg.update(json.loads(sys.argv[1]))
+print(json.dumps(cfg))" "$1" 2>/dev/null
+}
+COMPACT_AT=$(( CHAT_WINDOW * 3 / 4 ))
+CHAT_CONFIG=$(webui_api GET "/api/v1/chats/config" | merge_json \
+    "{\"ENABLE_CONTEXT_COMPACTION\": true, \"CONTEXT_COMPACTION_TOKEN_THRESHOLD\": $COMPACT_AT, \"CONTEXT_COMPACTION_TOKEN_CAP\": $COMPACT_AT}") || CHAT_CONFIG=""
+if [ -n "$CHAT_CONFIG" ] && echo "$CHAT_CONFIG" | webui_post_stdin "/api/v1/chats/config" \
+        | grep -q "\"CONTEXT_COMPACTION_TOKEN_THRESHOLD\": *$COMPACT_AT"; then
+    echo "[+] Long chats are summed up at $COMPACT_AT tokens"
+else
+    echo "[!] Could not turn on chat compaction. Turn it on in Open WebUI's"
+    echo "    Admin Panel > Settings, with a threshold of $COMPACT_AT tokens."
+fi
+VALVES=$(webui_api GET "/api/v1/functions/id/context_manager/valves" | merge_json \
+    "{\"max_context_tokens\": $CHAT_WINDOW}") || VALVES=""
+if [ -n "$VALVES" ] && echo "$VALVES" | webui_post_stdin "/api/v1/functions/id/context_manager/valves/update" \
+        | grep -q "\"max_context_tokens\": *$CHAT_WINDOW"; then
+    echo "[+] Context Manager filter set to the same window"
+else
+    echo "[!] Could not size the Context Manager filter: set max_context_tokens to $CHAT_WINDOW"
+    echo "    in Admin Panel > Functions > Context Manager."
+fi
+
 # Same defaults as the webui service in docker-compose.yml.
 ENGINE_URL="$(krull_env_get "$ENV_FILE" UPSTREAM_URL)"
 ENGINE_URL="${ENGINE_URL:-http://krull-llm:8090/v1}"
@@ -624,11 +661,10 @@ fi
 # comment shows the Wayland mount that enables it.
 
 # --- Sentinel: mark setup complete so start.sh won't re-run it on every boot ---
-# The second line records the engine Open WebUI was pointed at; start.sh
-# re-runs setup when .env's UPSTREAM_URL no longer matches it (an engine
-# switch), because Open WebUI keeps its saved connection over the env var.
+# It records the engine Open WebUI was pointed at and its window; start.sh
+# re-runs setup when .env no longer matches either (an engine switch), because Open WebUI keeps its saved connection over the env var.
 mkdir -p "$PROJECT_DIR/data"
-{ date -Iseconds; echo "UPSTREAM_URL=$ENGINE_URL"; } > "$PROJECT_DIR/data/.setup-complete"
+{ date -Iseconds; echo "UPSTREAM_URL=$ENGINE_URL"; echo "KRULL_CONTEXT=$(krull_env_get "$ENV_FILE" KRULL_CONTEXT)"; } > "$PROJECT_DIR/data/.setup-complete"
 
 echo ""
 echo "============================================"
@@ -654,11 +690,9 @@ echo "      model. On a single-GPU stack with a thinking-mode model, that"
 echo "      can multiply per-turn GPU time by 3-5x. Re-enable individually"
 echo "      in Admin Panel > Settings > Interface if you want any back."
 echo ""
-echo "  Context Manager defaults:"
-echo "    - Max context: 16384 tokens"
-echo "    - Compacts at 75% usage"
-echo "    - Preserves last 6 message pairs"
-echo "    - Adjust per model in the admin panel"
+echo "  Long chats:"
+echo "    - Summed up by the model at $COMPACT_AT tokens (3/4 of KRULL_CONTEXT)"
+echo "    - Context Manager is the last resort behind that"
 echo ""
 echo "  Claude Code and OpenCode integration:"
 echo "    Run 'krull-claude' to launch Claude Code, or"

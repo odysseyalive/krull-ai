@@ -38,7 +38,7 @@ context="${context:-65536}"
 # OpenCode compacts by its own rule at (window - compaction.buffer), the
 # buffer defaulting to 15% (at least 16K), so it is told the real window and
 # nothing else. limit.output is only the per-request generation cap
-# (max_tokens); the proxy clamps the engine's real length.
+# (max_tokens); the proxy drops it, so a reply may fill the rest of the window.
 output=8192
 # The first turn of a session on the CPU engine reads OpenCode's whole prompt
 # before any token comes back (many minutes), so the provider timeouts follow

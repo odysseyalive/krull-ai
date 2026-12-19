@@ -128,7 +128,6 @@ export async function draftExamples(
         { role: "user", content: prompt(kind, docText(kind, doc), count) },
       ],
       stream: false,
-      max_tokens: 6144,
       temperature: 0.4,
     }),
     signal: AbortSignal.any([signal, AbortSignal.timeout(DRAFT_MS)]),

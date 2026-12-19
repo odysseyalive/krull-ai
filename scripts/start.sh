@@ -419,11 +419,14 @@ if [ ! -f "$PROJECT_DIR/data/.setup-complete" ]; then
     echo ""
     "$SCRIPT_DIR/setup.sh"
 elif [ "$(krull_env_get "$PROJECT_DIR/data/.setup-complete" UPSTREAM_URL)" \
-        != "$(krull_env_get "$ENV_FILE" UPSTREAM_URL)" ]; then
-    # The engine changed since setup last ran (a model import, or the
-    # hardware check picked another engine). Open WebUI keeps the connection
-    # setup saved and ignores OPENAI_API_BASE_URL, so chat would still ask the
-    # old engine. setup.sh is idempotent (./krull update runs it every time).
+        != "$(krull_env_get "$ENV_FILE" UPSTREAM_URL)" ] \
+    || [ "$(krull_env_get "$PROJECT_DIR/data/.setup-complete" KRULL_CONTEXT)" \
+        != "$(krull_env_get "$ENV_FILE" KRULL_CONTEXT)" ]; then
+    # The engine or its context window changed since setup last ran (a model
+    # import, or the hardware check picked another engine). Open WebUI keeps
+    # the connection setup saved and ignores OPENAI_API_BASE_URL, so chat would
+    # still ask the old engine, and sum up long chats at the old window's size.
+    # setup.sh is idempotent (./krull update runs it every time).
     echo ""
     echo "============================================"
     echo "  Engine changed — re-running setup to point chat at it..."

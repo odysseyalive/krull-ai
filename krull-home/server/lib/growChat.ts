@@ -48,6 +48,17 @@ import { repoOwner, runNodeAsOwner } from "./repoOwner.js";
 import { ID_RE, readApprovedExamples, readGrow, type Discovery, type GrowState, type Proof, type Stage, type Theory } from "./grow.js";
 import { arxivIdOf, arxivQuery, paperIdFor, readShelf, searchShelf } from "./growPapers.js";
 import { exampleBudget, exampleTurns, examplesNote, pickExamples } from "./growExamples.js";
+import {
+  CONTINUE,
+  CONTINUE_EMPTY,
+  SUM_UP,
+  compactAt,
+  isOverflow,
+  roughTokens,
+  splitWork,
+  summarize,
+  type EngineMessage,
+} from "./growContext.js";
 
 const REPO = process.env.KRULL_REPO ?? "/workspace";
 /* Both on the compose default network, which krull-home is on. */
@@ -60,6 +71,8 @@ const KIWIX_HOST_URL = (process.env.KIWIX_HOST_URL ?? "http://localhost:8090").r
 
 /** Tool rounds per reply; the last round gets no tools, so it must answer. */
 const MAX_ROUNDS = 8;
+/** A reply cut off by a full window is continued at most this many times, so one that loops still ends. */
+const MAX_CONTINUES = 5;
 const RESULTS = 5;
 /** Engine stream: no byte for this long is a stalled engine. */
 const IDLE_MS = 180_000;
@@ -159,6 +172,11 @@ export type ChatEvent =
   | { type: "examples"; examples: Array<{ id: string; question: string; source: string }> }
   /** The Library-first gate on a web call: whether the web was used, and why in plain words. */
   | { type: "web"; open: boolean; note: string }
+  /**
+   * The window filled, so a new session started from `summary`. The page keeps
+   * it and sends it next time with the last `kept` turns of this request on.
+   */
+  | { type: "summary"; summary: string; kept: number }
   | { type: "error"; message: string }
   | { type: "done" };
 
@@ -1421,13 +1439,6 @@ ${library}`;
 
 /* ---------- The engine ---------- */
 
-interface EngineMessage {
-  role: "system" | "user" | "assistant" | "tool";
-  content: string | null;
-  tool_calls?: Array<{ id: string; type: "function"; function: { name: string; arguments: string } }>;
-  tool_call_id?: string;
-}
-
 export interface Engine {
   url: string;
   headers: Record<string, string>;
@@ -1459,6 +1470,8 @@ export async function engine(): Promise<Engine> {
 interface Round {
   content: string;
   toolCalls: Array<{ id: string; name: string; arguments: string }>;
+  /** It ran out of room (finish_reason "length"); a tool call it was writing is dropped. */
+  cut: boolean;
 }
 
 /**
@@ -1469,7 +1482,7 @@ interface Round {
 async function streamRound(
   eng: Engine,
   messages: EngineMessage[],
-  withTools: boolean,
+  tools: "use" | "listed" | "none",
   emit: (e: ChatEvent) => void,
   signal: AbortSignal,
 ): Promise<Round> {
@@ -1482,8 +1495,9 @@ async function streamRound(
       model: eng.model,
       messages,
       stream: true,
-      max_tokens: 8192,
-      ...(withTools ? { tools: toolDefs() } : {}),
+      ...(tools === "none" ? {} : { tools: toolDefs() }),
+      // Listed but not to be called: the prompt then starts as the last one did, so the engine reuses what it has read.
+      ...(tools === "listed" ? { tool_choice: "none" } : {}),
     }),
     signal: AbortSignal.any([signal, idle.signal]),
   });
@@ -1492,7 +1506,7 @@ async function streamRound(
     const body = (await res.text().catch(() => "")).slice(0, 300);
     throw new Error(`the engine answered HTTP ${res.status}${body ? `: ${body}` : ""}`);
   }
-  const round: Round = { content: "", toolCalls: [] };
+  const round: Round = { content: "", toolCalls: [], cut: false };
   let thinking = false;
   let buf = "";
   const decoder = new TextDecoder();
@@ -1510,7 +1524,10 @@ async function streamRound(
         if (data === "[DONE]") continue;
         let delta: Record<string, unknown> | undefined;
         try {
-          delta = (JSON.parse(data) as { choices?: Array<{ delta?: Record<string, unknown> }> }).choices?.[0]?.delta;
+          const choice = (JSON.parse(data) as { choices?: Array<{ delta?: Record<string, unknown>; finish_reason?: string | null }> })
+            .choices?.[0];
+          if (choice?.finish_reason === "length") round.cut = true;
+          delta = choice?.delta;
         } catch {
           continue;
         }
@@ -1541,8 +1558,14 @@ async function streamRound(
   } finally {
     clearTimeout(timer);
   }
-  round.toolCalls = round.toolCalls.filter(Boolean).map((c, k) => ({ ...c, id: c.id || `call_${k}` }));
+  round.toolCalls = round.cut ? [] : round.toolCalls.filter(Boolean).map((c, k) => ({ ...c, id: c.id || `call_${k}` }));
   return round;
+}
+
+/** One request for text that isn't shown. Streamed like a reply, so a long read isn't taken for a stalled engine. */
+async function askPlain(eng: Engine, messages: EngineMessage[], tools: "listed" | "none", signal: AbortSignal): Promise<string> {
+  const r = await streamRound(eng, messages, tools, () => {}, signal);
+  return r.content.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
 }
 
 /**
@@ -1550,9 +1573,15 @@ async function streamRound(
  * is the number the first new source gets, so citations stay unique across
  * the page's conversation. Throws ChatUnavailableError before anything is
  * emitted when the engine cannot answer.
+ *
+ * When the window fills, the model sums up the whole conversation and a new
+ * session starts from that summary and the last question (growContext.ts);
+ * a reply that is cut off is asked to continue. `earlier` is the summary the
+ * page's session started from, if it did.
  */
 export async function runGrowChat(
   history: ChatTurn[],
+  earlier: string,
   firstSource: number,
   emit: (e: ChatEvent) => void,
   signal: AbortSignal,
@@ -1595,24 +1624,97 @@ export async function runGrowChat(
     });
   }
   const system = systemPrompt(grow, books, Math.min(60_000, eng.context), shape, eng);
-  const messages: EngineMessage[] = [
-    { role: "system", content: picked.length ? `${system}\n\n## Worked examples\n\n${examplesNote(picked.length)}` : system },
+  let summary = earlier;
+  let turns: EngineMessage[] = history.map((m) => ({ role: m.role, content: m.content }));
+  /** This reply so far: its tool rounds, and any part of it that was cut off. */
+  let work: EngineMessage[] = [];
+  const messages = (): EngineMessage[] => [
+    {
+      role: "system",
+      content: [
+        system,
+        picked.length ? `## Worked examples\n\n${examplesNote(picked.length)}` : "",
+        summary ? `## The session so far\n\nThis session took over from one that filled the context window. Your summary of it, up to and including the work on the question below; carry on from here\n\n${summary}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
+    },
     ...exampleTurns(picked),
-    ...history.map((m) => ({ role: m.role, content: m.content })),
+    ...turns,
+    ...work,
   ];
 
+  const limit = compactAt(eng.context);
+  const toolTokens = Math.ceil(JSON.stringify(toolDefs()).length / 4);
+  const full = (): boolean => roughTokens(messages()) + toolTokens > limit;
+  /**
+   * Sum up everything so far and start a new session from the summary, the
+   * last question, and the last tool round or the ending of a cut-off reply.
+   * False when there is nothing more to sum up.
+   */
+  const newSession = async (): Promise<boolean> => {
+    const split = splitWork(work);
+    if (turns.length < 2 && !split) return false;
+    emit({ type: "status", message: "The context window is full: summing up, then carrying on" });
+    let next = "";
+    try {
+      next = await askPlain(eng, [...messages(), { role: "user", content: SUM_UP }], "listed", signal);
+    } catch (err) {
+      if (!isOverflow((err as Error).message)) throw err;
+    }
+    // Already too big for one more request, or no answer: go through the text in steps.
+    summary =
+      next ||
+      (await summarize(
+        (prompt) => askPlain(eng, [{ role: "user", content: prompt }], "none", signal),
+        summary,
+        [...turns, ...(split?.old ?? [])],
+        eng.context,
+      ));
+    turns = turns.slice(-1);
+    if (split) work = split.kept;
+    emit({ type: "summary", summary, kept: turns.length });
+    return true;
+  };
+
+  let continues = 0;
+  let squeezed = false;
   for (let round = 1; round <= MAX_ROUNDS; round++) {
     const last = round === MAX_ROUNDS;
-    if (last) messages.push({ role: "user", content: "Answer now with what you have found; no more tools." });
-    const r = await streamRound(eng, messages, !last, emit, signal);
+    if (last) work.push({ role: "user", content: "Answer now with what you have found; no more tools." });
+    if (full()) await newSession();
+    let r: Round;
+    try {
+      r = await streamRound(eng, messages(), last ? "none" : "use", emit, signal);
+    } catch (err) {
+      // The estimate was too low and the engine refused the prompt: start a new session once, then ask again.
+      if (squeezed || !isOverflow((err as Error).message) || !(await newSession())) throw err;
+      squeezed = true;
+      round--;
+      if (last) work.pop();
+      continue;
+    }
+    squeezed = false;
+    if (r.cut) {
+      if (continues++ === MAX_CONTINUES) {
+        emit({ type: "error", message: `The reply ran out of room ${continues} times. Send "continue" to carry on from here.` });
+        break;
+      }
+      emit({ type: "status", message: "Continuing the reply" });
+      if (last) work.pop();
+      if (r.content) work.push({ role: "assistant", content: r.content });
+      work.push({ role: "user", content: r.content ? CONTINUE : CONTINUE_EMPTY });
+      round--;
+      continue;
+    }
     if (!r.toolCalls.length) break;
-    messages.push({
+    work.push({
       role: "assistant",
       content: r.content || null,
       tool_calls: r.toolCalls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.arguments } })),
     });
     for (const c of r.toolCalls) {
-      messages.push({ role: "tool", tool_call_id: c.id, content: await runTool(turn, c.name, c.arguments) });
+      work.push({ role: "tool", tool_call_id: c.id, content: await runTool(turn, c.name, c.arguments) });
     }
     if (r.content) emit({ type: "text", delta: "\n\n" });
   }

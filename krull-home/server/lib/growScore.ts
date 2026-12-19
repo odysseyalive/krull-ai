@@ -52,8 +52,6 @@ import { exampleBudget, exampleTurns, examplesNote, pickExamples } from "./growE
 const REPO = process.env.KRULL_REPO ?? "/workspace";
 /** A thinking model can reason for a long time before its answer. */
 const CALL_MS = 10 * 60_000;
-export const ANSWER_TOKENS = 8192;
-const JUDGE_TOKENS = 2048;
 const CLIP = 2000;
 const VERSION_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
 
@@ -156,8 +154,11 @@ export async function engine(cfg: EngineConfig): Promise<Engine> {
 
 type Msg = { role: "system" | "user" | "assistant"; content: string };
 
-/** One completion, not streamed, with the reasoning removed. */
-export async function complete(eng: Engine, messages: Msg[], maxTokens: number, signal: AbortSignal, temperature = 0): Promise<string> {
+/**
+ * One completion, not streamed, with the reasoning removed. No max_tokens:
+ * the engine then allows the rest of KRULL_CONTEXT (docker-compose.yml).
+ */
+export async function complete(eng: Engine, messages: Msg[], signal: AbortSignal, temperature = 0): Promise<string> {
   const res = await fetch(eng.url, {
     method: "POST",
     headers: eng.headers,
@@ -165,7 +166,6 @@ export async function complete(eng: Engine, messages: Msg[], maxTokens: number, 
       model: eng.model,
       messages,
       temperature,
-      max_tokens: maxTokens,
       stream: false,
     }),
     signal: AbortSignal.any([signal, AbortSignal.timeout(CALL_MS)]),
@@ -252,7 +252,6 @@ export async function gradeAnswer(eng: Engine, p: Proof, answer: string, signal:
       { role: "system", content: JUDGE_SYSTEM },
       { role: "user", content: `Claim: ${p.claim || p.title}\n\nCheck: ${p.check}\n\nAnswer to grade:\n${answer.slice(0, 6000)}` },
     ],
-    JUDGE_TOKENS,
     signal,
   );
   const m = /\{[\s\S]*\}/.exec(judged);
@@ -289,7 +288,7 @@ async function scoreProof(eng: Engine, p: Proof, signal: AbortSignal, approved: 
   };
   let answer = "";
   try {
-    answer = await complete(eng, answerMessages(p, shown), ANSWER_TOKENS, signal);
+    answer = await complete(eng, answerMessages(p, shown), signal);
     const g = await gradeAnswer(eng, p, answer, signal);
     return { ...base, answer: answer.slice(0, CLIP), verdict: g.verdict, reason: g.reason, seconds: Math.round((Date.now() - t0) / 1000) };
   } catch (err) {

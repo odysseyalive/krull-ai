@@ -235,6 +235,25 @@ def _upstream_exception_error(e: Exception) -> tuple[int, dict]:
     }
 
 
+# How the engines say a prompt is larger than the window: Halogen, then
+# llama.cpp. Group 1 is the prompt's tokens, group 2 the window's.
+_OVERFLOW_PATTERNS = (
+    re.compile(r"prompt does not fit: it is (\d+) tokens and the context is (\d+)"),
+    re.compile(r"request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)"),
+)
+
+
+def _client_overflow_message(message: str) -> str:
+    """The engine's "does not fit the window" in Anthropic's words. OpenCode
+    and Claude Code compact the conversation and carry on when they read
+    "prompt is too long"; any other wording ends the turn with an error."""
+    for pattern in _OVERFLOW_PATTERNS:
+        m = pattern.search(message)
+        if m:
+            return f"prompt is too long: {m.group(1)} tokens > {m.group(2)} maximum"
+    return message
+
+
 def _upstream_status_error(status: int, body: bytes) -> dict:
     """Error dict for an upstream HTTP error status. The upstream's own
     error code/type/message are kept when its body carries them (Ollama sends
@@ -252,7 +271,15 @@ def _upstream_status_error(status: int, body: bytes) -> dict:
         for key in ("code", "type", "message"):
             if parsed.get(key) not in (None, ""):
                 err[key] = str(parsed[key])
+    err["message"] = _client_overflow_message(err["message"])
     return err
+
+
+def _upstream_status_response(resp) -> "Response":
+    """An upstream HTTP error status, passed on to a non-streaming client."""
+    err = _upstream_status_error(resp.status_code, resp.content)
+    return Response(content=json.dumps({"error": err}).encode(),
+                    status_code=resp.status_code, media_type="application/json")
 
 
 def _upstream_failure_response(e: Exception) -> "Response":
@@ -288,17 +315,16 @@ WEBFETCH_PROXY_URL = os.environ.get(
 )
 SEARCH_RESULTS = int(os.environ.get("SEARCH_RESULTS", "5"))
 NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "131072"))
-# The local model's tuned sampling/output safety envelope, mirroring its
-# Ollama Modelfile PARAMETER lines (temperature 0.5 / top_p 0.8 /
-# num_predict 4096) and the proxy's adaptive-temperature ceiling
+# The local model's tuned sampling safety envelope, mirroring its
+# Ollama Modelfile PARAMETER lines (temperature 0.5 / top_p 0.8) and the
+# proxy's adaptive-temperature ceiling
 # (compute_session_temperature escalates to at most 0.6). chat_to_ollama_request
 # clamps a frontier client's sampling profile to this envelope so client
 # values may tighten it but never loosen it — the mechanism that stops a
-# frontier max_tokens (~32k) or temperature/top_p 1.0 from stripping the small
+# frontier temperature/top_p 1.0 from stripping the small
 # model's loop damping. Env-overridable so a model swap can retune them.
 LOCAL_TEMP_CAP = float(os.environ.get("KRULL_LOCAL_TEMP_CAP", "0.6"))
 LOCAL_TOP_P_CAP = float(os.environ.get("KRULL_LOCAL_TOP_P_CAP", "0.8"))
-LOCAL_NUM_PREDICT_CAP = int(os.environ.get("KRULL_LOCAL_NUM_PREDICT_CAP", "4096"))
 # Per-tool-result cap for the small-model adapter (task #16). A single
 # Read of a big file can dump tens of thousands of chars into the
 # conversation; after 5-6 such Reads the qwen 9B is past its working
@@ -4714,6 +4740,137 @@ def _msg_tokens(msg: dict) -> int:
     return _est_tokens(msg.get("content", "")) + 4
 
 
+def _compact_threshold() -> int:
+    """Estimated tokens at which the proxy makes room itself: the engine's
+    window less room for the reply."""
+    return NUM_CTX - min(32768, NUM_CTX // 4)
+
+
+# ── A new session from a summary ──────────────────────────────────────────
+#
+# When a coding session fills the window and the client has not compacted it,
+# the model gets the whole conversation once more and is asked for a summary,
+# and the session goes on from that summary and its last step. The client
+# keeps sending its full history, so the summary is kept under a hash of the
+# messages it covers and swapped in again on every later request.
+
+_SESSION_SUMMARIES: "OrderedDict[str, str]" = OrderedDict()
+_SESSION_SUMMARIES_MAX = 64
+_SUMMARY_MAX_TOKENS = 16384
+
+_SUM_UP = (
+    "This session has filled its context window, so a new session takes over from "
+    "here and sees only what you write now. Do not answer the user or call tools. "
+    "Sum up everything above so the new session can carry on: what the user asked "
+    "for, in their words; their decisions and constraints; the files, commands and "
+    "results that matter, with exact paths and names; what was tried and failed; "
+    "what is done, what is in progress and the next step. Be specific and invent "
+    "nothing. Plain notes, no introduction."
+)
+_NEW_SESSION = (
+    "[This session continues one that filled the context window. Summary of "
+    "everything before this point:]\n\n{summary}\n\n[Carry on from here. Do not "
+    "redo finished work.]"
+)
+
+
+def _history_hashes(conversation: list) -> list[str]:
+    """hashes[k] identifies the first k messages of the conversation."""
+    h = hashlib.sha256()
+    hashes = [h.hexdigest()]
+    for m in conversation:
+        calls = [(tc.get("function") or {}) for tc in m.get("tool_calls") or []]
+        h.update(json.dumps([m.get("role"), m.get("content"),
+                             [(c.get("name"), c.get("arguments")) for c in calls]],
+                            sort_keys=True, default=str).encode())
+        hashes.append(h.hexdigest())
+    return hashes
+
+
+def _last_step_index(conversation: list) -> int:
+    """Where the part kept word for word starts: the last tool call with its
+    results when the turn is mid-work, else the user's last message."""
+    if conversation and conversation[-1].get("role") == "tool":
+        for i in range(len(conversation) - 1, -1, -1):
+            if conversation[i].get("tool_calls"):
+                return i
+        return 0
+    for i in range(len(conversation) - 1, -1, -1):
+        if conversation[i].get("role") == "user":
+            return i
+    return 0
+
+
+async def _ask_for_summary(messages: list, model: str) -> str:
+    """The model's summary of `messages`, or "" when it could not give one."""
+    request = {"model": model, "stream": False,
+               "messages": messages + [{"role": "user", "content": _SUM_UP}],
+               "max_tokens": _SUMMARY_MAX_TOKENS}
+    if UPSTREAM_API == "openai":
+        url, body = f"{UPSTREAM_URL}/chat/completions", chat_to_openai_request(request)
+    else:
+        url, body = f"{OLLAMA_URL}/api/chat", chat_to_ollama_request(request)
+    _set_upstream_stream(body, False)
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(_upstream_timeout(600.0), connect=10.0)) as client:
+            resp = await client.post(url, json=body, headers=_upstream_headers())
+        if resp.status_code >= 400:
+            proxy_log("PROXY", f"Session summary failed: {resp.status_code} {resp.content[:200]}", level="error")
+            return ""
+        content = _as_ollama_response(resp.json()).get("message", {}).get("content", "")
+        return content.strip() if isinstance(content, str) else ""
+    except (httpx.RequestError, ValueError) as e:
+        proxy_log("PROXY", f"Session summary failed: {type(e).__name__}: {e}", level="error")
+        return ""
+
+
+async def start_from_summary(messages: list, has_tools: bool, model: str = "") -> list:
+    """Swap the summarized start of a session for its summary, and write a new
+    summary when what is left still fills the window. Only for requests with
+    tools, the coding clients' work loop: their own compaction request has
+    none and must see the real history. Returns the messages unchanged when
+    there is nothing to do or no summary came back (compact_context is the
+    last guard)."""
+    if not has_tools:
+        return messages
+    system = [m for m in messages if m.get("role") == "system"]
+    conversation = [m for m in messages if m.get("role") != "system"]
+    total = sum(_msg_tokens(m) for m in messages)
+    if not _SESSION_SUMMARIES and total <= _compact_threshold():
+        return messages
+
+    def resumed(k: int, summary: str) -> list:
+        return [{"role": "user", "content": _NEW_SESSION.format(summary=summary)}] + conversation[k:]
+
+    hashes = _history_hashes(conversation)
+    current, covered = conversation, 0
+    for k in range(len(conversation), 0, -1):
+        if hashes[k] in _SESSION_SUMMARIES:
+            _SESSION_SUMMARIES.move_to_end(hashes[k])
+            current, covered = resumed(k, _SESSION_SUMMARIES[hashes[k]]), k
+            break
+    size = sum(_msg_tokens(m) for m in system + current)
+    if size <= _compact_threshold():
+        return system + current
+
+    k = _last_step_index(conversation)
+    if k <= covered:
+        return system + current
+    to_sum_up = system + current[:len(current) - (len(conversation) - k)]
+    proxy_log("PROXY", f"Window full (~{size} tokens): asking for a summary to start a new session",
+              level="warn", data={"est_tokens": size, "msgs": len(conversation)})
+    summary = await _ask_for_summary(to_sum_up, model)
+    if not summary:
+        return system + current
+    _SESSION_SUMMARIES[hashes[k]] = summary
+    while len(_SESSION_SUMMARIES) > _SESSION_SUMMARIES_MAX:
+        _SESSION_SUMMARIES.popitem(last=False)
+    out = system + resumed(k, summary)
+    proxy_log("PROXY", f"New session from a summary: ~{size} → ~{sum(_msg_tokens(m) for m in out)} tokens",
+              level="warn", data={"summary": summary, "summarized": k, "kept": len(conversation) - k})
+    return out
+
+
 def compact_context(messages: list) -> list:
     """Compact older messages while preserving working state.
 
@@ -4736,7 +4893,9 @@ def compact_context(messages: list) -> list:
     # for the reply. It then compacts to half that, so the next turns do
     # not trip it again. (It used to fire at 0.75 x CONTEXT_COMPACT_LIMIT,
     # itself 75% of the window: about 56%, ahead of the clients' own.)
-    threshold = NUM_CTX - min(32768, NUM_CTX // 4)
+    # start_from_summary has the model sum the session up before this; what
+    # is left for here is a request whose summary failed, or one without tools.
+    threshold = _compact_threshold()
 
     total_tokens = sum(_msg_tokens(m) for m in messages)
 
@@ -6018,6 +6177,7 @@ async def apply_filters(
     messages: list,
     has_tools: bool = False,
     tools: list | None = None,
+    model: str = "",
 ) -> list:
     """Run all enabled inlet filters on the messages.
 
@@ -6064,6 +6224,7 @@ async def apply_filters(
     # narration into its tool-call message so the small model doesn't read
     # the narration as an unfulfilled promise and stall (see the function
     # docstring). Structural only; runs before any content injection.
+    messages = await start_from_summary(messages, has_tools, model)
     messages = coalesce_assistant_tool_narration(messages)
     messages = normalize_bare_slash_commands(messages)
     messages = normalize_inline_skill_loads(messages)
@@ -6194,8 +6355,8 @@ def chat_to_ollama_request(chat_body: dict) -> dict:
     # services/awaySummary.ts:44 both pass thinkingConfig:{type:'disabled'}).
     # A thinking-capable Ollama model defaults to adaptive thinking-ON; left
     # implicit, Ollama routes the model's reasoning tokens to a channel it
-    # surfaces as `content` ONLY if the thinking block completes. Under the
-    # num_predict clamp below, thinking is truncated before it closes, so the
+    # surfaces as `content` ONLY if the thinking block completes. Under a
+    # small num_predict, thinking is truncated before it closes, so the
     # assistant turn comes back with empty content and no tool call. Sending
     # think:False sends the token budget to the answer itself.
     # Match on the VALUE, not presence: an Anthropic thinking block is
@@ -6217,8 +6378,8 @@ def chat_to_ollama_request(chat_body: dict) -> dict:
     # the find/ls call). So whenever tools are on the table, let the model
     # reason. The empty-content bug this file's think:False default guards
     # against is specifically thinking TRUNCATED by a too-small num_predict —
-    # it does not occur at the tuned 4096 budget, where thinking completes and
-    # the tool call follows (verified: think=True never returned empty at
+    # it does not occur here, where a turn with tools has no output limit and
+    # thinking completes (verified: think=True never returned empty even at
     # num_predict=4096). Tool-less turns (pure text answers, summarization,
     # compaction) keep thinking OFF — they have no marginal tool decision to
     # reason about and are the ones most exposed to the truncation bug.
@@ -6244,16 +6405,15 @@ def chat_to_ollama_request(chat_body: dict) -> dict:
     }
     if "tools" in chat_body:
         ollama_body["tools"] = chat_body["tools"]
-    if "max_tokens" in chat_body:
-        # Clamp the client's output ceiling to the model's tuned num_predict.
-        # A frontier client (Claude Code) sends max_tokens sized for a frontier
-        # model (~32k); passed through verbatim it overrides the small model's
-        # own circuit-breaker, letting a degenerate generation run to the
-        # client's ceiling instead of the model's. Mirrors services/api/
-        # claude.ts's Math.min(maxOutputTokens - 1, requested): the model's
-        # regime is authoritative, the client request clamps against it.
-        ollama_body["options"]["num_predict"] = min(
-            chat_body["max_tokens"], LOCAL_NUM_PREDICT_CAP)
+    # No output cap: a reply may use whatever is left of the context window,
+    # hidden thinking included. The max_tokens a coding client sends with its
+    # tools is a fixed ceiling (OpenCode 8192, Claude Code 32000), not a wish,
+    # and cut long answers off mid-list, so it is dropped (-1: no limit). A
+    # call without tools (a title, a summary) keeps the limit it asked for.
+    if chat_body.get("tools"):
+        ollama_body["options"]["num_predict"] = -1
+    elif "max_tokens" in chat_body:
+        ollama_body["options"]["num_predict"] = chat_body["max_tokens"]
     # Honor client temperature/top_p only where they TIGHTEN the local model's
     # tuned envelope. The adaptive loop-breaker's escalations (≤ LOCAL_TEMP_CAP,
     # set into chat_body before this builder runs) pass through unchanged; the
@@ -6268,6 +6428,15 @@ def chat_to_ollama_request(chat_body: dict) -> dict:
     return ollama_body
 
 
+def _finish_reason(ollama_resp: dict) -> str:
+    """Chat Completions finish_reason of a finished Ollama-shaped response.
+    "length" (the token limit was hit) must reach the client: reported as
+    "stop", a reply cut off mid-sentence looks complete."""
+    if ollama_resp.get("done_reason") == "length":
+        return "length"
+    return "tool_calls" if ollama_resp.get("message", {}).get("tool_calls") else "stop"
+
+
 def ollama_response_to_chat(ollama_resp: dict, model: str = "") -> dict:
     """Convert Ollama /api/chat response to Chat Completions format."""
     msg = ollama_resp.get("message", {})
@@ -6277,7 +6446,7 @@ def ollama_response_to_chat(ollama_resp: dict, model: str = "") -> dict:
             "role": msg.get("role", "assistant"),
             "content": msg.get("content", ""),
         },
-        "finish_reason": "tool_calls" if msg.get("tool_calls") else "stop",
+        "finish_reason": _finish_reason(ollama_resp),
     }
 
     if msg.get("tool_calls"):
@@ -6317,7 +6486,7 @@ def ollama_response_to_chat(ollama_resp: dict, model: str = "") -> dict:
 def chat_to_openai_request(chat_body: dict) -> dict:
     """Convert a Chat Completions request to the body sent to an OpenAI
     Chat Completions upstream. Built FROM chat_to_ollama_request so every
-    proxy policy (thinking rule, temperature/top_p clamps, num_predict cap,
+    proxy policy (thinking rule, temperature/top_p clamps, output limit,
     tools) is decided in one place; this only re-expresses the result."""
     ollama_body = chat_to_ollama_request(chat_body)
     opts = ollama_body["options"]
@@ -6348,7 +6517,9 @@ def chat_to_openai_request(chat_body: dict) -> dict:
     }
     if "tools" in ollama_body:
         body["tools"] = ollama_body["tools"]
-    if "num_predict" in opts:
+    # Left out, the engine allows the rest of the window (docker-compose.yml
+    # sets that for Halogen; llama-server does it by default).
+    if opts.get("num_predict", -1) > 0:
         body["max_tokens"] = opts["num_predict"]
     # num_ctx and keep_alive are not sent: an OpenAI server's context size
     # and model residency are fixed at its launch.
@@ -6407,6 +6578,7 @@ def openai_response_to_ollama(resp: dict) -> dict:
         "model": resp.get("model", ""),
         "message": out_msg,
         "done": True,
+        "done_reason": choices[0].get("finish_reason") or "stop",
         "prompt_eval_count": usage.get("prompt_tokens") or 0,
         "eval_count": usage.get("completion_tokens") or 0,
     }
@@ -6432,6 +6604,7 @@ class OpenAIStreamFold:
         self.tool_calls = {}
         self._last_slot = None
         self.usage = {}
+        self.finish_reason = "stop"
 
     def _slot_key(self, tc: dict):
         """Which call a tool-call fragment belongs to. The spec's `index`
@@ -6448,6 +6621,7 @@ class OpenAIStreamFold:
         if event.get("usage"):
             self.usage = event["usage"]
         for choice in event.get("choices") or []:
+            self.finish_reason = choice.get("finish_reason") or self.finish_reason
             delta = choice.get("delta") or {}
             if delta.get("content"):
                 out.append({"message": {"role": "assistant",
@@ -6474,6 +6648,7 @@ class OpenAIStreamFold:
         return {
             "message": msg,
             "done": True,
+            "done_reason": self.finish_reason,
             "prompt_eval_count": self.usage.get("prompt_tokens") or 0,
             "eval_count": self.usage.get("completion_tokens") or 0,
         }
@@ -6763,11 +6938,12 @@ def chat_response_to_responses(chat_data, model=""):
             })
 
     usage = chat_data.get("usage", {})
+    cut_off = any(c.get("finish_reason") == "length" for c in choices)
     return {
         "id": resp_id,
         "object": "response",
         "created_at": int(time.time()),
-        "status": "completed",
+        "status": "incomplete" if cut_off else "completed",
         "model": model or chat_data.get("model", ""),
         "output": output,
         "parallel_tool_calls": True,
@@ -6790,7 +6966,7 @@ def chat_response_to_responses(chat_data, model=""):
         "user": None,
         "metadata": {},
         "error": None,
-        "incomplete_details": None,
+        "incomplete_details": {"reason": "max_output_tokens"} if cut_off else None,
         "instructions": None,
         "max_output_tokens": None,
     }
@@ -6879,9 +7055,9 @@ class StreamAdapter:
                     self.tool_calls[idx]["arguments"] += tc["function"]["arguments"]
 
             if finish:
-                self._finish()
+                self._finish(cut_off=finish == "length")
 
-    def _finish(self):
+    def _finish(self, cut_off=False):
         if self.has_text_output:
             self._emit("response.output_text.done", {
                 "type": "response.output_text.done",
@@ -6948,10 +7124,14 @@ class StreamAdapter:
                 "name": tc["name"], "arguments": tc["arguments"], "status": "completed",
             })
 
-        self._emit("response.completed", {
-            "type": "response.completed",
+        # LiteLLM turns response.incomplete into Anthropic's stop_reason
+        # "max_tokens", so the client knows the reply was cut off.
+        status = "incomplete" if cut_off else "completed"
+        self._emit(f"response.{status}", {
+            "type": f"response.{status}",
             "response": {
-                "id": self.resp_id, "object": "response", "status": "completed",
+                "id": self.resp_id, "object": "response", "status": status,
+                "incomplete_details": {"reason": "max_output_tokens"} if cut_off else None,
                 "model": self.model, "output": final_output,
                 "usage": {
                     "input_tokens": self.input_tokens,
@@ -7580,6 +7760,7 @@ async def proxy(request: Request, path: str):
             chat_body["messages"],
             has_tools=has_tools,
             tools=chat_body.get("tools"),
+            model=chat_body.get("model", ""),
         )
 
         # Hard cap: if the model has exceeded the total tool-call limit,
@@ -7783,6 +7964,10 @@ async def proxy(request: Request, path: str):
                                             "tool_calls": tool_calls_total,
                                             "prompt_tokens": ollama_chunk.get("prompt_eval_count", 0),
                                             "completion_tokens": ollama_chunk.get("eval_count", 0)})
+                            if _finish_reason(ollama_chunk) == "length":
+                                proxy_log("STREAM", f"CUT OFF at the token limit "
+                                          f"({ollama_chunk.get('eval_count', 0)} tokens, thinking included)",
+                                          level="warn")
                             if content_chars_total == 0 and tool_calls_total == 0:
                                 proxy_log("STREAM", f"EMPTY OUTPUT — last ollama chunk: "
                                           f"{json.dumps(ollama_chunk)[:500]}",
@@ -7819,7 +8004,7 @@ async def proxy(request: Request, path: str):
                             chat_chunk["choices"][0]["delta"]["tool_calls"] = tc_deltas
                             proxy_log("PROXY", f"Tool call: {json.dumps(tc_deltas)[:500]}")
                         if done:
-                            chat_chunk["choices"][0]["finish_reason"] = "tool_calls" if msg.get("tool_calls") else "stop"
+                            chat_chunk["choices"][0]["finish_reason"] = _finish_reason(ollama_chunk)
                             chat_chunk["usage"] = {
                                 "prompt_tokens": ollama_chunk.get("prompt_eval_count", 0),
                                 "completion_tokens": ollama_chunk.get("eval_count", 0),
@@ -7842,7 +8027,7 @@ async def proxy(request: Request, path: str):
                     return _upstream_failure_response(e)
                 if resp.status_code >= 400:
                     proxy_log("PROXY", f"{_UPSTREAM_LABEL} error: {resp.status_code} {resp.content[:300]}", level="error")
-                    return Response(content=resp.content, status_code=resp.status_code, media_type="application/json")
+                    return _upstream_status_response(resp)
                 try:
                     ollama_resp = _as_ollama_response(resp.json())
                     chat_resp = ollama_response_to_chat(ollama_resp, original_model)
@@ -7874,6 +8059,7 @@ async def proxy(request: Request, path: str):
                 data.get("messages", []),
                 has_tools=has_tools,
                 tools=data.get("tools"),
+                model=data.get("model", ""),
             )
             # Hard cap: strip tools if model has exceeded total limit
             data["messages"], capped_tools = apply_hard_tool_cap(
@@ -7939,7 +8125,8 @@ async def proxy(request: Request, path: str):
                                                 "function": {"name": tool_name, "arguments": args}})
                                 chat_chunk["choices"][0]["delta"]["tool_calls"] = tcs
                             if done:
-                                chat_chunk["choices"][0]["finish_reason"] = "stop"
+                                chat_chunk["choices"][0]["finish_reason"] = (
+                                    "length" if _finish_reason(ollama_chunk) == "length" else "stop")
                                 chat_chunk["usage"] = {
                                     "prompt_tokens": ollama_chunk.get("prompt_eval_count", 0),
                                     "completion_tokens": ollama_chunk.get("eval_count", 0),
@@ -7957,7 +8144,7 @@ async def proxy(request: Request, path: str):
                     except httpx.RequestError as e:
                         return _upstream_failure_response(e)
                     if resp.status_code >= 400:
-                        return Response(content=resp.content, status_code=resp.status_code, media_type="application/json")
+                        return _upstream_status_response(resp)
                     ollama_resp = _as_ollama_response(resp.json())
                     chat_resp = ollama_response_to_chat(ollama_resp)
                     return Response(content=json.dumps(chat_resp).encode(), status_code=200, media_type="application/json")

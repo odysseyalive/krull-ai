@@ -483,7 +483,7 @@ Copy `.env.sample` to `.env` to customize settings, or just use the **Settings**
 | Offline knowledge | Works | Kiwix Lookup injects relevant articles |
 | Offline language docs | Works | `inject_lang_docs` detects the language in play and teaches the model to query devdocs ZIMs via Bash + curl (see below) |
 | Map/location queries | Works | Offline Map Search finds places and coordinates |
-| Context management | Works | Context Manager auto-compacts long conversations |
+| Context management | Works | The client's own compaction, with the proxy's summary behind it |
 | Hooks | Works | Hooks run in the Claude Code CLI, independent of the model |
 | Extended thinking | Limited | Depends on model capability |
 | Multi-agent coordination | Limited | Smaller models struggle with parallel agents |
@@ -587,7 +587,7 @@ They're Python functions that process every request before it reaches the model.
 | Filter | What it does |
 |---|---|
 | **Current Date & Time** | Injects today's date and current time into every request. Local models have no sense of time otherwise. |
-| **Context Manager** | Monitors token usage and auto-compacts older messages when the conversation approaches the context limit. Keeps things alive instead of crashing. |
+| **Context Manager** | The last resort for a full window: drops the oldest messages past 90% of it. Open WebUI's own compaction, which has the model sum them up, acts first. |
 | **Truth Guard** | Front-loads anti-fabrication, hedge-when-uncertain, and push-back-when-the-user-is-wrong rules. Also detects terseness directives in the user message ("ONLY the answer", "no explanation", "in one word") and appends a freshness reminder so the model can't be talked out of hedging by being asked to be brief. |
 | **Auto Web Search** | Library first, web fallback: runs after Kiwix Knowledge Lookup (priority 2 after 1) and reads the Library result it left on the request (`body["_krull_library"]`). It searches the web only when the latest user message is about something recent or asks for the web ("latest", "today", "news", "this week", "breaking", "current", "now", prices, stocks, weather, scores, release dates, "search the web", "google"), when it asks for pictures or video (which the Library can't answer; these words mirror the broker's image/video router), or when the Library came back thin (see [Library first, web fallback](#library-first-web-fallback)). When the Library was strong it skips the web and adds a line to the Library block: "These results come from your offline Library. The web wasn't searched. If this doesn't answer it, say so and the user can ask to search the web." On chit-chat it searches only on recency or media words. If Kiwix Knowledge Lookup is turned off or fails, it falls back to its old gate (recency, search, image or video words, "who is" / "how much", or a trailing `?`). When it fires it POSTs `{query, count}` to the `krull-web-broker` `/search` endpoint, which routes the intent to the matching SearXNG category (deepening exhaustive requests with full-page reads through e2e-proof-mcp, which the broker runs inside its own container as a stdio child, on a `web-internal` network with no route out, shared only with SearXNG, Open WebUI and `krull-egress-proxy`, through which every page read leaves), and injects the returned results with their URLs and a soft "Cite any you actually use". If the search fails or the broker is unreachable, it injects an honest "Web search unavailable" note instead of nothing. (The Claude Code path does not use this filter: the SSE proxy's own `inject_web_search` queries SearXNG directly, on tools-less requests only, under the same rule.) |
 | **Auto Web Fetch** | URL-gated: fires only when the latest user message contains an `http://` or `https://` link. Fetches up to 3 of them (`max_urls`) through the SSE proxy's `/fetch` endpoint, which renders the page in chromium and returns markdown, and prepends the content with a soft "cite any details you use". Links to localhost, private or internal addresses, and bare docker names like `krull-ollama` are refused before any fetch. A link that is refused, does not resolve, or fails to fetch is named in an honest `[Web Fetch Unavailable]` note with its reason; links over `max_urls` are counted. (The Claude Code path has no twin of this filter: there the proxy rewrites the model's `WebFetch` tool call into a `curl` of the same `/fetch` endpoint.) |
@@ -637,8 +637,8 @@ Settings you might want to tune:
 
 | Setting | Filter | Default | What to change |
 |---|---|---|---|
-| `max_context_tokens` | Context Manager | 131072 | Match your model's actual context window |
-| `compact_threshold` | Context Manager | 0.75 | Lower = more aggressive compaction |
+| `max_context_tokens` | Context Manager | `KRULL_CONTEXT` | Set by `scripts/setup.sh` |
+| `compact_threshold` | Context Manager | 0.9 | The last resort behind Open WebUI's own compaction at 3/4; keep it above that |
 | `num_results` | Auto Web Search | 5 | Fewer results = less context used |
 | `enabled` | Any filter | true | Disable what you don't need |
 
@@ -791,6 +791,16 @@ Not verified on this machine: that the ROCm build's gfx1151 kernels train this m
 **Model not responding:** Install the model first: `./krull install-model`, then `./krull start`. On the CPU, check `docker logs krull-llm`; `/health` answers 503 for about 30 s while the model loads. On Strata, check that `strata launch --status` shows it running.
 
 **First reply takes 20+ minutes:** Expected on the CPU engine. The first turn reads the client's whole opening prompt (12K to 13K tokens in the December 2026 runs) in about 20 to 25 minutes; later turns reuse the prompt cache. If it gives up early, check that `.env` has `UPSTREAM_TIMEOUT_SECONDS=3600` (re-run `scripts/detect-backend.sh --write`).
+
+**A long answer stops mid-sentence:** Krull sets no reply limit for Claude Code and OpenCode: an answer, hidden thinking included, may use whatever is left of the context window (`KRULL_CONTEXT`). If one is still cut off, `logs/proxy.jsonl` says `CUT OFF at the token limit` and the client is told (`stop_reason: max_tokens`), so it asks the model to continue: Claude Code up to three times, OpenCode twice. On Halogen, run `./krull engine start` once after updating, so the engine's own limits (`HALOGEN_MAX_TOKENS_CAP`, `HALOGEN_MAX_TOKENS_DEFAULT`) follow the window.
+
+**The context window is full:** everywhere, the model sums up the conversation and a new session goes on from that summary. All of it is sized from `KRULL_CONTEXT`.
+
+| Where | What happens |
+|---|---|
+| Chat (Open WebUI) | Its own context compaction, which `scripts/setup.sh` turns on at 3/4 of the window (`./krull start` runs setup again when the window changes). It keeps the newest messages word for word. If a reply is cut off, use **Continue Response** under it. The Context Manager filter is the last resort: past 90% it drops the oldest messages |
+| Autopoiesis chat | At 3/4 of the window, or when the engine refuses the prompt, the whole conversation is sent once more with a request for a summary, and a new session starts from the summary, the last question and the last tool round (`server/lib/growContext.ts`). A cut-off reply is continued up to five times |
+| `krull-claude`, `krull-opencode` | Their own compaction first. The proxy words the engine's refusal as `prompt is too long`, which both answer by compacting and asking again. A session that still fills the window is summed up by the proxy (`start_from_summary` in `proxy/sse_patch.py`; it logs `New session from a summary`). Those summaries are kept in memory, so after a proxy restart a long session is summed up once more |
 
 **Claude Code can't connect:** Check that LiteLLM is running (`docker logs krull-litellm`) and that your model name in `litellm/config.yaml` matches what Claude Code expects. Use `ANTHROPIC_AUTH_TOKEN` (not `ANTHROPIC_API_KEY`) to skip the login screen.
 

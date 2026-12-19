@@ -372,7 +372,7 @@ router.put("/grow/training/:id", async (req, res) => {
   }
 });
 
-/* The caps a preference pair gets: the chat's turns and characters (CHAT below). */
+/* The caps a preference pair gets, smaller than the chat's own (CHAT below): it is one training example. */
 const PAIR = { turns: 12, chars: 8000 };
 
 /**
@@ -448,10 +448,14 @@ router.delete("/grow/storage/:id", async (req, res) => {
   }
 });
 
-/* The chat's history comes from the page; these keep a body under the 256 kB JSON limit. */
-const CHAT = { turns: 30, chars: 8000, firstSource: 10_000 };
+/*
+ * The chat's history comes from the page, whole: the engine's window is the
+ * limit, and growChat.ts sums up what doesn't fit. These only bound one body
+ * (16 MB, server/index.ts).
+ */
+const CHAT = { turns: 10_000, chars: 16_000_000, summary: 200_000, firstSource: 10_000 };
 
-function chatInput(body: Record<string, unknown>): { turns: ChatTurn[]; firstSource: number } {
+function chatInput(body: Record<string, unknown>): { turns: ChatTurn[]; summary: string; firstSource: number } {
   const turns = arr(body.messages, "messages", CHAT.turns).map((m0, n) => {
     const m = obj(m0, `messages[${n}]`);
     if (m.role !== "user" && m.role !== "assistant") throw new BadInput(`messages[${n}].role must be user or assistant`);
@@ -462,7 +466,7 @@ function chatInput(body: Record<string, unknown>): { turns: ChatTurn[]; firstSou
   if (!Number.isInteger(first) || (first as number) < 1 || (first as number) > CHAT.firstSource) {
     throw new BadInput(`firstSource must be a whole number from 1 to ${CHAT.firstSource}`);
   }
-  return { turns, firstSource: first as number };
+  return { turns, summary: text(body.summary, "summary", CHAT.summary), firstSource: first as number };
 }
 
 /**
@@ -472,7 +476,7 @@ function chatInput(body: Record<string, unknown>): { turns: ChatTurn[]; firstSou
  * so it passes the Origin check; the page closing the stream stops the engine.
  */
 router.post("/grow/chat", async (req, res) => {
-  let input: { turns: ChatTurn[]; firstSource: number };
+  let input: { turns: ChatTurn[]; summary: string; firstSource: number };
   try {
     input = chatInput(obj(req.body, "body"));
   } catch (err) {
@@ -494,7 +498,7 @@ router.post("/grow/chat", async (req, res) => {
     if (!res.writableEnded) res.write(`data: ${JSON.stringify(event)}\n\n`);
   };
   try {
-    await runGrowChat(input.turns, input.firstSource, send, stop.signal);
+    await runGrowChat(input.turns, input.summary, input.firstSource, send, stop.signal);
   } catch (err) {
     if (stop.signal.aborted) return; // the page went away
     // Nothing streamed yet: a plain JSON error the page shows as is.

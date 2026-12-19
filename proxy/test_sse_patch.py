@@ -608,7 +608,7 @@ def test_openai_request_mapping() -> bool:
                  "function": {"name": "lookup", "arguments": {"q": 1}}}]},
             {"role": "tool", "tool_call_id": "c1", "content": "ok"},
         ],
-        "options": {"num_ctx": sse_patch.NUM_CTX, "num_predict": 4096,
+        "options": {"num_ctx": sse_patch.NUM_CTX, "num_predict": -1,
                     "temperature": 0.3, "top_p": 0.8},
         "tools": _MAP_INPUT["tools"],
     }) and ok
@@ -634,7 +634,7 @@ def test_openai_request_mapping() -> bool:
 
     on = sse_patch.chat_to_openai_request(_MAP_INPUT)
     ok = _check("tools kept", on.get("tools"), _MAP_INPUT["tools"]) and ok
-    ok = _check("max_tokens clamped", on.get("max_tokens"), 4096) and ok
+    ok = _check("tools → no max_tokens sent", "max_tokens" in on, False) and ok
     ok = _check("sampling clamps carried", (on["temperature"], on["top_p"]), (0.3, 0.8)) and ok
     ok = _check("think on → enable_thinking", on.get("chat_template_kwargs"),
                 {"enable_thinking": True}) and ok
@@ -795,6 +795,102 @@ def test_openai_roundtrips() -> bool:
     ok = _check("stream usage from trailing chunk",
                 (done[0]["response"]["usage"]["input_tokens"],
                  done[0]["response"]["usage"]["output_tokens"]) if done else None, (21, 9)) and ok
+    return ok
+
+
+def test_full_window_starts_a_new_session() -> bool:
+    """A session that fills the window goes on from the model's summary and its
+    last step, and later requests reuse that summary instead of asking again."""
+    import asyncio
+    asked = []
+
+    async def fake_summary(messages, model):
+        asked.append(messages)
+        return f"SUMMARY {len(asked)}"
+
+    saved = sse_patch.NUM_CTX, sse_patch._ask_for_summary
+    sse_patch.NUM_CTX, sse_patch._ask_for_summary = 8000, fake_summary
+    sse_patch._SESSION_SUMMARIES.clear()
+    run = lambda msgs, tools=True: asyncio.run(sse_patch.start_from_summary(msgs, tools))
+    step = lambda n, size=8000: [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": f"c{n}", "function": {"name": "Read", "arguments": json.dumps({"n": n})}}]},
+        {"role": "tool", "tool_call_id": f"c{n}", "content": f"result {n} " + "x" * size}]
+    try:
+        head = [{"role": "system", "content": "sys"}, {"role": "user", "content": "do the job"}]
+        small = head + step(1)
+        ok = _check("small session untouched", run(small), small)
+        full = head + step(1) + step(2) + step(3)
+        ok = _check("no tools, untouched", run(full, False), full) and ok
+        out = run(full)
+        ok = _check("asked once", len(asked), 1) and ok
+        ok = _check("summary covers all but the last step", asked[0], full[:-2]) and ok
+        ok = _check("new session's shape", [m["role"] for m in out],
+                    ["system", "user", "assistant", "tool"]) and ok
+        ok = _check("starts from the summary", "SUMMARY 1" in out[1]["content"], True) and ok
+        ok = _check("last step word for word", out[2:], full[-2:]) and ok
+        out = run(full + step(4, 10))
+        ok = _check("summary reused", (len(asked), len(out)), (1, 6)) and ok
+        longer = full + step(4) + step(5) + step(6)
+        out = run(longer)
+        ok = _check("second session builds on the first summary",
+                    (len(asked), "SUMMARY 1" in asked[1][1]["content"], "SUMMARY 2" in out[1]["content"]),
+                    (2, True, True)) and ok
+        sse_patch._SESSION_SUMMARIES.clear()
+
+        async def no_summary(messages, model):
+            return ""
+        sse_patch._ask_for_summary = no_summary
+        ok = _check("no summary, nothing lost", run(full), full) and ok
+    finally:
+        sse_patch.NUM_CTX, sse_patch._ask_for_summary = saved
+        sse_patch._SESSION_SUMMARIES.clear()
+    return ok
+
+
+def test_window_overflow_is_worded_for_clients() -> bool:
+    """An oversized prompt reads "prompt is too long", which the clients compact on."""
+    ok = True
+    for engine_msg in (
+        "the prompt does not fit: it is 1100717 tokens and the context is 1048576, "
+        "52141 tokens over. Shorten the prompt, or raise the context (HALOGEN_CTX).",
+        "request (1100717 tokens) exceeds the available context size (1048576 tokens), try increasing it",
+    ):
+        err = sse_patch._upstream_status_error(
+            400, json.dumps({"error": {"message": engine_msg, "type": "invalid_request_error"}}).encode())
+        ok = _check("overflow wording", err["message"],
+                    "prompt is too long: 1100717 tokens > 1048576 maximum") and ok
+        ok = _check("overflow keeps its type", err["type"], "invalid_request_error") and ok
+    other = sse_patch._upstream_status_error(400, b'{"error": {"message": "bad tool schema"}}')
+    return _check("other errors untouched", other["message"], "bad tool schema") and ok
+
+
+def test_cut_off_reply_is_reported() -> bool:
+    print("\n=== a reply cut off at the token limit says so ===")
+    ok = True
+    def ev(d): return f"data: {json.dumps(d)}\n\n".encode()
+    usage = {"prompt_tokens": 5, "completion_tokens": 16384}
+    for reason, status in (("length", "incomplete"), ("stop", "completed")):
+        stream = [ev({"choices": [{"index": 0, "delta": {"content": "Hi"}}]}),
+                  ev({"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}),
+                  ev({"choices": [], "usage": usage}), b"data: [DONE]\n\n"]
+        post = {"model": "served", "usage": usage, "choices": [
+            {"index": 0, "finish_reason": reason, "message": {"role": "assistant", "content": "Hi"}}]}
+        msgs = [{"role": "user", "content": "hi"}]
+        details = {"reason": "max_output_tokens"} if reason == "length" else None
+
+        r, _ = _drive_openai("responses", {"model": "m", "input": "hi", "stream": True}, stream_bytes=stream)
+        events = [json.loads(b.split("data: ", 1)[1]) for b in r.text.split("\n\n") if "data: " in b]
+        last = events[-1]
+        ok = _check(f"{reason}: responses stream", (last["type"], last["response"]["status"],
+                    last["response"]["incomplete_details"]), (f"response.{status}", status, details)) and ok
+        r, _ = _drive_openai("responses", {"model": "m", "input": "hi"}, post_json=post)
+        out = json.loads(r.content)
+        ok = _check(f"{reason}: responses", (out["status"], out["incomplete_details"]), (status, details)) and ok
+        r, _ = _drive_openai("chat/completions", {"model": "m", "messages": msgs, "stream": True}, stream_bytes=stream)
+        ok = _check(f"{reason}: chat stream", f'"finish_reason": "{reason}"' in r.text, True) and ok
+        r, _ = _drive_openai("chat/completions", {"model": "m", "messages": msgs}, post_json=post)
+        ok = _check(f"{reason}: chat", json.loads(r.content)["choices"][0]["finish_reason"], reason) and ok
     return ok
 
 
@@ -2067,6 +2163,9 @@ def main() -> int:
         test_search_endpoint_library_first(),
         test_openai_request_mapping(),
         test_openai_roundtrips(),
+        test_cut_off_reply_is_reported(),
+        test_window_overflow_is_worded_for_clients(),
+        test_full_window_starts_a_new_session(),
         test_openai_upstream_auth(),
         test_passthrough_key_allowlist(),
         test_openai_stream_fold_edges(),

@@ -67,10 +67,13 @@ app.use("/api", (req, res, next) => {
 // disk by their route: never buffered or parsed here, whatever their
 // Content-Type (a tokenizer.json slice arrives as application/json).
 const jsonBody = express.json({ limit: "256kb" });
+// The research chat sends its whole conversation, up to the engine's window
+// (1M tokens is about 4 MB of text); growChat.ts sums up what doesn't fit.
+const chatBody = express.json({ limit: "16mb" });
 const UPLOAD_PATH = /^\/api\/models\/import\/[^/]+\/file$/;
 app.use((req, res, next) => {
   if (req.method === "PUT" && UPLOAD_PATH.test(req.path)) return next();
-  jsonBody(req, res, next);
+  (req.path === "/api/grow/chat" ? chatBody : jsonBody)(req, res, next);
 });
 
 app.get("/api/health", (_req, res) => {

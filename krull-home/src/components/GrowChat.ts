@@ -90,6 +90,7 @@ type ChatEvent =
   | { type: "proposal"; proposal: Proposal }
   | { type: "examples"; examples: ShownExample[] }
   | { type: "web"; open: boolean; note: string }
+  | { type: "summary"; summary: string; kept: number }
   | { type: "error"; message: string }
   | { type: "done" };
 
@@ -108,6 +109,8 @@ interface Message {
   /** Library first, web fallback: whether the web was used for this reply and why, when Krull tried it. */
   web?: string;
   error?: string;
+  /** Krull's summary of everything before this message, made when the context window filled; sent in its place. */
+  summary?: string;
   /** "Compare two answers": a second answer to the same question, and what the user chose. */
   compare?: Compare;
 }
@@ -125,9 +128,8 @@ interface Compare {
 /* ---------- The conversation, kept for the tab ---------- */
 
 const STORE_KEY = "krull.growChat.v1";
-/* What the server accepts (CHAT in server/routes/grow.ts). */
-const SEND_TURNS = 30;
-const SEND_CHARS = 8000;
+/* What a saved preference pair holds (PAIR in server/routes/grow.ts). */
+const PAIR_CHARS = 8000;
 
 let conversation: Message[] = loadConversation();
 let open = false;
@@ -171,14 +173,15 @@ async function streamChat(
   onEvent: (e: ChatEvent) => void,
   signal: AbortSignal,
 ): Promise<void> {
-  const turns = messages
-    .filter((m) => m.content.trim() || m.role === "user")
-    .slice(-SEND_TURNS)
-    .map((m) => ({ role: m.role, content: m.content.slice(0, SEND_CHARS) }));
+  // The whole conversation goes; what a summary already covers is left out.
+  const from = Math.max(0, messages.map((m) => !!m.summary).lastIndexOf(true));
+  const sent = messages.slice(from).filter((m) => m.content.trim() || m.role === "user");
+  const turns = sent.map((m) => ({ role: m.role, content: m.content }));
+  const summary = messages[from]?.summary;
   const res = await fetch("/api/grow/chat", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ messages: turns, firstSource }),
+    body: JSON.stringify({ messages: turns, summary, firstSource }),
     signal,
   });
   if (!res.ok || !res.body) {
@@ -204,11 +207,16 @@ async function streamChat(
       buf = buf.slice(cut + 2);
       for (const line of block.split("\n")) {
         if (!line.startsWith("data:")) continue;
+        let ev: ChatEvent;
         try {
-          onEvent(JSON.parse(line.slice(5)) as ChatEvent);
+          ev = JSON.parse(line.slice(5)) as ChatEvent;
         } catch {
-          /* a broken line: skip it */
+          continue; // a broken line: skip it
         }
+        if (ev.type === "summary") {
+          const first = sent[sent.length - ev.kept];
+          if (first) first.summary = ev.summary;
+        } else onEvent(ev);
       }
     }
   }
@@ -365,7 +373,6 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
   const input = document.createElement("textarea");
   input.className = "env-field__input grow-chat__input";
   input.rows = 2;
-  input.maxLength = SEND_CHARS;
   input.placeholder = "Ask about the theories, or what to research next…";
   input.setAttribute("aria-label", "Message Krull");
   const send = button("Send", "btn btn--primary btn--sm");
@@ -495,10 +502,10 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
       .slice(0, at)
       .filter((t) => t.content.trim())
       .slice(-12)
-      .map((t) => ({ role: t.role, content: t.content.slice(0, SEND_CHARS) }));
+      .map((t) => ({ role: t.role, content: t.content.slice(0, PAIR_CHARS) }));
     while (turns.length && turns[0].role !== "user") turns = turns.slice(1);
-    const chosen = (better === "a" ? cmp.a : cmp.b).slice(0, SEND_CHARS);
-    const rejected = (better === "a" ? cmp.b : cmp.a).slice(0, SEND_CHARS);
+    const chosen = (better === "a" ? cmp.a : cmp.b).slice(0, PAIR_CHARS);
+    const rejected = (better === "a" ? cmp.b : cmp.a).slice(0, PAIR_CHARS);
     cmp.state = "saving";
     renderLog();
     try {
@@ -600,6 +607,7 @@ export function GrowChat(onSaved: () => Promise<void>, onBusy?: (busy: boolean) 
 
   function userBubble(m: Message): { el: HTMLElement; update: (s: string) => void } {
     const node = el("div", "grow-chat__msg grow-chat__msg--user");
+    if (m.summary) node.append(el("p", "grow-chat__web-note", "The context window filled up here. Krull summed up the conversation and carries on from the summary in a new session."));
     node.append(el("p", "grow-chat__user-text", m.content));
     return { el: node, update: () => {} };
   }

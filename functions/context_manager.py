@@ -1,6 +1,11 @@
 """
 Open WebUI Inlet Filter: Automatic Context Manager (synchronous)
 
+The last resort. Open WebUI's own context compaction runs before the filters
+and sums up the older messages with the model; scripts/setup.sh turns it on at
+3/4 of KRULL_CONTEXT, and sets max_context_tokens here to KRULL_CONTEXT. This
+filter only acts when a request is still too big after that.
+
 When the conversation approaches the context window, this filter drops the
 oldest messages in-request and leaves a short inline note in their place,
 keeping the most recent turns verbatim. It is fully synchronous: no job
@@ -54,7 +59,7 @@ class Filter:
             description="Maximum context window size in tokens",
         )
         compact_threshold: float = Field(
-            default=0.75,
+            default=0.9,
             description="Trigger compaction at this fraction of max context (0.0-1.0)",
         )
         preserve_recent: int = Field(

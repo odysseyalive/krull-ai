@@ -31,7 +31,6 @@
 import { readEngineConfig } from "./models.js";
 import { GrowInputError, addPreferences, addTrainingExamples, readAllPreferencePairs, readOpenExamples, type Proof } from "./grow.js";
 import {
-  ANSWER_TOKENS,
   ScoreError,
   answerMessages,
   claimEngineJob,
@@ -163,7 +162,7 @@ export async function startStar(input: StarInput): Promise<StarJob> {
           job = { ...job, current: `${row.title} (try ${i} of ${k})` };
           row.tries = i;
           try {
-            const answer = await complete(eng, answerMessages(p), ANSWER_TOKENS, signal, temperature);
+            const answer = await complete(eng, answerMessages(p), signal, temperature);
             if (!answer.trim()) continue;
             const g = await gradeAnswer(eng, p, answer, signal);
             const a = clean(answer);

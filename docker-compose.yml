@@ -180,6 +180,10 @@ services:
       # (1M on a 128 GB Strix Halo). Without it Halogen serves its own
       # 262144 default whatever the window Krull's clients are told.
       - HALOGEN_CTX=${KRULL_CONTEXT:-131072}
+      # No reply limit below the window: Halogen's own are 65536 at most and
+      # 8192 when a request names none. It lowers both to the room left.
+      - HALOGEN_MAX_TOKENS_CAP=${KRULL_CONTEXT:-131072}
+      - HALOGEN_MAX_TOKENS_DEFAULT=${KRULL_CONTEXT:-131072}
       # Passed only when set in .env; unset keeps Halogen's own defaults:
       # a pool of min(2 x HALOGEN_CTX, 1M) positions shared by the slots.
       # Upstream docs/host-setup.md "If you must share it" (read 2026-12-12):
