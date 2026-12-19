@@ -36,7 +36,8 @@ class GuardError(RuntimeError):
 
 def fans_ok(s):
     """Both fans turning, at a speed that is possible and enough for the temperature.
-    The GPU's: one busy core alone reads 85 C, and the fans may not follow it."""
+    The GPU's: one busy core alone reads 85 C at once, and the fans, which follow
+    the processor's sensor, climb only about 200 rpm a second."""
     return (FULL_RPM if s["gpu_c"] >= FULL_C else IDLE_RPM) <= s["rpm"] <= MAX_RPM
 
 
