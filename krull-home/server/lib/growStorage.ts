@@ -555,7 +555,7 @@ async function loadedModels(): Promise<Set<string> | null> {
     return m ? m[1] : null;
   };
   try {
-    for (const name of ["krull-llm", "krull-halogen"]) {
+    for (const name of ["krull-llm", "krull-llm-vulkan", "krull-halogen"]) {
       let info;
       try {
         info = await docker.getContainer(name).inspect();

@@ -5,7 +5,8 @@
  * There is no choice to make here. scripts/detect-backend.sh runs on the
  * host (./krull start, ./krull update, ./krull install-model) and writes
  * the engine it picked into .env:
- *   KRULL_BACKEND        strata | llamacpp | halogen
+ *   KRULL_BACKEND        strata | llamacpp | vulkan | halogen
+ *                        (vulkan: llama.cpp on the GPU, imported GGUFs only)
  *   KRULL_MODEL          qwen4-35b-a3b
  *   KRULL_MODEL_VARIANT  Strata pack (compact|balanced|ultra) or GGUF quant
  *   KRULL_CONTEXT        context window in tokens
@@ -23,13 +24,16 @@ import { readEnvFile, getValue } from "./envFile.js";
 const REPO = process.env.KRULL_REPO ?? "/workspace";
 /* krull-llm, the llama.cpp llama-server container, on the compose network. */
 const LLM_URL = process.env.KRULL_LLM_URL ?? "http://krull-llm:8090";
+/* krull-llm-vulkan, the same server on the GPU. */
+const VULKAN_URL = process.env.KRULL_VULKAN_URL ?? "http://krull-llm-vulkan:8090";
 /* krull-halogen, halogen-flash-server's OpenAI API, on the compose network. */
 const HALOGEN_URL = process.env.KRULL_HALOGEN_URL ?? "http://krull-halogen:8731";
 
 export const DEFAULT_MODEL = "qwen4-35b-a3b";
 export const MODEL_LABEL = "Qwen4-35B-A3B";
 
-export type Backend = "strata" | "llamacpp" | "halogen";
+export type Backend = "strata" | "llamacpp" | "vulkan" | "halogen";
+const BACKENDS: readonly string[] = ["strata", "llamacpp", "vulkan", "halogen"];
 
 export interface EngineConfig {
   /** null until detect-backend.sh has written .env (./krull start). */
@@ -99,8 +103,7 @@ const SAFE_NAME = /^[A-Za-z0-9._-]+$/;
 export async function readEngineConfig(): Promise<EngineConfig> {
   const env = await readEnvFile(path.join(REPO, ".env"));
   const rawBackend = getValue(env, "KRULL_BACKEND");
-  const backend: Backend | null =
-    rawBackend === "strata" || rawBackend === "llamacpp" || rawBackend === "halogen" ? rawBackend : null;
+  const backend = rawBackend && BACKENDS.includes(rawBackend) ? (rawBackend as Backend) : null;
   const model = getValue(env, "KRULL_MODEL") ?? "";
   const variant = getValue(env, "KRULL_MODEL_VARIANT") ?? "";
   const context = parseInt(getValue(env, "KRULL_CONTEXT") ?? "", 10);
@@ -231,13 +234,14 @@ export async function probeEngine(
   engine: EngineConfig,
   strataKey: string | undefined,
 ): Promise<EngineProbe> {
-  if (engine.backend === "llamacpp") {
-    const health = await fetchWithTimeout(`${LLM_URL}/health`);
+  if (engine.backend === "llamacpp" || engine.backend === "vulkan") {
+    const base = engine.backend === "vulkan" ? VULKAN_URL : LLM_URL;
+    const health = await fetchWithTimeout(`${base}/health`);
     if (!health) return { status: "down", modelIds: [] };
     if (health.status === 503) return { status: "loading", modelIds: [] };
     const ok = (health.body as { status?: unknown } | null)?.status === "ok";
     if (health.status !== 200 || !ok) return { status: "down", modelIds: [] };
-    const models = await fetchWithTimeout(`${LLM_URL}/v1/models`);
+    const models = await fetchWithTimeout(`${base}/v1/models`);
     const modelIds = models?.status === 200 ? modelIdsOf(models.body) : [];
     return { status: modelIds.length > 0 ? "ready" : "loading", modelIds };
   }

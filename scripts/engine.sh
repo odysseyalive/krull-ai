@@ -11,12 +11,15 @@ ENV_FILE="$PROJECT_DIR/.env"
 if [ -f "$ENV_FILE" ]; then
     set -a; source "$ENV_FILE"; set +a
 fi
+# shellcheck source=lib/krull-backend.sh
+source "$SCRIPT_DIR/lib/krull-backend.sh"
 compose() { docker compose --project-directory "$PROJECT_DIR" "$@"; }
 
 # The compose services that are the engine for this backend.
 case "${KRULL_BACKEND:-llamacpp}" in
     halogen)  SERVICES=(halogen);        CONTAINERS=(krull-halogen) ;;
     llamacpp) SERVICES=(llm llm-relay);  CONTAINERS=(krull-llm krull-llm-relay) ;;
+    vulkan)   SERVICES=(llm-vulkan llm-relay); CONTAINERS=(krull-llm-vulkan krull-llm-relay) ;;
     strata)
         echo "The Strata engine runs on the host, outside Docker; stop or start it with Strata's own command."
         exit 0 ;;
@@ -41,8 +44,11 @@ case "${1:-status}" in
     start)
         echo "Starting the model engine (${KRULL_BACKEND})..."
         compose up -d --no-build "${SERVICES[@]}"
-        [ "${KRULL_BACKEND}" = halogen ] && echo "krull-halogen loads the model for a minute or more; ./krull engine status shows when it is healthy."
+        case "${KRULL_BACKEND}" in halogen|vulkan) echo "${CONTAINERS[0]} loads the model for a minute or more; ./krull engine status shows when it is healthy." ;; esac
         ;;
-    status) status ;;
+    status)
+        status
+        if [ "${KRULL_BACKEND:-}" = vulkan ]; then krull_vulkan_warning; fi
+        ;;
     *) echo "Usage: ./krull engine stop|start|status"; exit 1 ;;
 esac

@@ -8,3 +8,18 @@ services:
               count: all
               capabilities:
                 - gpu
+
+  # Imported GGUF on llama.cpp's Vulkan build (profile vulkan). `graphics`
+  # makes NVIDIA's runtime add its Vulkan driver; the default, compute and
+  # utility, leaves it out and llama-server would run on the CPU.
+  llm-vulkan:
+    environment:
+      - NVIDIA_DRIVER_CAPABILITIES=compute,graphics,utility
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities:
+                - gpu

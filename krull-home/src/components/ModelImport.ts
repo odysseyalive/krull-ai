@@ -207,6 +207,7 @@ export function ModelImport(): HTMLElement {
     };
     fact("Format", `${FORMAT_LABEL[p.format]} for ${ENGINE_LABEL[p.engine]}`);
     fact("Model file", p.main);
+    if (p.draft) fact("Draft model", p.draft);
     fact("Size", `${formatBytes(p.totalBytes)} in ${p.files.length} file${p.files.length === 1 ? "" : "s"}`);
     fact("Free disk", `${formatBytes(p.freeBytes)} (needs ${formatBytes(p.needBytes)})`);
     box.append(facts);

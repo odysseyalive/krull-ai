@@ -11,12 +11,15 @@
  *   - GPU: scripts/detect-backend.sh runs on the host, where it can see the
  *     GPU (nvidia-smi, sysfs, Apple silicon), and records its verdict in
  *     .env as KRULL_BACKEND. strata means it found a GPU Strata runs on;
- *     llamacpp means inference is on the CPU. It records no GPU name or
+ *     llamacpp means inference is on the CPU; vulkan means an imported GGUF
+ *     on the GPU, unless the engine fell back to the CPU, which its log
+ *     tells (docker.ts vulkanWarning). It records no GPU name or
  *     VRAM, so none is reported here; the container cannot see a Mac's GPU
  *     or run nvidia-smi, so it does not try.
  *   - Cache: a 10-second cache, belt-and-braces against accidental polling.
  */
 import fs from "node:fs/promises";
+import { vulkanWarning } from "./docker.js";
 import { readEngineConfig, type Backend } from "./models.js";
 
 export interface HardwareRam {
@@ -28,8 +31,10 @@ export interface HardwareEngine {
   /** null until ./krull start has run the hardware check. */
   backend: Backend | null;
   variant: string;
-  /** "strata": a GPU Strata supports. "halogen": AMD Strix Halo with Halogen. "none": CPU. */
-  gpu: "strata" | "halogen" | "none";
+  /** "strata": a GPU Strata supports. "halogen": AMD Strix Halo with Halogen. "vulkan": llama.cpp on the GPU. "none": CPU. */
+  gpu: "strata" | "halogen" | "vulkan" | "none";
+  /** Set when the GPU engine is running the model on the CPU, in whole or in part. */
+  warning?: string;
 }
 
 export interface Hardware {
@@ -54,10 +59,12 @@ export async function detectHardware(): Promise<Hardware> {
 async function readEngine(): Promise<HardwareEngine> {
   try {
     const cfg = await readEngineConfig();
+    const warning = cfg.backend === "vulkan" ? await vulkanWarning() : null;
     return {
       backend: cfg.backend,
       variant: cfg.variant,
-      gpu: cfg.backend === "strata" || cfg.backend === "halogen" ? cfg.backend : "none",
+      gpu: cfg.backend === null || cfg.backend === "llamacpp" ? "none" : cfg.backend,
+      ...(warning ? { warning } : {}),
     };
   } catch {
     return { backend: null, variant: "", gpu: "none" };

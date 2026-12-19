@@ -16,7 +16,7 @@ When the network is down, when the company is gone, when the API has been turned
 
 - **A homepage** at `http://localhost:8000` — three big doors to the AI chat, the maps, and the offline knowledge base, plus a Library of Alexandria for browsing and installing knowledge packages and a Settings page for editing your `.env` without touching a terminal.
 - **Open WebUI** — browser-based chat with RAG, web search, tools, and pipelines.
-- **Your model**: bring the one you want to run and import it on the Settings page, either a GGUF file or a Halogen `.hgn` on a Strix Halo. Krull looks at your hardware and picks the engine for you: Halogen or Strata on a supported GPU, llama.cpp on the CPU. Don't have a model yet? `./krull install-model` grabs Qwen4-35B-A3B so you have something to start with.
+- **Your model**: bring the one you want to run and import it on the Settings page, either a GGUF file or a Halogen `.hgn` on a Strix Halo. Krull looks at your hardware and picks the engine for you: Halogen or Strata on a supported GPU, llama.cpp on the CPU, and llama.cpp on the GPU for an imported GGUF that fits. Don't have a model yet? `./krull install-model` grabs Qwen4-35B-A3B so you have something to start with.
 - **LiteLLM** — API gateway so Claude Code can talk to local models through the same filters as the chat UI.
 - **Offline maps** — terrain, NOAA nautical charts, FAA VFR sectionals, place search, distance measurement.
 - **Kiwix** — Wikipedia, Project Gutenberg, Stack Exchange, dev docs, survival manuals — anything you can download as a ZIM.
@@ -69,7 +69,7 @@ First run checks your hardware, picks the engine, pulls Docker images (~10 GB), 
 
 ### Install the model
 
-Already have a model? Import it on the homepage's Settings page and skip this step. A GGUF runs on llama.cpp, and a Halogen `.hgn` runs on the GPU of a Strix Halo. If you don't have one yet, this downloads Qwen4-35B-A3B as a starter model:
+Already have a model? Import it on the homepage's Settings page and skip this step. A GGUF runs on llama.cpp, on your GPU when it fits, and a Halogen `.hgn` runs on the GPU of a Strix Halo. If you don't have one yet, this downloads Qwen4-35B-A3B as a starter model:
 
 ```bash
 ./krull install-model
@@ -100,7 +100,7 @@ Start Krull (auto-detects macOS):
 Two things to know:
 
 - **Ollama is no longer used.** Models a native Ollama stored in `~/.ollama` are not read and not removed.
-- **The hardware panel shows GPU or CPU, not your GPU's name.** It reports the engine the hardware check picked (Strata means GPU, llama.cpp means CPU) and your system RAM.
+- **The hardware panel shows GPU or CPU, not your GPU's name.** It reports the engine the hardware check picked (Halogen, Strata and an imported GGUF on Vulkan mean GPU, plain llama.cpp means CPU) and your system RAM. If an imported GGUF was meant for the GPU and ended up on the CPU, the panel turns red and says so.
 
 ### Open the homepage
 
@@ -148,6 +148,16 @@ You don't have to pick the engine. `scripts/detect-backend.sh` reads your hardwa
 
 On a Strix Halo, memory means system RAM plus the BIOS VRAM carve-out. Halogen keeps the 18.4 GB checkpoint, the draft head and a 128K-per-slot KV pool (about 28 GB together) on the GPU; 48 GB lets a 64 GB machine in with room left for the n-gram table's cache, and keeps a 32 GB one on Strata. You can also import another Halogen `.hgn` model on the Settings page; it then runs in place of the shipped pack, on any Strix Halo. See [Running on a ROG Z13 (Halogen)](TECHNICAL.md#running-on-a-rog-z13-halogen).
 
+**Imported GGUFs and your GPU.** An imported GGUF runs on llama.cpp's Vulkan build, in the `krull-llm-vulkan` container, when the model and its cache fit your GPU's memory. Otherwise it runs on the CPU as before. The context window comes from the model's own limit and the memory you have, up to 1M tokens. You can put one smaller draft model in the same folder to make replies faster; its file name has to say so, as in `my-model-draft.gguf` or `my-model-dflash.gguf`.
+
+| Your GPU (Linux) | What it needs | Status |
+|---|---|---|
+| AMD, graphics card or integrated | The normal kernel driver | Set up for this, not run by us yet |
+| NVIDIA | The driver and `nvidia-container-toolkit` | **Untested** |
+| Intel, integrated or Arc | The normal kernel driver; on Arc also `KRULL_GPU_MEM_GIB=<GiB>` in `.env`, because its driver doesn't report the memory size | **Untested** |
+
+To keep an imported GGUF on the CPU, set `KRULL_GGUF_CPU=1` in `.env` and run `./krull start`. On a small integrated GPU that can be the faster choice. If llama.cpp can't use the GPU after all, it carries on with the CPU, and `./krull start`, `./krull engine status` and the homepage warn you. See [Imported GGUFs on the GPU](TECHNICAL.md#imported-ggufs-on-the-gpu-vulkan).
+
 Strata packs, picked by GPU memory (unified memory on Apple silicon and on a Strix Halo below 48 GB):
 
 | Memory | Pack | Size | Context |
@@ -175,7 +185,7 @@ After that, `./krull install-model` launches Strata with the right pack.
 
 #### Context window and auto-compact
 
-The hardware check sets the context window along with the engine: 64K on the CPU, 32K to 128K on Strata depending on the pack (table above), and on Halogen as much as the model allows and memory holds (1M on a 128 GB Strix Halo with Qwen4 35B-A3B, which keeps a KV cache in only 10 of its 40 layers). Claude Code and OpenCode compact on their own: both launchers tell them the real window, and they use their built-in rules. The SSE proxy steps in only if a request would not fit the window at all. Claude Code 2.1.340 won't use a window smaller than 100K, so `krull-claude` sets the window to 100K (or the real window, if that's bigger) and adds a percentage that pulls Claude Code's compaction point back down. On the 64K CPU window, Claude Code compacts at about 48.8K tokens, just under the proxy's 49,152. There's nothing to tune by hand.
+The hardware check sets the context window along with the engine: 64K on the CPU, 32K to 128K on Strata depending on the pack (table above), what the model allows and the GPU's memory holds for an imported GGUF on the GPU (at least 32K unless the model's own limit is lower, up to 1M), and on Halogen as much as the model allows and memory holds (1M on a 128 GB Strix Halo with Qwen4 35B-A3B, which keeps a KV cache in only 10 of its 40 layers). Claude Code and OpenCode compact on their own: both launchers tell them the real window, and they use their built-in rules. The SSE proxy steps in only if a request would not fit the window at all. Claude Code 2.1.340 won't use a window smaller than 100K, so `krull-claude` sets the window to 100K (or the real window, if that's bigger) and adds a percentage that pulls Claude Code's compaction point back down. On the 64K CPU window, Claude Code compacts at about 48.8K tokens, just under the proxy's 49,152. There's nothing to tune by hand.
 
 ---
 
@@ -200,7 +210,7 @@ On the CPU engine, each session starts with about 20 to 25 minutes of the model 
 
 A few things are switched off for the local model. Code Mode is denied, so the model calls OpenCode's tools directly instead of writing JavaScript that calls them. The question tool is denied, and so is opening `.env` files with the read tool. That keeps `run` from stalling on a read it would otherwise ask about; it isn't a sandbox, since the shell can still read them, just as Claude Code's Bash can. `krull-opencode run` doesn't approve anything OpenCode would normally ask you about, so that step waits with nobody to answer it. For `krull-opencode run`, set `KRULL_OPENCODE_AUTO=1` to approve those asks automatically. The denials hold either way.
 
-There's no time limit on a whole request, because a CPU turn can run past an hour. Only the wait for the reply to start and the gaps between its pieces are limited, by the proxy's own `UPSTREAM_TIMEOUT_SECONDS` (an hour on the CPU engine), so a stalled engine is still caught. OpenCode compacts by its own rule, 15% of the window (at least 16K) before the end.
+There's no time limit on a whole request, because a CPU turn can run past an hour. Only the wait for the reply to start and the gaps between its pieces are limited, by the proxy's own `UPSTREAM_TIMEOUT_SECONDS` (an hour on llama.cpp), so a stalled engine is still caught. OpenCode compacts by its own rule, 15% of the window (at least 16K) before the end.
 
 On the CPU engine, OpenCode's first turn reads a 12,000 to 13,000-token prompt in about 20 to 25 minutes, and later turns reuse the cache and take minutes. On a 4-core i7, the same four-step task took 64 minutes under `krull-opencode` and 35 minutes under `krull-claude`.
 
@@ -216,7 +226,7 @@ Once everything's downloaded, the entire stack works without internet:
 
 | Component | Offline? |
 |---|---|
-| LLM inference (Strata or llama.cpp) | Yes |
+| LLM inference (Halogen, Strata or llama.cpp) | Yes |
 | Chat UI (Open WebUI) | Yes |
 | Map viewer + map search | Yes |
 | Wikipedia / knowledge (Kiwix) | Yes |

@@ -13,7 +13,7 @@ import { toast } from "./Toast";
  * Qwen4-35B-A3B when none is imported, on the engine the hardware check
  * picked when ./krull start ran (Halogen on an AMD Strix Halo with
  * 48 GiB+ unified memory, Strata on another supported GPU, llama.cpp on
- * the CPU). There is no engine chooser: the card states the
+ * the CPU; an imported GGUF on llama.cpp, GPU or CPU). There is no engine chooser: the card states the
  * facts from .env and offers the one action that fits.
  *
  *   llama.cpp, not installed  → Install (runs scripts/install-model.sh here)
@@ -50,6 +50,8 @@ function engineFacts(m: ModelStatus): string {
   } else if (m.backend === "strata") {
     parts.push("Strata (GPU)");
     if (m.variant) parts.push(PACK_LABEL[m.variant] ?? m.variant);
+  } else if (m.backend === "vulkan") {
+    parts.push("llama.cpp (GPU)");
   } else if (m.backend === "halogen") {
     parts.push("Halogen (AMD Strix Halo GPU)");
   }

@@ -80,24 +80,76 @@ services:
     # The image's own HEALTHCHECK probes :8080; this server listens on 8090.
     # /health answers 503 while the model loads (~30 s from mmap), so allow a
     # start period before failures count.
-    healthcheck:
+    healthcheck: &llm-health
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/health"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 120s
 
-  # Host loopback port for krull-llm: 127.0.0.1:${KRULL_LLM_HOST_PORT:-8091}
+  # GPU inference engine for an imported GGUF: the same llama-server built
+  # for Vulkan, which runs on AMD, NVIDIA and Intel GPUs. Started only on the
+  # vulkan backend: scripts/detect-backend.sh writes COMPOSE_PROFILES=vulkan
+  # (and drops cpu) when the model and its cache fit a GPU that has a
+  # /dev/dri render node, so a machine without one never creates this
+  # container. The starter model never runs here.
+  #
+  # AMD and Intel use the Mesa drivers in the image and need only /dev/dri;
+  # the image runs as root, so no group_add. NVIDIA's driver comes from its
+  # container runtime: docker-compose.gpu.yml, which start.sh adds only when
+  # Docker has that runtime, reserves the device.
+  #
+  # Image pinned to server-vulkan-b13499 and its multi-arch index digest (read
+  # 2026-12-19). b13489 was the first build with Muse Glimmer 1.5 images; most
+  # builds get no server-vulkan tag, so check that one exists before moving it.
+  #
+  # KRULL_DRAFT_FILE / KRULL_DRAFT_TYPE (written by detect-backend.sh when the
+  # import has a draft model) add speculative decoding. KRULL_VULKAN_FLAGS
+  # replaces the tuning flags as one string.
+  # -ngl auto: every layer on the GPU, fewer if something else holds its
+  # memory, instead of failing to load. With no usable GPU llama-server runs
+  # on the CPU and only logs it (llama.cpp issue 33713); -lv 4 makes it log
+  # the layer count too, which krull_vulkan_warning (scripts/lib/
+  # krull-backend.sh) and Krull Home read to warn. -ub 1024: at 1M context a
+  # 2048 batch needs a 4 GiB attention mask, more than AMD's driver allocates
+  # in one piece. --cache-ram 8192: llama.cpp's default, see llm above.
+  # Network and models mount as for llm: engine-internal only, read-only.
+  llm-vulkan:
+    profiles: ["vulkan"]
+    image: ${KRULL_VULKAN_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-vulkan-b13499@sha256:0c0197ce4c7f9fdf6f5fb75dd5092d9826e052fa935c4e2bb6f335ef819baf5b}
+    container_name: krull-llm-vulkan
+    restart: "no"
+    networks:
+      - engine-internal
+    devices:
+      - /dev/dri
+    volumes:
+      - ./data/models:/models:ro
+    command: >-
+      -m /models/${KRULL_MODEL_FILE:-none}
+      ${KRULL_MMPROJ_FILE:+--mmproj /models/$KRULL_MMPROJ_FILE}
+      ${KRULL_DRAFT_FILE:+--model-draft /models/$KRULL_DRAFT_FILE --spec-type $KRULL_DRAFT_TYPE}
+      -c ${KRULL_CONTEXT:-65536}
+      --host 0.0.0.0 --port 8090
+      -ngl auto -lv 4
+      ${KRULL_VULKAN_FLAGS:---jinja --reasoning-format deepseek -np 1 -ub 1024 --cache-ram 8192}
+    # A large model takes minutes to reach the GPU's memory.
+    healthcheck:
+      <<: *llm-health
+      start_period: 20m
+
+  # Host loopback port for krull-llm, or krull-llm-vulkan on the vulkan backend
+  # (KRULL_LLM_HOST, written by detect-backend.sh): 127.0.0.1:${KRULL_LLM_HOST_PORT:-8091}
   # (8091 because kiwix-front already publishes host port 8090), used by
   # scripts/krull-codex and the scripts/update.sh health probe. It sits on
   # default (to publish the port) and engine-internal (to reach the engine).
   # It runs nothing but socat with a fixed target, so it carries host ->
-  # krull-llm:8090 only: the engine connecting to it reaches only itself, and
-  # it listens on no other port. socat resolves krull-llm per connection, so
+  # that engine's 8090 only: the engine connecting to it reaches only itself, and
+  # it listens on no other port. socat resolves the name per connection, so
   # a recreated engine with a new address keeps working. socat 1.8.1.3, the
   # multi-arch index pinned by digest (read 2026-12-13).
   llm-relay:
-    profiles: ["cpu"]
+    profiles: ["cpu", "vulkan"]
     image: alpine/socat@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed
     container_name: krull-llm-relay
     restart: "no"
@@ -112,7 +164,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    command: ["TCP-LISTEN:8090,fork,reuseaddr", "TCP:krull-llm:8090"]
+    command: ["TCP-LISTEN:8090,fork,reuseaddr", "TCP:${KRULL_LLM_HOST:-krull-llm}:8090"]
 
   # GPU inference engine on AMD Strix Halo (gfx1151), e.g. the ROG Z13:
   # peonist-ai halogen-flash-server, one container running engine + API.
@@ -450,6 +502,9 @@ services:
       llm:
         condition: service_started
         required: false
+      llm-vulkan:
+        condition: service_started
+        required: false
       halogen:
         condition: service_started
         required: false
@@ -676,6 +731,9 @@ services:
       llm:
         condition: service_started
         required: false
+      llm-vulkan:
+        condition: service_started
+        required: false
       halogen:
         condition: service_started
         required: false
@@ -711,7 +769,8 @@ services:
       - ./data:/krull-data:ro
     environment:
       # The engine, written to .env by scripts/detect-backend.sh: OpenAI Chat
-      # Completions at UPSTREAM_URL (krull-llm on CPU, host Strata on GPU).
+      # Completions at UPSTREAM_URL (krull-llm on CPU, host Strata, Halogen or
+      # krull-llm-vulkan on GPU).
       # An empty UPSTREAM_TIMEOUT_SECONDS keeps the proxy's own defaults.
       - UPSTREAM_API=${UPSTREAM_API:-openai}
       - UPSTREAM_URL=${UPSTREAM_URL:-http://krull-llm:8090/v1}
@@ -892,7 +951,7 @@ services:
 # relay for a page read while krull-home stays off web-internal. Same
 # guarantees as web-internal (internal: true, no host-side IPv4 address).
 # engine-internal: the inference engines' only network (krull-llm,
-# krull-halogen), shared with their callers (sse-proxy, Open WebUI,
+# krull-llm-vulkan, krull-halogen), shared with their callers (sse-proxy, Open WebUI,
 # krull-home) and llm-relay. A model or its runtime must not be able to send
 # anything out, so it gets the same guarantees as web-internal: internal: true
 # gives no route out and no external DNS (Docker's resolver answers only

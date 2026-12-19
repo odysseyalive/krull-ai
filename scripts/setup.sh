@@ -383,7 +383,7 @@ fi
 # at UPSTREAM_URL (as scripts/detect-backend.sh wrote it, seen from inside
 # the webui container), and the Ollama connection off unless the
 # legacy-ollama profile is on. Only the stock api.openai.com entry with no
-# key, an entry at krull-llm, or one at host.docker.internal on the Strata
+# key, an entry at one of Krull's engine containers, or one at host.docker.internal on the Strata
 # port is replaced; every other OpenAI connection the user added (a host-side
 # LM Studio on another port, say) is kept. Keys are never printed and
 # go to curl on stdin, never on a command line.
@@ -471,7 +471,7 @@ def krull_managed(u, k):
         port = parts.port or (443 if parts.scheme == 'https' else 80)
     except ValueError:
         return False
-    return (host in ('krull-llm', 'krull-halogen')
+    return (host in ('krull-llm', 'krull-llm-vulkan', 'krull-halogen')
             or (host == 'host.docker.internal' and port == strata_port)
             or (host == 'api.openai.com' and not k))
 

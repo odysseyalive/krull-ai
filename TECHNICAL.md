@@ -45,6 +45,7 @@ This document holds the deep technical material that used to live in `README.md`
 | **Krull Home** | `krull-home` | 127.0.0.1:8000 | Project homepage, library installer, .env editor |
 | **Open WebUI** | `krull-webui` | 3000 | Browser chat with RAG, tools, and pipelines |
 | **llama.cpp engine** | `krull-llm` | 127.0.0.1:8091 | CPU inference: `llama-server` (image `ghcr.io/ggml-org/llama.cpp:server-b13043`) serving Qwen4-35B-A3B from `data/models/` (read-only). Compose profile `cpu`, so it starts only when the hardware check picks the CPU path. Reached inside the stack as `http://krull-llm:8090/v1`. Only on the `engine-internal` network (no route out, no external DNS, no host reach); the loopback-only host port is published by the `krull-llm-relay` socat container, for `scripts/krull-codex` and the `./krull update` health probe |
+| **llama.cpp on the GPU** | `krull-llm-vulkan` | 127.0.0.1:8091 | An imported GGUF on an AMD, NVIDIA or Intel GPU: `llama-server` built for Vulkan (image `ghcr.io/ggml-org/llama.cpp:server-vulkan-b13499`, pinned by digest), with `/dev/dri` and `data/models/` (read-only). Compose profile `vulkan`, so it starts only when the hardware check picks it, in place of `krull-llm`. Same network, port and relay as `krull-llm`; inside the stack it is `http://krull-llm-vulkan:8090/v1` |
 | **Halogen engine** | `krull-halogen` | none | GPU inference on AMD Strix Halo (`gfx1151`), e.g. the ROG Z13: the published Halogen pack on a box with 48 GiB+ unified memory, or an imported Halogen (`.hgn`) model. `ghcr.io/peonist-ai/halogen-flash-server:0.23.4` (`KRULL_HALOGEN_TAG`), engine and API in one container. Compose profile `halogen`; mounts only `data/models/<KRULL_HALOGEN_DIR>/` (the shipped pack's folder or the imported model's), read-only. Reached as `http://krull-halogen:8731/v1`, only on the `engine-internal` network (no route out, no external DNS, no host reach); nothing is published on the host. See [Running on a ROG Z13 (Halogen)](#running-on-a-rog-z13-halogen) |
 | **Website crawler** | `krull-crawl-<key>` (on demand, from the Library) | none | Builds a ZIM from a website for a Library crawl entry: zimit (`krull-zimit:3.2.0`) or the e2e crawler (the web broker's image). Started and removed by Krull Home; see [Building a ZIM from a website](#building-a-zim-from-a-website) |
 | **Heretic tool** | (on demand, `docker compose run --rm`) | none | `./krull heretic`: a Heretic-modified BF16 Qwen4-35B-A3B turned into an imported `.hgn` model by `halogen quant`. Compose profile `heretic` (`heretic`, `heretic-gpu`, `halogen-quant`), never started by `./krull start` or `./krull update`. See [Making a Heretic model for Halogen](#making-a-heretic-model-for-halogen) |
@@ -74,7 +75,7 @@ Every administrative action is wrapped by `./krull` at the project root.
 |---|---|
 | `./krull start` | Checks dependencies (with OS-specific install hints), picks the inference engine from the hardware (`scripts/detect-backend.sh --write`), pulls images, starts everything. It does not download the model: it warns if the model files are missing or Strata is not running, and names `./krull install-model` |
 | `./krull stop` | Stops all services. Your data stays. |
-| `./krull engine stop\|start\|status` | Stops or starts only the model engine (krull-halogen, or krull-llm on the CPU), so its memory is free for other work while Open WebUI, the Library, maps and search keep running. Krull Home's top bar has the same switch, **Engine**, beside the memory pill: `GET /api/engine` reports the state, and `POST /api/engine/stop` and `/api/engine/start` stop or start the existing container (krull-llm-relay is left alone). It can't create a container that was never created; that still takes `./krull engine start` once. Turning it off asks first. Its state goes to the page as a `krull:engine` window event, and Strata, on the host, has no switch. Nothing in Krull starts at boot: every container is `restart: "no"`, so after a reboot you run `./krull start`. |
+| `./krull engine stop\|start\|status` | Stops or starts only the model engine (krull-halogen, krull-llm on the CPU, or krull-llm-vulkan for an imported GGUF on the GPU), so its memory is free for other work while Open WebUI, the Library, maps and search keep running. Krull Home's top bar has the same switch, **Engine**, beside the memory pill: `GET /api/engine` reports the state, and `POST /api/engine/stop` and `/api/engine/start` stop or start the existing container (krull-llm-relay is left alone). It can't create a container that was never created; that still takes `./krull engine start` once. Turning it off asks first. Its state goes to the page as a `krull:engine` window event, and Strata, on the host, has no switch. Nothing in Krull starts at boot: every container is `restart: "no"`, so after a reboot you run `./krull start`. |
 | `./krull setup` | Installs filters into Open WebUI, installs `krull-claude` and `krull-opencode` to `~/.local/bin/`. Clones `../e2e-proof-mcp` (the `krull-web-broker` image's build input; `./krull start` and `./krull update` run the same check before compose builds) when that folder is absent, whether or not Claude already has an e2e-proof-mcp MCP server registered elsewhere; an existing folder is never touched. Run once after first install. |
 | `./krull update` | Pulls latest images and recreates containers. Your data stays. |
 | Update button (UI) | Same effect as `./krull update`, but also `git pull`s the repo first. Lives in the top-right of the Krull Home nav. Driven by the `krull-updater` sidecar container; see [Update mechanism](#update-mechanism) below. |
@@ -135,16 +136,17 @@ The detector writes these keys to `.env` (each one delete-then-append; every oth
 
 Run `scripts/detect-backend.sh` without `--write` to see what it would pick; its reasons go to stderr.
 
-**Imported models.** A model imported on the Settings page lives in `data/models/<name>/` with a `krull-model.json` (`format` `gguf` or `hgn`, `engine`, `main` = the file the engine loads). `.env` `KRULL_ACTIVE_MODEL=<name>` makes it the active model; empty or absent means the shipped Qwen4 model, exactly as above. The detector reads the manifest and overrides the hardware pick:
+**Imported models.** A model imported on the Settings page lives in `data/models/<name>/` with a `krull-model.json` (`format` `gguf` or `hgn`, `engine`, `main` = the file the engine loads, and for a GGUF an optional `draft`). `.env` `KRULL_ACTIVE_MODEL=<name>` makes it the active model; empty or absent means the shipped Qwen4 model, exactly as above. The detector reads the manifest and overrides the hardware pick:
 
 | Manifest | Hardware | Result |
 |---|---|---|
-| `gguf` | any | `llamacpp` on the CPU, `KRULL_MODEL_FILE=<name>/<main>`, context 65536. `krull-llm` loads `/models/$KRULL_MODEL_FILE` instead of the shipped GGUF. When `files` lists an `mmproj*.gguf` that exists, `KRULL_MMPROJ_FILE=<name>/<that path>` and `krull-llm` gets `--mmproj` |
+| `gguf` | Linux with a GPU whose memory holds the model and its cache | `vulkan`: `COMPOSE_PROFILES` gets `vulkan` (never `cpu`), `UPSTREAM_URL=http://krull-llm-vulkan:8090/v1`, `KRULL_MODEL_FILE=<name>/<main>`, `KRULL_LLM_HOST=krull-llm-vulkan`, proxy timeout 3600 s, context from the model and the memory. `KRULL_MMPROJ_FILE` as below, and for a draft model `KRULL_DRAFT_FILE` and `KRULL_DRAFT_TYPE`. See [Imported GGUFs on the GPU](#imported-ggufs-on-the-gpu-vulkan) |
+| `gguf` | anything else, or `KRULL_GGUF_CPU=1` | `llamacpp` on the CPU, `KRULL_MODEL_FILE=<name>/<main>`, context up to 65536 as the model and the RAM allow. `krull-llm` loads `/models/$KRULL_MODEL_FILE` instead of the shipped GGUF. When `files` lists an `mmproj*.gguf` that exists, `KRULL_MMPROJ_FILE=<name>/<that path>` and `krull-llm` gets `--mmproj`. A draft model is not used |
 | `hgn` | AMD Strix Halo (PCI `1002:1586`, or a KFD topology node with `gfx_target_version 110501`), any memory | `halogen`: `COMPOSE_PROFILES` gets `halogen` (never `cpu`), `UPSTREAM_URL=http://krull-halogen:8731/v1`, `KRULL_MODEL_FILE=<name>/<main>`, `KRULL_HALOGEN_DIR=<name>`, `KRULL_MODEL_VARIANT=hgn`, context 131072, proxy timeouts at their defaults |
 | `hgn` | anything else | a warning, then the normal pick; the model stays imported |
 | missing or invalid manifest | any | a warning, then the normal pick |
 
-The name and `main` must be plain names (letters, digits, `.`, `_`, `-`; `main` may hold `/` but no `.` or `..` part), because both end up in `.env`, which the scripts `source` as bash. The detector never writes `KRULL_ACTIVE_MODEL`, and it removes `KRULL_MODEL_FILE`, `KRULL_MMPROJ_FILE` and `KRULL_HALOGEN_DIR` whenever neither an imported model nor the shipped Halogen pack is in use. Shipped and imported Halogen are told apart by the folder: `KRULL_HALOGEN_DIR` is `halogen-qwen4-35b-a3b-ht4` (no `krull-model.json`) for the shipped pack and `<name>` for an import; that name is reserved, so the Settings page refuses it for an import. `./krull install-model` downloads nothing while an imported model is active (it says so and exits 0). `KRULL_MODEL` stays `qwen4-35b-a3b` for imported models: `./krull start` writes it into the tracked `litellm/config.yaml`, where any other value would dirty the tree and block `./krull update`, and `./krull install-model` and the Settings page read it as the shipped model's folder. llama.cpp ignores the model id a request names; whether Halogen accepts it is checked on the Z13.
+The name and `main` must be plain names (letters, digits, `.`, `_`, `-`; `main` may hold `/` but no `.` or `..` part), because both end up in `.env`, which the scripts `source` as bash. The detector never writes `KRULL_ACTIVE_MODEL`, and it removes `KRULL_MODEL_FILE`, `KRULL_MMPROJ_FILE`, `KRULL_DRAFT_FILE`, `KRULL_DRAFT_TYPE` and `KRULL_HALOGEN_DIR` whenever neither an imported model nor the shipped Halogen pack is in use. Shipped and imported Halogen are told apart by the folder: `KRULL_HALOGEN_DIR` is `halogen-qwen4-35b-a3b-ht4` (no `krull-model.json`) for the shipped pack and `<name>` for an import; that name is reserved, so the Settings page refuses it for an import. `./krull install-model` downloads nothing while an imported model is active (it says so and exits 0). `KRULL_MODEL` stays `qwen4-35b-a3b` for imported models: `./krull start` writes it into the tracked `litellm/config.yaml`, where any other value would dirty the tree and block `./krull update`, and `./krull install-model` and the Settings page read it as the shipped model's folder. llama.cpp ignores the model id a request names; whether Halogen accepts it is checked on the Z13.
 
 ### `./krull install-model`
 
@@ -168,6 +170,35 @@ The `krull-llm` server flags live in `docker-compose.yml`. `KRULL_LLM_FLAGS` rep
 - `--cache-ram 4096`: caps the RAM prompt cache (default 8192 MiB) that restores the main conversation after a small side call, such as a session title, takes the engine's only slot.
 
 To see llama.cpp's cache and checkpoint decisions in `docker logs krull-llm`, add `-lv 4` (debug verbosity). `KRULL_LLM_FLAGS` replaces the whole string, so repeat the defaults: `KRULL_LLM_FLAGS=-ngl 0 -t 4 --jinja -lm mmap -lzm on --reasoning-format deepseek -np 1 -ub 2048 --cache-ram 4096 -lv 4`. The log gets noisy, so take it out again when you're done.
+
+### Imported GGUFs on the GPU (Vulkan)
+
+**Nothing here has been run on a GPU yet.** The detector, the compose files and the import are tested against fake hardware. It was written with AMD Strix Halo in mind; NVIDIA and Intel are untested, and llama.cpp's own CI builds the Vulkan image without running it.
+
+`scripts/detect-backend.sh` reads the GGUF's metadata (layers, attention heads, context limit, sliding-window and recurrent layers) and works out what the weights, vision file, draft model, cache and working memory take. It picks the longest context that fits, in steps of 8K, from the model's own limit (1M at most) down to 32K. If 32K does not fit, the model runs on the CPU. Run it without `--write` to see the numbers. The memory it counts:
+
+| GPU | Memory counted | Also needed |
+|---|---|---|
+| AMD graphics card | its VRAM less 1 GiB | |
+| AMD integrated, Strix Halo included | the BIOS carve-out plus GTT less 1 GiB, and it leaves 8 GiB plus an eighth of the RAM for the rest of Krull | |
+| NVIDIA (untested) | VRAM from `nvidia-smi` less 1 GiB, the largest card only | `nvidia-container-toolkit`; `docker-compose.gpu.yml` reserves the GPU and asks for its Vulkan driver |
+| Intel integrated (untested) | three quarters of the RAM, with the same room left as on AMD | |
+| Intel Arc (untested) | `KRULL_GPU_MEM_GIB` less 1 GiB; without it, the CPU | `KRULL_GPU_MEM_GIB` in `.env`, as the driver does not report the size |
+
+Every GPU needs a render node in `/dev/dri`. A graphics card wins over an integrated GPU, as in llama.cpp. `KRULL_GPU_MEM_GIB` overrides the count on any GPU.
+
+**When it lands on the CPU.** With no usable GPU, `llama-server` runs on the CPU without an error ([llama.cpp issue 33713](https://github.com/ggml-org/llama.cpp/issues/33713)). If another program holds the GPU's memory, it puts only some layers there. Krull reads both from the container's log: `./krull start`, `./krull update` and `./krull engine status` print a warning, and the homepage's hardware panel turns red. `KRULL_GGUF_CPU=1` in `.env`, then `./krull start`, uses the CPU on purpose.
+
+**Draft models.** One draft GGUF may sit in the imported folder. It is told apart by its file name: `draft`, `drafter`, `dflash`, `eagle3`, `dspark`, `lilicorr` or `speculator` as a word of its own, or a leading `mtp-`. It goes into the manifest as `draft` and can never become the main model; a folder with only a draft is refused, and so is a main file whose metadata says it is one. If the model fits the GPU only without the draft, it starts without it.
+
+**Tuning.** `KRULL_VULKAN_FLAGS` replaces the tuning flags as one string (default `--jinja --reasoning-format deepseek -np 1 -ub 1024 --cache-ram 8192`), and `KRULL_VULKAN_IMAGE` the image.
+
+- `-ub 1024`: at a 1M context, 2048 needs a 4 GiB attention mask, more than AMD's driver allocates in one piece.
+- `--cache-ram 8192`: the RAM prompt cache in MiB. One long conversation at 1M can outgrow it; with RAM to spare, try 16384.
+- `--spec-draft-n-max`: how many tokens the draft model proposes at a time, 3 unless you add it. Published Strix Halo tests of one 30B model did best with 6.
+- On AMD, mixing ROCm and Vulkan work has been reported to hang the GPU until a reboot (seen on kernel 6.17). Halogen and Grow training use ROCm. Stop this engine before training (`./krull engine stop`), and the careful choice when moving between Halogen and this engine is a reboot.
+
+**Switching models on the Settings page** works for AMD and Intel GPUs. On a machine with an NVIDIA GPU the page asks you to run `./krull start`, because only the host can ask the driver for the GPU's memory. Run it too when the page says the context window changed, so the proxy, Open WebUI and the coding clients pick up the new size.
 
 ### CPU performance (measured)
 
@@ -385,7 +416,7 @@ The `krull-claude` command is installed to `~/.local/bin/` when you run `./krull
 
 **Auto mode is off.** Claude Code 2.1.283 and later starts interactive sessions in auto mode, whose safety check needs a Claude model on Anthropic's servers. A local model can't answer it, so checked actions stopped at "Auto mode can't check actions in this session". The wrapper passes `--settings '{"permissions":{"disableAutoMode":"disable"}}'`, so these sessions start in Manual mode (or your own `defaultMode`) and Shift+Tab still switches to accept edits or plan. Plain `claude` is unaffected. If you pass your own `--settings`, the wrapper leaves this out; add the key there.
 
-**Timeouts and compaction.** `krull-claude` reads `UPSTREAM_TIMEOUT_SECONDS` (3600 on the CPU engine), `KRULL_CONTEXT` from the repo `.env` and sets these for Claude Code. Each can be overridden from the environment. See [CPU performance](#cpu-performance-measured).
+**Timeouts and compaction.** `krull-claude` reads `UPSTREAM_TIMEOUT_SECONDS` (3600 on llama.cpp), `KRULL_CONTEXT` from the repo `.env` and sets these for Claude Code. Each can be overridden from the environment. See [CPU performance](#cpu-performance-measured).
 
 - `API_TIMEOUT_MS`: the whole-request timeout, from `UPSTREAM_TIMEOUT_SECONDS`, so Claude Code waits out a first turn of 20+ minutes instead of giving up at its 10-minute default.
 - `CLAUDE_STREAM_IDLE_TIMEOUT_MS`: the same value. Claude Code drops a stream that delivers no content for this long, and a CPU first turn sends none for 20+ minutes while the prompt is read.
@@ -418,9 +449,9 @@ scripts/krull-codex
 
 Runs OpenAI Codex against the local engine with inline `-c` overrides; nothing is written to `~/.codex`. It is not installed to `~/.local/bin`; run it from the repo or link it yourself.
 
-- **It bypasses the SSE proxy.** Codex talks straight to the engine (`127.0.0.1:8091` for `krull-llm`, or Strata on `KRULL_STRATA_PORT` with `KRULL_STRATA_KEY`), so none of the proxy's filters, tool-call fixes or compaction apply. Use `krull-claude` for the filtered path.
+- **It bypasses the SSE proxy.** Codex talks straight to the engine (`127.0.0.1:8091` for `krull-llm` and `krull-llm-vulkan`, or Strata on `KRULL_STRATA_PORT` with `KRULL_STRATA_KEY`), so none of the proxy's filters, tool-call fixes or compaction apply. Use `krull-claude` for the filtered path.
 - **Reasoning effort defaults to `high`.** Qwen4's chat template accepts only `low`, `high` or `xhigh` and rejects Codex's default `medium` with HTTP 400. Set `KRULL_CODEX_REASONING_EFFORT=low` for faster replies on the CPU.
-- **The stream idle limit follows `UPSTREAM_TIMEOUT_SECONDS`** (3600 s on the CPU, 600 s when unset), because llama.cpp sends nothing while it reads the prompt.
+- **The stream idle limit follows `UPSTREAM_TIMEOUT_SECONDS`** (3600 s on llama.cpp, 600 s when unset), because llama.cpp sends nothing while it reads the prompt.
 
 ### Model mapping
 
@@ -455,12 +486,15 @@ Copy `.env.sample` to `.env` to customize settings, or just use the **Settings**
 | Variable | Default | What it does |
 |---|---|---|
 | `KRULL_BACKEND`, `KRULL_MODEL`, `KRULL_MODEL_VARIANT` | (detected) | Engine, model and pack, written by the hardware check ([details](#how-the-engine-is-picked)) |
-| `KRULL_CONTEXT` | `65536` on CPU | Context window size (tokens), detected |
+| `KRULL_CONTEXT` | `65536` on CPU, sized to the GPU on Vulkan | Context window size (tokens), detected |
 | `UPSTREAM_API`, `UPSTREAM_URL` | `openai`, `http://krull-llm:8090/v1` | Where the SSE proxy and Open WebUI reach the engine, detected |
-| `UPSTREAM_TIMEOUT_SECONDS` | `3600` on CPU, unset on Strata | Proxy read timeout for the engine, detected |
-| `COMPOSE_PROFILES` | `cpu` on CPU | `cpu` starts `krull-llm`; `legacy-ollama` starts the old Ollama container |
+| `UPSTREAM_TIMEOUT_SECONDS` | `3600` on llama.cpp, unset on Strata | Proxy read timeout for the engine, detected |
+| `COMPOSE_PROFILES` | `cpu` on CPU | `cpu` starts `krull-llm`, `vulkan` `krull-llm-vulkan`, `halogen` `krull-halogen`; `legacy-ollama` starts the old Ollama container |
 | `KRULL_LLM_IMAGE`, `KRULL_LLM_FLAGS` | pinned image, tuned flags | llama.cpp server image and tuning flags |
-| `KRULL_LLM_HOST_PORT` | `8091` | Loopback host port for `krull-llm` (used by `krull-codex`) |
+| `KRULL_VULKAN_IMAGE`, `KRULL_VULKAN_FLAGS` | pinned image, tuned flags | The same for an imported GGUF on the GPU |
+| `KRULL_GGUF_CPU` | unset | `1` keeps an imported GGUF on the CPU |
+| `KRULL_GPU_MEM_GIB` | unset | The GPU's memory in whole GiB, for an imported GGUF, where the driver does not report it (Intel Arc) |
+| `KRULL_LLM_HOST_PORT` | `8091` | Loopback host port for `krull-llm` or `krull-llm-vulkan` (used by `krull-codex`) |
 | `KRULL_STRATA_PORT`, `KRULL_STRATA_KEY` | `8080`, generated | Strata's host port and API key |
 | `OLLAMA_*` | — | Legacy Ollama path only |
 | `WEBUI_SECRET_KEY` | `changeme...` | Open WebUI session key |
@@ -546,7 +580,8 @@ git reset --hard FETCH_HEAD       # destructive — wipes local changes
                            +-------------------+----------------------+
                                                |
                                                v
-                          Engine: Strata on the host (GPU)  or  krull-llm (llama.cpp, CPU)
+                          Engine: Strata on the host (GPU), krull-halogen (GPU),
+                                  krull-llm-vulkan (llama.cpp, GPU)  or  krull-llm (llama.cpp, CPU)
                                                ^
                                                |
                            +-------------------+----------------------+
@@ -650,7 +685,7 @@ Everything lives in local directories. Not Docker volumes. Not ephemeral storage
 
 | Directory | What's there |
 |---|---|
-| `data/models/` | Qwen4 GGUF files for the llama.cpp engine and the published Halogen pack (`halogen-qwen4-35b-a3b-ht4/`), both from `./krull install-model`, and imported models, one folder each with a `krull-model.json`. Mounted read-only into `krull-llm`; `krull-halogen` mounts only the folder `KRULL_HALOGEN_DIR` names (the pack's or the active import's), read-only |
+| `data/models/` | Qwen4 GGUF files for the llama.cpp engine and the published Halogen pack (`halogen-qwen4-35b-a3b-ht4/`), both from `./krull install-model`, and imported models, one folder each with a `krull-model.json`. Mounted read-only into `krull-llm` and `krull-llm-vulkan`; `krull-halogen` mounts only the folder `KRULL_HALOGEN_DIR` names (the pack's or the active import's), read-only |
 | `data/grow/` | The Autopoiesis page's documents and training set (`training/*.jsonl`), a git repository of its own that the krull-ai repo ignores. Save and restore it from the page |
 | `data/strata/` | Strata's data directory (`strata launch --data-dir`) |
 | `data/heretic/` | `./krull heretic` work: downloaded BF16 sources and Heretic results (`work/`), Heretic checkpoints (`runs/`), the published Halogen pack `halogen quant` needs (`halogen-models/`), calibration copies, caches. Intermediates only; finished models go to `data/models/<name>/`. `./krull heretic clean` deletes them on request |
@@ -694,7 +729,7 @@ The ROG Flow Z13 with a Ryzen AI Max+ 395 is AMD Strix Halo (`gfx1151`), with up
 
 1. Copy the model folder (for example `halogen-models-thinkingcap-qwen4-heretic`: four `.hgn` files, `tokenizer/`, `sha256.txt`) to the Z13 or a drive it can read.
 2. Krull Home > Settings > **Import a model**, choose the folder. It is copied to `data/models/<name>/`, checked against `sha256.txt`, and gets a `krull-model.json` saying `hgn` / `halogen`.
-3. Click **Use this model**. That writes `KRULL_ACTIVE_MODEL=<name>`, runs `scripts/detect-backend.sh --write` and recreates the engine container. From a shell: `scripts/detect-backend.sh` (no `--write`) must print `KRULL_BACKEND=halogen`, then `./krull start`. A `krull-llm` left running from the CPU profile is not stopped by compose; `docker stop krull-llm` frees its memory.
+3. Click **Use this model**. That writes `KRULL_ACTIVE_MODEL=<name>`, runs `scripts/detect-backend.sh --write` and recreates the engine container. From a shell: `scripts/detect-backend.sh` (no `--write`) must print `KRULL_BACKEND=halogen`, then `./krull start`. `./krull start` stops an engine container left running from before, which compose would not.
 
 **First start:** pulling the image and loading an 18 GB checkpoint plus its 20 GB n-gram table takes minutes. The healthcheck allows 20 minutes before a failure counts, and `./krull update` counts a container that is still `starting` as up.
 
@@ -788,7 +823,7 @@ Not verified on this machine: that the ROCm build's gfx1151 kernels train this m
 
 **Services won't start:** Run `./krull start`. It checks everything and tells you what's missing.
 
-**Model not responding:** Install the model first: `./krull install-model`, then `./krull start`. On the CPU, check `docker logs krull-llm`; `/health` answers 503 for about 30 s while the model loads. On Strata, check that `strata launch --status` shows it running.
+**Model not responding:** Install the model first: `./krull install-model`, then `./krull start`. On the CPU, check `docker logs krull-llm` (`krull-llm-vulkan` for an imported GGUF on the GPU); `/health` answers 503 for about 30 s while the model loads. On Strata, check that `strata launch --status` shows it running.
 
 **First reply takes 20+ minutes:** Expected on the CPU engine. The first turn reads the client's whole opening prompt (12K to 13K tokens in the December 2026 runs) in about 20 to 25 minutes; later turns reuse the prompt cache. If it gives up early, check that `.env` has `UPSTREAM_TIMEOUT_SECONDS=3600` (re-run `scripts/detect-backend.sh --write`).
 

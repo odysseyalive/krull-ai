@@ -172,7 +172,7 @@ export async function deletePackage(
   return (await res.json()) as { jobId: string; position: number };
 }
 
-export type Backend = "strata" | "llamacpp" | "halogen";
+export type Backend = "strata" | "llamacpp" | "vulkan" | "halogen";
 export type ModelState =
   | "ready"
   | "loading"
@@ -217,7 +217,9 @@ export interface HardwareRam {
 export interface HardwareEngine {
   backend: Backend | null;
   variant: string;
-  gpu: "strata" | "halogen" | "none";
+  gpu: "strata" | "halogen" | "vulkan" | "none";
+  /** The GPU engine is running the model on the CPU, in whole or in part. */
+  warning?: string;
 }
 export interface Hardware {
   ram: HardwareRam;
@@ -263,6 +265,7 @@ export interface ImportPreview {
   format: "gguf" | "hgn";
   engine: "llamacpp" | "halogen";
   main: string;
+  draft?: string;
   files: ImportFile[];
   skipped: Array<{ path: string; reason: string }>;
   totalBytes: number;

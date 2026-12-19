@@ -44,7 +44,7 @@ export const ENV_SCHEMA: EnvField[] = [
   {
     key: "KRULL_BACKEND",
     label: "Inference engine",
-    description: `strata (GPU), halogen (AMD Strix Halo GPU with 48 GiB+ unified memory, or an imported .hgn model) or llamacpp (CPU). ${DETECTED}`,
+    description: `strata (GPU), halogen (AMD Strix Halo GPU with 48 GiB+ unified memory, or an imported .hgn model), vulkan (an imported GGUF on the GPU, with llama.cpp) or llamacpp (CPU). ${DETECTED}`,
     kind: "text",
     group: "Engine",
     affects: [],
@@ -98,6 +98,33 @@ export const ENV_SCHEMA: EnvField[] = [
     readOnly: true,
   },
   {
+    key: "KRULL_GGUF_CPU",
+    label: "Imported GGUFs on the CPU",
+    description:
+      "1 keeps an imported GGUF on the CPU even when it fits the GPU; empty lets the hardware check choose. Applies on the next ./krull start.",
+    kind: "text",
+    group: "Engine",
+    affects: [],
+  },
+  {
+    key: "KRULL_GPU_MEM_GIB",
+    label: "GPU memory (GiB)",
+    description:
+      "How much memory the GPU has, in whole GiB, for an imported GGUF. Only needed where the driver does not report it, as on Intel Arc. Applies on the next ./krull start.",
+    kind: "number",
+    group: "Engine",
+    affects: [],
+  },
+  {
+    key: "KRULL_DRAFT_FILE",
+    label: "Draft model file",
+    description: `The imported GGUF's draft model relative to data/models, used on the GPU to write faster. ${DETECTED}`,
+    kind: "text",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
     key: "KRULL_HALOGEN_DIR",
     label: "Halogen model folder",
     description: `The one data/models folder krull-halogen mounts: the imported model's, or the shipped pack's. ${DETECTED}`,
@@ -127,7 +154,7 @@ export const ENV_SCHEMA: EnvField[] = [
   {
     key: "UPSTREAM_TIMEOUT_SECONDS",
     label: "Engine timeout",
-    description: `SSE proxy read timeout in seconds: 1800 on the CPU, empty keeps the proxy's defaults. ${DETECTED}`,
+    description: `SSE proxy read timeout in seconds: 3600 on llama.cpp, empty keeps the proxy's defaults. ${DETECTED}`,
     kind: "number",
     group: "Engine",
     affects: [],
@@ -136,7 +163,7 @@ export const ENV_SCHEMA: EnvField[] = [
   {
     key: "COMPOSE_PROFILES",
     label: "Compose profiles",
-    description: `cpu starts the krull-llm container; legacy-ollama starts Ollama. ${DETECTED}`,
+    description: `cpu starts the krull-llm container, vulkan krull-llm-vulkan, halogen krull-halogen; legacy-ollama starts Ollama. ${DETECTED}`,
     kind: "text",
     group: "Engine",
     affects: [],
@@ -146,7 +173,7 @@ export const ENV_SCHEMA: EnvField[] = [
     key: "KRULL_LLM_FLAGS",
     label: "llama.cpp flags",
     description:
-      "llama-server tuning flags as one string (threads, GPU layers, reasoning format). Applies on the next ./krull start: the flags are part of the container's command, which a save cannot change.",
+      "llama-server tuning flags on the CPU as one string (threads, GPU layers, reasoning format). Applies on the next ./krull start: the flags are part of the container's command, which a save cannot change.",
     kind: "text",
     default: "-ngl 0 -t 4 --jinja -lm mmap -lzm on --reasoning-format deepseek -np 1 -ub 2048 --cache-ram 4096",
     group: "Engine",
@@ -163,9 +190,30 @@ export const ENV_SCHEMA: EnvField[] = [
     readOnly: true,
   },
   {
+    key: "KRULL_VULKAN_FLAGS",
+    label: "llama.cpp GPU flags",
+    description:
+      "llama-server tuning flags for an imported GGUF on the GPU, as one string. Applies on the next ./krull start.",
+    kind: "text",
+    default: "--jinja --reasoning-format deepseek -np 1 -ub 1024 --cache-ram 8192",
+    group: "Engine",
+    affects: [],
+  },
+  {
+    key: "KRULL_VULKAN_IMAGE",
+    label: "llama.cpp GPU image",
+    description: "The pinned llama.cpp Vulkan server image krull-llm-vulkan runs. Change it in .env by hand.",
+    kind: "text",
+    default:
+      "ghcr.io/ggml-org/llama.cpp:server-vulkan-b13499@sha256:0c0197ce4c7f9fdf6f5fb75dd5092d9826e052fa935c4e2bb6f335ef819baf5b",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
     key: "KRULL_LLM_HOST_PORT",
     label: "llama.cpp host port",
-    description: "Host loopback port for krull-llm (scripts/krull-codex uses it). Change it in .env by hand.",
+    description: "Host loopback port for krull-llm or krull-llm-vulkan (scripts/krull-codex uses it). Change it in .env by hand.",
     kind: "number",
     default: "8091",
     group: "Engine",
