@@ -179,13 +179,16 @@ The hardware check sets the context window along with the engine: 64K on the CPU
 
 ---
 
-## Connecting Claude Code
+## Coding with OpenCode or Claude Code
 
 The first `./krull start` automatically provisions Open WebUI's filters and installs the `krull-claude` and `krull-opencode` launchers to `~/.local/bin/`. After that:
 
 ```bash
-krull-claude         # launches Claude Code pre-configured to use your local stack
+krull-opencode --auto   # recommended: OpenCode in auto mode, no subscription
+krull-claude            # Claude Code, manual mode only
 ```
+
+> **Heads up: `krull-claude` is manual mode only.** Claude Code's auto mode needs a Claude model on Anthropic's servers to check each action, and your local model can't stand in for it. So Krull turns it off, and you approve the actions yourself. If you'd rather let the model keep working, run `krull-opencode --auto`. It gives you auto mode with no subscription fee. Just know that it approves everything that isn't blocked, and nothing checks an action first, so use it on a project you can restore.
 
 Your existing Claude Code skills, plan mode, hooks, and workflows all keep working — Krull plugs in at the model layer.
 
