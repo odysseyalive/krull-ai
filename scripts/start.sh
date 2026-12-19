@@ -175,9 +175,9 @@ ensure_env_default FAA_EDITION             "03-19-2026"
 
 # Pick the inference engine from the hardware (Halogen on an AMD Strix Halo
 # that can hold its pack, Strata on another supported GPU, llama.cpp on the
-# CPU otherwise) and write it to .env: KRULL_BACKEND, KRULL_MODEL,
-# KRULL_CONTEXT, UPSTREAM_*, and COMPOSE_PROFILES=cpu for the krull-llm
-# container (halogen for krull-halogen).
+# CPU otherwise; an imported GGUF on llama.cpp, GPU or CPU) and write it to
+# .env: KRULL_BACKEND, KRULL_MODEL, KRULL_CONTEXT, UPSTREAM_*, and
+# COMPOSE_PROFILES=cpu for the krull-llm container (halogen for krull-halogen, vulkan for krull-llm-vulkan).
 echo "[+] Detecting inference engine..."
 "$SCRIPT_DIR/detect-backend.sh" --write
 # shellcheck source=lib/krull-backend.sh
@@ -215,7 +215,7 @@ else
     done
 
     if ! $HAS_NVIDIA_GPU; then
-        echo "[!] No NVIDIA GPU in this machine — CPU only."
+        echo "[+] No NVIDIA GPU in this machine."
         sedi '/^COMPOSE_FILE=/d' "$ENV_FILE"
         echo "COMPOSE_FILE=docker-compose.yml:docker-compose.linux.yml" >> "$ENV_FILE"
         if command -v nvidia-smi &>/dev/null; then
@@ -227,7 +227,7 @@ else
         sedi '/^COMPOSE_FILE=/d' "$ENV_FILE"
         echo "COMPOSE_FILE=docker-compose.yml:docker-compose.linux.yml:docker-compose.gpu.yml" >> "$ENV_FILE"
     else
-        echo "[!] NVIDIA GPU not available — Ollama will use CPU only."
+        echo "[!] NVIDIA GPU not available to containers."
         sedi '/^COMPOSE_FILE=/d' "$ENV_FILE"
         echo "COMPOSE_FILE=docker-compose.yml:docker-compose.linux.yml" >> "$ENV_FILE"
         if ! docker info 2>/dev/null | grep -qi nvidia; then
@@ -336,6 +336,7 @@ ensure_web_broker_state "$PROJECT_DIR"
 
 echo ""
 echo "Starting services..."
+krull_stop_other_engines "$KRULL_BACKEND"
 docker compose $COMPOSE_FILES up -d
 
 echo ""
@@ -379,6 +380,14 @@ elif [ -n "${KRULL_MODEL_FILE:-}" ]; then
     fi
     if [ "$KRULL_BACKEND" = halogen ]; then
         echo "    krull-halogen loads the model for several minutes; its health stays 'starting' until it answers."
+    elif [ "$KRULL_BACKEND" = vulkan ]; then
+        echo "    krull-llm-vulkan runs it on the GPU with a $KRULL_CONTEXT-token context; a large model loads for several minutes."
+        echo "    ./krull engine status shows when it is healthy, and says so if it ended up on the CPU."
+        krull_vulkan_warning
+        if STRATA_BIN="$(krull_strata_bin)" && [ -n "$STRATA_BIN" ] \
+            && STRATA_STATUS="$("$STRATA_BIN" launch --status 2>&1)" && ! printf '%s' "$STRATA_STATUS" | grep -q 'Nothing from'; then
+            echo "[!] Strata is still running on the host and holds GPU memory this model needs; stop it with Strata's own command."
+        fi
     fi
 else
     MISSING_SHARDS=0
@@ -398,6 +407,7 @@ echo ""
 # Check each service
 SERVICES="krull-webui krull-searxng krull-web-broker krull-egress-proxy krull-litellm krull-tileserver krull-photon krull-kiwix"
 [ "$KRULL_BACKEND" = llamacpp ] && SERVICES="krull-llm krull-llm-relay $SERVICES"
+[ "$KRULL_BACKEND" = vulkan ] && SERVICES="krull-llm-vulkan krull-llm-relay $SERVICES"
 [ "$KRULL_BACKEND" = halogen ] && SERVICES="krull-halogen $SERVICES"
 for svc in $SERVICES; do
     STATUS=$(docker inspect --format='{{.State.Status}}' "$svc" 2>/dev/null || echo "not found")

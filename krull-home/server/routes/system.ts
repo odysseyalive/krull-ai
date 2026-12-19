@@ -15,7 +15,8 @@ const router = Router();
 /**
  * Host hardware — RAM plus the engine the hardware check picked. Powers
  * the HardwarePill in the top nav so the user can see at a glance whether
- * inference runs on the GPU (Strata) or the CPU (llama.cpp) and how much
+ * inference runs on the GPU (Strata, Halogen, an imported GGUF on Vulkan) or
+ * the CPU (llama.cpp), with a warning if it fell back to the CPU, and how much
  * memory is left. Cached for ~10 s inside detectHardware().
  */
 router.get("/system/hardware", async (_req, res) => {
@@ -31,7 +32,8 @@ router.get("/system/hardware", async (_req, res) => {
 /**
  * The model engine's switch (the top bar's Engine toggle). It does what
  * ./krull engine stop|start does for the container that holds the model:
- * krull-halogen on Halogen, krull-llm on the CPU (krull-llm-relay is a
+ * krull-halogen on Halogen, krull-llm on the CPU, krull-llm-vulkan for an
+ * imported GGUF on the GPU (krull-llm-relay is a
  * socat forwarder that holds no memory and is left alone). Stopping frees
  * the model's memory, for training or anything else, while the rest of
  * Krull keeps running. Strata runs on the host, outside Docker, so it has
@@ -41,6 +43,7 @@ router.get("/system/hardware", async (_req, res) => {
 function engineContainer(backend: string | null): EngineContainer | null {
   if (backend === "halogen") return "krull-halogen";
   if (backend === "llamacpp") return "krull-llm";
+  if (backend === "vulkan") return "krull-llm-vulkan";
   return null;
 }
 

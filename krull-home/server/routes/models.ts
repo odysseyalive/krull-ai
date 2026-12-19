@@ -66,6 +66,8 @@ router.post("/models/install", async (_req, res) => {
           ? "This machine runs Strata, which installs on the host: run ./krull install-model."
           : engine.backend === "halogen"
             ? "This machine runs Halogen, whose pack downloads on the host: run ./krull install-model."
+            : engine.backend === "vulkan"
+              ? "An imported model is active, so there is nothing to install."
             : "No engine detected yet: run ./krull start on the host first.",
     });
     return;

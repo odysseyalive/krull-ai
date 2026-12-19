@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run OpenAI Codex against Krull's local inference engine.
 #
-# WARNING: Codex talks DIRECTLY to the engine (krull-llm or Strata). It
+# WARNING: Codex talks DIRECTLY to the engine (krull-llm, krull-llm-vulkan or Strata). It
 # BYPASSES the LiteLLM -> krull-sse-proxy path, so none of the proxy's
 # filters, tool-call fixes or compaction apply. Use krull-claude for the
 # filtered path.
@@ -43,7 +43,7 @@ export KRULL_ENGINE_KEY="${KRULL_ENGINE_KEY:-krull-local}"
 reasoning="${KRULL_CODEX_REASONING_EFFORT:-high}"
 # Codex talks to the engine directly, and llama.cpp sends nothing while it
 # reads the prompt (Codex's ~8.6K-token prompt took ~30 min on an i7-10510U),
-# so the idle limit follows the proxy's upstream timeout (3600 s on CPU).
+# so the idle limit follows the proxy's upstream timeout (3600 s on llama.cpp).
 idle_s="$(env_get UPSTREAM_TIMEOUT_SECONDS | grep -oE '[0-9]+' | head -1)"
 idle_ms=$(( ${idle_s:-600} * 1000 ))
 

@@ -121,7 +121,8 @@ fi
 echo "Detecting inference engine..."
 "$SCRIPT_DIR/detect-backend.sh" --write
 # The detector may have removed these; a stale export would still win.
-unset COMPOSE_PROFILES UPSTREAM_TIMEOUT_SECONDS KRULL_MODEL_FILE KRULL_MMPROJ_FILE KRULL_HALOGEN_DIR
+unset COMPOSE_PROFILES UPSTREAM_TIMEOUT_SECONDS KRULL_MODEL_FILE KRULL_MMPROJ_FILE KRULL_HALOGEN_DIR \
+  KRULL_DRAFT_FILE KRULL_DRAFT_TYPE KRULL_LLM_HOST
 set -a
 # shellcheck disable=SC1091
 source .env || echo "Warning: .env could not be fully sourced; continuing."
@@ -147,6 +148,7 @@ docker compose --project-directory "$PROJECT_DIR" build
 # files (the retired krull-playwright). Containers only: bind-mounted data
 # under data/ and zim/ is never touched.
 echo "Recreating containers with new images..."
+krull_stop_other_engines "${KRULL_BACKEND:-llamacpp}"
 docker compose --project-directory "$PROJECT_DIR" up -d --force-recreate --remove-orphans
 
 # Run any update hooks
@@ -202,7 +204,7 @@ check_litellm() { curl -sf -o /dev/null http://localhost:4000/; }
 check_proxy()   { curl -sf -o /dev/null http://localhost:4001/; }
 # The inference engine: krull-llm's /health on its loopback port (llamacpp;
 # 503 while the model loads), `strata launch --status` (strata), or
-# krull-halogen's container health (halogen).
+# the container health of krull-halogen (halogen) or krull-llm-vulkan (vulkan).
 check_engine() {
   if [ "${KRULL_BACKEND:-llamacpp}" = strata ]; then
     local bin out; bin="$(krull_strata_bin)"
@@ -210,11 +212,12 @@ check_engine() {
     # --status exits 0 even when nothing runs, so read what it says.
     out="$("$bin" launch --status 2>&1)" || return 1
     ! printf '%s' "$out" | grep -q 'Nothing from'
-  elif [ "${KRULL_BACKEND:-llamacpp}" = halogen ]; then
-    # krull-halogen loads for minutes (healthcheck start_period 20m), so a
-    # running container that is still starting counts; unhealthy does not.
-    local st
-    st="$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' krull-halogen 2>/dev/null)" || return 1
+  elif [ "${KRULL_BACKEND:-llamacpp}" = halogen ] || [ "${KRULL_BACKEND:-llamacpp}" = vulkan ]; then
+    # Both load for minutes (healthcheck start_period 20m), so a running
+    # container that is still starting counts; unhealthy does not.
+    local st name=krull-halogen
+    [ "$KRULL_BACKEND" = halogen ] || name=krull-llm-vulkan
+    st="$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$name" 2>/dev/null)" || return 1
     case "$st" in "running starting"|"running healthy") return 0 ;; *) return 1 ;; esac
   else
     curl -sf -o /dev/null "http://127.0.0.1:${KRULL_LLM_HOST_PORT:-8091}/health"
@@ -225,6 +228,7 @@ wait_for "Open WebUI" 30 check_webui   || HEALTH_OK=0
 wait_for "LiteLLM"    60 check_litellm || HEALTH_OK=0
 wait_for "SSE proxy"  30 check_proxy   || HEALTH_OK=0
 wait_for "Engine (${KRULL_BACKEND:-llamacpp})" 180 check_engine || HEALTH_OK=0
+if [ "${KRULL_BACKEND:-}" = vulkan ]; then krull_vulkan_warning; fi
 
 if [ "$HEALTH_OK" -eq 1 ]; then
   write_status complete "Update completed successfully"

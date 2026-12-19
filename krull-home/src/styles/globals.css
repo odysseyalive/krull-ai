@@ -383,6 +383,11 @@ button {
 
 /* Detection-failed variant — recede the whole pill so it doesn't
  * shout when there's nothing useful to say. */
+.hardware-pill--warn,
+.hardware-pill--warn .hardware-pill__label {
+  color: var(--danger);
+  border-color: var(--danger);
+}
 .hardware-pill--err {
   color: var(--ink-faint);
   border-color: var(--border);

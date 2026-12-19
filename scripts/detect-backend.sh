@@ -29,14 +29,21 @@
 #
 # An imported model overrides the pick: .env KRULL_ACTIVE_MODEL=<name> names
 # data/models/<name>/, whose krull-model.json says format gguf or hgn.
-#   gguf -> llama.cpp (krull-llm), KRULL_MODEL_FILE=<name>/<main>
+#   gguf -> llama.cpp, KRULL_MODEL_FILE=<name>/<main>: on the GPU through
+#           Vulkan (krull-llm-vulkan, backend and profile vulkan; AMD, NVIDIA
+#           or Intel) when the model and its cache fit the GPU's memory, on
+#           the CPU (krull-llm) otherwise. KRULL_CONTEXT comes from the GGUF's
+#           own metadata and that memory. .env KRULL_GGUF_CPU=1 forces the
+#           CPU; KRULL_GPU_MEM_GIB=<n> states the GPU's memory where the
+#           driver does not report it (Intel Arc). Linux only: Docker on macOS
+#           has no GPU, so an imported GGUF there stays on the CPU at 64K.
 #   hgn  -> Halogen (krull-halogen, profile halogen) on AMD Strix Halo
 #           (gfx1151, PCI ID or KFD node, any memory) only; elsewhere a
 #           warning and the pick above.
 # A missing or invalid manifest is a warning and the pick above. This script
 # never writes KRULL_ACTIVE_MODEL; it removes KRULL_MODEL_FILE (and
-# KRULL_MMPROJ_FILE) when neither an imported model nor the shipped Halogen
-# pack is in use. KRULL_HALOGEN_DIR names the one data/models folder
+# KRULL_MMPROJ_FILE, KRULL_DRAFT_*, KRULL_LLM_HOST) when neither an imported
+# model nor the shipped Halogen pack is in use. KRULL_HALOGEN_DIR names the one data/models folder
 # krull-halogen mounts (the imported model's, or the shipped pack's).
 #
 # Test overrides (env): KRULL_SYSFS_ROOT (default /sys; the PCI scan and the
@@ -44,7 +51,8 @@
 # (default /proc/meminfo), KRULL_STRATA_PORT (default .env, then 8080),
 # KRULL_NVIDIA_SMI (default nvidia-smi), KRULL_ENV_FILE
 # (default .env next to the repo root), KRULL_MODELS_DIR
-# (default data/models next to the repo root).
+# (default data/models next to the repo root), KRULL_DRI_DIR (default
+# /dev/dri).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -57,7 +65,7 @@ WRITE=0
 case "${1:-}" in
     --write) WRITE=1 ;;
     "") ;;
-    -h|--help) sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,55p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown arg: $1" >&2; exit 1 ;;
 esac
 
@@ -66,6 +74,7 @@ SYSFS_ROOT="${KRULL_SYSFS_ROOT:-/sys}"
 MEMINFO="${KRULL_MEMINFO:-/proc/meminfo}"
 NVIDIA_SMI="${KRULL_NVIDIA_SMI:-nvidia-smi}"
 MODELS_DIR="${KRULL_MODELS_DIR:-$PROJECT_DIR/data/models}"
+DRI_DIR="${KRULL_DRI_DIR:-/dev/dri}"
 
 note() { echo "# $*" >&2; }
 
@@ -250,6 +259,8 @@ print(ctx)
 # HALOGEN_DIR: the data/models folder krull-halogen mounts (halogen only).
 MODEL_FILE=""
 MMPROJ_FILE=""
+DRAFT_FILE=""
+DRAFT_TYPE=""
 HALOGEN_DIR=""
 if $HAS_STRIX_HALO; then
     # Only the KFD node counts here, not the PCI ID alone: without /dev/kfd
@@ -273,10 +284,11 @@ fi
 # start.sh and update.sh) and in compose paths, so both must be plain
 # names; anything else is refused with a warning and never written.
 
-# read_manifest <name>: prints "<format> <main> [<mmproj>]" for a valid
-# $MODELS_DIR/<name>/krull-model.json, or the reason it is not and fails.
-# <mmproj> is the first files[] entry named mmproj*.gguf (GGUF only), kept
-# only if it is a plain relative path that exists.
+# read_manifest <name>: prints "<format> <main> <mmproj> <draft>" (- for none)
+# for a valid $MODELS_DIR/<name>/krull-model.json, or the reason it is not and
+# fails. <mmproj> is the first files[] entry named mmproj*.gguf (GGUF only),
+# <draft> the manifest's draft model (GGUF only); each is kept only if it is a
+# plain relative path that exists. A draft can never be the main file.
 read_manifest() {
     local dir="$MODELS_DIR/$1" out
     case "$1" in
@@ -307,31 +319,276 @@ if fmt == "gguf" and isinstance(m.get("files"), list):
         if plain(p) and p != main and name.startswith("mmproj") and name.endswith(".gguf"):
             mmproj = p
             break
-print(fmt, main, mmproj)
+draft = m.get("draft") if fmt == "gguf" else None
+if draft is not None and draft == main:
+    print("main names the draft model, not the model itself"); sys.exit(1)
+print(fmt, main, mmproj or "-", draft if draft is not None and plain(draft) else "-")
 ' "$dir/krull-model.json")" || { echo "$out"; return 1; }
-    local fmt main mmproj
-    read -r fmt main mmproj <<< "$out"
+    local fmt main mmproj draft
+    read -r fmt main mmproj draft <<< "$out"
     [ -f "$dir/$main" ] || { echo "its main file $main is missing"; return 1; }
-    if [ -n "$mmproj" ] && [ ! -f "$dir/$mmproj" ]; then
+    if [ "$mmproj" != - ] && [ ! -f "$dir/$mmproj" ]; then
         note "imported model $1: listed vision projector $mmproj is missing; starting without it"
-        mmproj=""
+        mmproj=-
     fi
-    echo "$fmt $main${mmproj:+ $mmproj}"
+    if [ "$draft" != - ] && [ ! -f "$dir/$draft" ]; then
+        note "imported model $1: listed draft model $draft is missing; starting without it"
+        draft=-
+    fi
+    echo "$fmt $main $mmproj $draft"
+}
+
+# --- Imported GGUF: the GPU through Vulkan, or the CPU ---
+
+# vulkan_gpu: finds the GPU llama.cpp's Vulkan build would use and sets
+# VK_MIB (memory the model may take on it) and VK_WHAT; VK_MIB stays 0 when
+# there is none. Wider than the Strata list above: any GPU whose kernel
+# driver has a render node. A graphics card counts its own memory less 1 GiB
+# for the desktop; a GPU that shares system RAM counts what its driver may
+# use less 1 GiB, and leaves 8 GiB for the rest of the stack and an eighth
+# of RAM for llama.cpp's prompt cache. A card wins over shared memory, as in llama.cpp.
+VK_MIB=0
+VK_WHAT=""
+vulkan_gpu() {
+    local dev vendor device class vram gtt pool room mib smi_out ram set_gib shared_mib=0 shared_what=""
+    [ "$(uname -s)" != "Darwin" ] || return 0
+    # The container needs /dev/dri itself. krull-home runs this script too and
+    # cannot see the host's, so there the render node in sysfs has to do.
+    if [ ! -e /.dockerenv ] || [ -n "${KRULL_DRI_DIR:-}" ]; then
+        ls "$DRI_DIR"/renderD* >/dev/null 2>&1 || { note "no $DRI_DIR render node, so no GPU for llama.cpp"; return 0; }
+    fi
+    ram=$(( $(ram_gib) * 1024 ))
+    set_gib="$(krull_env_get "$ENV_FILE" KRULL_GPU_MEM_GIB)"
+    case "$set_gib" in *[!0-9]*) note "KRULL_GPU_MEM_GIB=$set_gib is not a whole number; ignored"; set_gib="" ;; esac
+    for dev in "$SYSFS_ROOT"/bus/pci/devices/*; do
+        [ -r "$dev/vendor" ] && [ -r "$dev/device" ] && [ -r "$dev/class" ] || continue
+        vendor=$(cat "$dev/vendor" 2>/dev/null) || continue
+        device=$(cat "$dev/device" 2>/dev/null) || continue
+        class=$(cat "$dev/class" 2>/dev/null) || continue
+        case "$class" in 0x03*) ;; *) continue ;; esac
+        case "$vendor" in 0x1002|0x10de|0x8086) ;; *) continue ;; esac
+        if ! ls -d "$dev"/drm/renderD* >/dev/null 2>&1; then
+            note "GPU $vendor:$device has no render node (driver not loaded?); not used"
+            continue
+        fi
+        mib=0; pool=0; room=$ram
+        case "$vendor:$device" in
+            0x1002:*)
+                vram=0; gtt=0
+                [ -r "$dev/mem_info_vram_total" ] && vram=$(( $(cat "$dev/mem_info_vram_total") / 1048576 ))
+                [ -r "$dev/mem_info_gtt_total" ] && gtt=$(( $(cat "$dev/mem_info_gtt_total") / 1048576 ))
+                # amdgpu has mem_busy_percent on graphics cards only, not on APUs.
+                if [ -e "$dev/mem_busy_percent" ] || amd_rdna2_plus "$device"; then
+                    mib=$(( vram - 1024 ))
+                else
+                    # The carve-out is the GPU's and not in MemTotal; GTT is
+                    # the system RAM amdgpu lets the GPU use.
+                    pool=$(( vram + gtt )); room=$(( ram + vram ))
+                fi
+                ;;
+            0x10de:*)
+                # Vulkan in a container needs NVIDIA's container runtime, which
+                # docker-compose.gpu.yml asks for (start.sh makes the same test).
+                if ! smi_out=$("$NVIDIA_SMI" --query-gpu=compute_cap,memory.total --format=csv,noheader,nounits 2>/dev/null) || [ -z "$smi_out" ]; then
+                    note "NVIDIA GPU present but nvidia-smi cannot query it (driver not loaded?); not used"
+                    continue
+                elif ! docker info 2>/dev/null | grep -i nvidia >/dev/null; then
+                    note "NVIDIA GPU present but Docker has no NVIDIA container runtime (install nvidia-container-toolkit); not used"
+                    continue
+                fi
+                mib=$(( $(printf '%s\n' "$smi_out" | awk -F', *' '$2 + 0 > m { m = $2 + 0 } END { print int(m) }') - 1024 ))
+                ;;
+            0x8086:0x490[5-9]|0x8086:0x56*|0x8086:0xe2*)  # DG1, Arc A and B series
+                if [ -z "$set_gib" ]; then
+                    # llama.cpp would pick this card over any shared-memory GPU.
+                    note "Intel Arc $device: its driver does not report the memory size; set KRULL_GPU_MEM_GIB in .env to use it"
+                    VK_MIB=0; VK_WHAT=""
+                    return 0
+                fi
+                mib=1
+                ;;
+            0x8086:*)
+                pool=$(( ram * 3 / 4 ))  # the share Mesa's Intel driver offers
+                ;;
+        esac
+        if [ -n "$set_gib" ]; then
+            mib=$(( set_gib * 1024 - 1024 )); pool=0
+        fi
+        if [ "$pool" -gt 0 ]; then
+            mib=$(( room - 8192 - ram / 8 ))
+            [ "$mib" -le $(( pool - 1024 )) ] || mib=$(( pool - 1024 ))
+            [ "$mib" -le "$shared_mib" ] || { shared_mib=$mib; shared_what="GPU $vendor:$device, shared memory"; }
+        elif [ "$mib" -gt "$VK_MIB" ]; then
+            VK_MIB=$mib; VK_WHAT="GPU $vendor:$device"
+        fi
+    done
+    [ "$VK_MIB" -gt 0 ] || { VK_MIB=$shared_mib; VK_WHAT="$shared_what"; }
+}
+
+# gguf_plan <gpu_mib> <ram_gib> <dir> <main> <mmproj|-> <draft|->: reads the
+# GGUF headers and prints "<gpu_context> <cpu_context> <need_mib> <draft_type>".
+# gpu_context is the longest context (the model's own limit, else in steps of
+# 8K, from 1M down to 32K) whose weights, cache and working memory fit
+# gpu_mib, or 0 when none does; need_mib is what that context (or 32K) takes.
+# cpu_context is the same for system RAM, 64K at most as on the shipped GGUF.
+# draft_type is llama.cpp's --spec-type for the draft, - without one, or the
+# reason it is left out: unreadable, or nofit (the model fits only without it).
+# Cache per token, from llama.cpp's llama-kv-cache.cpp: fp16 keys and values
+# of each full-attention layer; sliding-window layers keep only their window,
+# recurrent layers nothing that grows. A layer of unknown kind counts in full.
+# Working memory is fitted to one published run (a 30B with draft and vision
+# at 128K on a Strix Halo, 24.4 GiB) and not measured here. Fails with the
+# reason when the file cannot be read, and with status 3 when it is a draft.
+gguf_plan() {
+    command -v python3 >/dev/null 2>&1 || { echo "python3 is needed to read the GGUF"; return 1; }
+    python3 -I -c '
+import os, re, struct, sys
+gpu, ram = int(sys.argv[1]), int(sys.argv[2])
+main, mmproj, draft = (n if n == "-" else os.path.join(sys.argv[3], n) for n in sys.argv[4:7])
+MIB, UB = 2**20, 1024
+SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+
+def header(path):
+    with open(path, "rb") as f:
+        def take(n):
+            b = f.read(n) if n < 2**28 else b""
+            if len(b) != n: raise ValueError("cut short")
+            return b
+        def num(c): return struct.unpack("<" + c, take(struct.calcsize(c)))[0]
+        def text(): return take(num("Q")).decode("utf-8", "replace")
+        def value(t):
+            if t == 8: return text()
+            if t != 9: return num(SCALAR[t])
+            t, n = num("I"), num("Q")
+            if t in SCALAR:
+                c = SCALAR[t]
+                return struct.unpack("<%d%s" % (n, c), take(n * struct.calcsize(c)))
+            return [value(t) for _ in range(n)]
+        if take(4) != b"GGUF" or num("I") not in (2, 3): raise ValueError("not a GGUF v2 or v3 file")
+        num("Q")
+        kv = {}
+        for _ in range(num("Q")):
+            k = text()
+            kv[k] = value(num("I"))
+        return kv
+
+def cache(kv):
+    """(bytes per token of context, bytes whatever the context)"""
+    a = kv["general.architecture"]
+    g = lambda k, d=None: kv.get(a + "." + k, d)
+    layers = g("block_count")
+    if not 0 < layers <= 4096: raise ValueError("block_count is %d" % layers)
+    per = lambda v: list(v) if isinstance(v, (tuple, list)) else [v] * layers
+    heads = per(g("attention.head_count", 0))
+    kvh = per(g("attention.head_count_kv", heads))
+    head = g("embedding_length", 0) // (max(heads) or 1)
+    size = lambda s: g("attention.key_length" + s, g("attention.key_length", head)) + \
+        g("attention.value_length" + s, g("attention.value_length", head))
+    window, pat = g("attention.sliding_window", 0), g("attention.sliding_window_pattern")
+    recur, every = g("attention.recurrent_layers"), g("full_attention_interval", 1) or 1
+    grow = fixed = 0
+    for i in range(layers):
+        if recur[i] if recur else (i + 1) % every: continue
+        slides = window and pat is not None and \
+            (pat[i] if isinstance(pat, (tuple, list)) else pat == 0 or i % pat < pat - 1)
+        if slides: fixed += 2 * kvh[i] * size("_swa") * (window + UB + 256)
+        else: grow += 2 * kvh[i] * size("")
+    return grow, fixed
+
+def weights(path):
+    m = re.fullmatch(r"(.+)-\d{5}-of-(\d{5})\.gguf", path, re.I)
+    parts = ["%s-%05d-of-%s.gguf" % (m[1], i, m[2]) for i in range(1, int(m[2]) + 1)] if m else [path]
+    return sum(os.path.getsize(p) for p in parts)
+
+DRAFTS = {"dflash": "draft-dflash", "eagle3": "draft-eagle3"}
+try:
+    kv = header(main)
+    arch = kv["general.architecture"]
+    if arch in DRAFTS:
+        print("it is a draft model (%s), not a model that runs on its own" % arch); sys.exit(3)
+    limit = int(kv[arch + ".context_length"])
+    if limit < 1: raise ValueError("context_length is %d" % limit)
+    w, (grow, fixed) = weights(main), cache(kv)
+except (OSError, ValueError, KeyError, TypeError, IndexError, ArithmeticError, struct.error, MemoryError) as e:
+    print("its GGUF metadata cannot be read (%s)" % str(e).replace("\n", " ")[:120]); sys.exit(1)
+if mmproj != "-":
+    w_gpu = w + os.path.getsize(mmproj) + 1024 * MIB
+else:
+    w_gpu = w
+kind, extra = "-", (0, 0, 0)
+if draft != "-":
+    try:
+        d = header(draft)
+        a = d["general.architecture"]
+        dgrow, dfixed = cache(d)
+        extra = (os.path.getsize(draft) + 1024 * MIB, dgrow, dfixed)
+        kind = DRAFTS.get(a) or ("draft-mtp" if d.get(a + ".nextn_predict_layers") else "draft-simple")
+    except (OSError, ValueError, KeyError, TypeError, IndexError, ArithmeticError, struct.error, MemoryError):
+        kind = "unreadable"
+def need(ctx):
+    return int((w_gpu + extra[0]) * 1.05 + (ctx * (grow + extra[1]) + fixed + extra[2]) * 1.1 + 1024 * MIB + ctx * 4 * UB)
+def longest(top, fits):
+    top = min(limit, top)
+    floor = min(top, 32768)
+    for c in [top] + list(range(top // 8192 * 8192, floor - 1, -8192)):
+        if fits(c): return c
+    return 0
+g = longest(1 << 20, lambda c: need(c) <= gpu * MIB)
+if not g and kind.startswith("draft-"):
+    with_draft, extra = extra, (0, 0, 0)
+    g = longest(1 << 20, lambda c: need(c) <= gpu * MIB)
+    if g: kind = "nofit"
+    else: extra = with_draft
+c = longest(65536, lambda c: (c * grow + fixed) * 1.1 <= (ram - 8) * 2**30) or min(limit, 32768)
+print(g, c, need(g or min(limit, 32768)) // MIB, kind)
+' "$@" 2>/dev/null
 }
 
 ACTIVE_MODEL="$(krull_env_get "$ENV_FILE" KRULL_ACTIVE_MODEL)"
 if [ -n "$ACTIVE_MODEL" ]; then
     if MANIFEST="$(read_manifest "$ACTIVE_MODEL")"; then
-        read -r FORMAT MAIN MMPROJ <<< "$MANIFEST"
+        read -r FORMAT MAIN MMPROJ DRAFT <<< "$MANIFEST"
+        PLAN=""; PLAN_STATUS=0
         if [ "$FORMAT" = gguf ]; then
-            # llama.cpp loads it on the CPU, as the shipped GGUF; Strata serves
-            # only its own packs. KRULL_MODEL_VARIANT keeps naming the shipped
-            # GGUF, which ./krull install-model and the Settings page read.
+            FORCE_CPU="$(krull_env_get "$ENV_FILE" KRULL_GGUF_CPU)"
+            [ "$FORCE_CPU" = 1 ] || vulkan_gpu
+            PLAN="$(gguf_plan "$VK_MIB" "$(ram_gib)" "$MODELS_DIR/$ACTIVE_MODEL" "$MAIN" "$MMPROJ" "$DRAFT")" || PLAN_STATUS=$?
+        fi
+        if [ "$PLAN_STATUS" -eq 3 ]; then
+            note "KRULL_ACTIVE_MODEL=$ACTIVE_MODEL ignored: $MAIN: $PLAN; using the engine picked above"
+        elif [ "$FORMAT" = gguf ]; then
+            # llama.cpp loads it, on the GPU when it fits and else on the CPU,
+            # as the shipped GGUF; Strata serves only its own packs.
+            # KRULL_MODEL_VARIANT keeps naming the shipped GGUF, which
+            # ./krull install-model and the Settings page read.
             BACKEND=llamacpp; VARIANT="$KRULL_GGUF_VARIANT"; CONTEXT=65536
             MODEL_FILE="$ACTIVE_MODEL/$MAIN"
             HALOGEN_DIR=""
-            [ -n "$MMPROJ" ] && MMPROJ_FILE="$ACTIVE_MODEL/$MMPROJ"
-            note "imported GGUF model $ACTIVE_MODEL ($MAIN${MMPROJ:+, vision $MMPROJ}) on llama.cpp"
+            [ "$MMPROJ" = - ] || MMPROJ_FILE="$ACTIVE_MODEL/$MMPROJ"
+            if [ "$(uname -s)" = "Darwin" ]; then
+                :  # Docker on macOS has no GPU: the CPU at 64K
+            elif [ "$PLAN_STATUS" -ne 0 ]; then
+                note "imported model $ACTIVE_MODEL: ${PLAN:-its GGUF metadata cannot be read}; using the CPU at context $CONTEXT"
+            else
+                read -r GPU_CONTEXT CONTEXT NEED_MIB DRAFT_KIND <<< "$PLAN"
+                if [ "$FORCE_CPU" = 1 ]; then
+                    note "KRULL_GGUF_CPU=1: the imported GGUF runs on the CPU"
+                elif [ "$GPU_CONTEXT" -gt 0 ]; then
+                    BACKEND=vulkan; CONTEXT="$GPU_CONTEXT"
+                    case "$DRAFT_KIND" in
+                        draft-*) DRAFT_FILE="$ACTIVE_MODEL/$DRAFT"; DRAFT_TYPE="$DRAFT_KIND" ;;
+                        nofit) note "the model fits the GPU only without its draft model $DRAFT; starting without it" ;;
+                        unreadable) note "draft model $DRAFT cannot be read; starting without it" ;;
+                    esac
+                    note "$VK_WHAT: about $NEED_MIB of $VK_MIB MiB at context $CONTEXT"
+                elif [ "$VK_MIB" -gt 0 ]; then
+                    note "$VK_WHAT: the model needs about $NEED_MIB MiB and $VK_MIB MiB is there; using the CPU"
+                fi
+            fi
+            if [ "$BACKEND" != vulkan ] && [ "$DRAFT" != - ]; then
+                note "draft model $DRAFT is used on the GPU only"
+            fi
+            note "imported GGUF model $ACTIVE_MODEL ($MAIN$([ "$MMPROJ" = - ] || echo ", vision $MMPROJ")${DRAFT_FILE:+, draft $DRAFT}) on llama.cpp"
         elif has_gfx1151; then
             # 128K, as Strata's ultra pack on the same box. Halogen's KV pool
             # (HALOGEN_KV_SLOTS x context) must hold it: checked on the Z13.
@@ -357,6 +614,13 @@ elif [ "$BACKEND" = strata ]; then
     note "Strata on $BEST_WHAT (${BEST_GIB} GiB ${BEST_KIND} memory)"
     UPSTREAM_URL="http://host.docker.internal:${STRATA_PORT}/v1"
     TIMEOUT=""      # unset: the proxy keeps its own 180/300 s defaults
+elif [ "$BACKEND" = vulkan ]; then
+    note "llama.cpp llama-server on the GPU (Vulkan)"
+    UPSTREAM_URL="http://krull-llm-vulkan:8090/v1"
+    # As on the CPU, and llama-server's own limit: a long prompt can take many
+    # minutes to read (published: 111K tokens in 7 min on a Strix Halo), past
+    # the proxy's 300 s, and a reply that is not streamed is silent meanwhile.
+    TIMEOUT=3600
 else
     note "llama.cpp llama-server on the CPU"
     UPSTREAM_URL="http://krull-llm:8090/v1"
@@ -379,16 +643,24 @@ if [ -n "$MODEL_FILE" ]; then echo "KRULL_MODEL_FILE=$MODEL_FILE"; fi
 if [ -n "$HALOGEN_DIR" ]; then echo "KRULL_HALOGEN_DIR=$HALOGEN_DIR"; fi
 # KRULL_MMPROJ_FILE: an imported GGUF's vision projector (llama.cpp --mmproj).
 if [ -n "$MMPROJ_FILE" ]; then echo "KRULL_MMPROJ_FILE=$MMPROJ_FILE"; fi
+# KRULL_DRAFT_FILE / KRULL_DRAFT_TYPE: an imported GGUF's draft model and its
+# kind (llama.cpp --model-draft and --spec-type), on the GPU only.
+if [ -n "$DRAFT_FILE" ]; then echo "KRULL_DRAFT_FILE=$DRAFT_FILE"; echo "KRULL_DRAFT_TYPE=$DRAFT_TYPE"; fi
+# KRULL_LLM_HOST: the container llm-relay forwards to (krull-llm without it).
+LLM_HOST=""
+if [ "$BACKEND" = vulkan ]; then LLM_HOST=krull-llm-vulkan; echo "KRULL_LLM_HOST=$LLM_HOST"; fi
 
 # COMPOSE_PROFILES: `cpu` starts the krull-llm container (llamacpp only),
-# `halogen` the krull-halogen container (halogen only).
+# `vulkan` krull-llm-vulkan (vulkan only), `halogen` the krull-halogen
+# container (halogen only).
 # Any other profile already in the list (e.g. legacy-ollama) is kept.
 PROFILES=""
 IFS=',' read -r -a existing <<< "$(krull_env_get "$ENV_FILE" COMPOSE_PROFILES)"
 for p in ${existing[@]+"${existing[@]}"}; do  # bash 3.2-safe empty array
-    [ -n "$p" ] && [ "$p" != cpu ] && [ "$p" != halogen ] && PROFILES="${PROFILES:+$PROFILES,}$p"
+    [ -n "$p" ] && [ "$p" != cpu ] && [ "$p" != vulkan ] && [ "$p" != halogen ] && PROFILES="${PROFILES:+$PROFILES,}$p"
 done
 [ "$BACKEND" = llamacpp ] && PROFILES="${PROFILES:+$PROFILES,}cpu"
+[ "$BACKEND" = vulkan ] && PROFILES="${PROFILES:+$PROFILES,}vulkan"
 [ "$BACKEND" = halogen ] && PROFILES="${PROFILES:+$PROFILES,}halogen"
 echo "COMPOSE_PROFILES=$PROFILES"
 
@@ -418,6 +690,18 @@ if [ "$WRITE" -eq 1 ]; then
         krull_env_set "$ENV_FILE" KRULL_MMPROJ_FILE "$MMPROJ_FILE"
     else
         krull_env_unset "$ENV_FILE" KRULL_MMPROJ_FILE
+    fi
+    if [ -n "$DRAFT_FILE" ]; then
+        krull_env_set "$ENV_FILE" KRULL_DRAFT_FILE "$DRAFT_FILE"
+        krull_env_set "$ENV_FILE" KRULL_DRAFT_TYPE "$DRAFT_TYPE"
+    else
+        krull_env_unset "$ENV_FILE" KRULL_DRAFT_FILE
+        krull_env_unset "$ENV_FILE" KRULL_DRAFT_TYPE
+    fi
+    if [ -n "$LLM_HOST" ]; then
+        krull_env_set "$ENV_FILE" KRULL_LLM_HOST "$LLM_HOST"
+    else
+        krull_env_unset "$ENV_FILE" KRULL_LLM_HOST
     fi
     if [ -n "$HALOGEN_DIR" ]; then
         krull_env_set "$ENV_FILE" KRULL_HALOGEN_DIR "$HALOGEN_DIR"

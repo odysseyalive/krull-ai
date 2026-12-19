@@ -1,4 +1,5 @@
 import { fetchHardware, type Hardware } from "../lib/api";
+import { toast } from "./Toast";
 
 /**
  * Compact hardware indicator that lives in the top nav beside the
@@ -15,8 +16,9 @@ import { fetchHardware, type Hardware } from "../lib/api";
  * memory drops below 30% / 15% of total.
  *
  * GPU or CPU comes from the engine the hardware check picked (.env
- * KRULL_BACKEND): Strata means GPU, llama.cpp means CPU. The gauge is
- * always system RAM. The pill polls /api/system/hardware on mount and
+ * KRULL_BACKEND): strata, halogen and vulkan mean GPU, llamacpp CPU. A
+ * vulkan engine that fell back to the CPU says so, once as a toast too. The
+ * gauge is always system RAM. The pill polls /api/system/hardware on mount and
  * then every 15 s so the gauge stays roughly current as the engine
  * loads the model. The server-side detector caches for 10 s so this is
  * cheap.
@@ -105,8 +107,11 @@ export function HardwarePill(): HTMLElement {
 
   el.append(gaugeSlot, label, detail);
 
+  // The last CPU-fallback warning shown, so a poll doesn't repeat it.
+  let warned: string | undefined;
+
   function paint(hw: Hardware) {
-    el.classList.remove("hardware-pill--gpu", "hardware-pill--cpu", "hardware-pill--err");
+    el.classList.remove("hardware-pill--gpu", "hardware-pill--cpu", "hardware-pill--err", "hardware-pill--warn");
     const total = hw.ram.totalBytes;
     const avail = hw.ram.availableBytes;
     const ramLine = `${formatGb(avail)} GB available of ${formatGb(total)} GB RAM`;
@@ -125,6 +130,16 @@ export function HardwarePill(): HTMLElement {
       el.classList.add("hardware-pill--gpu");
       el.title = `GPU inference with Halogen on AMD Strix Halo — ${ramLine}`;
       label.textContent = "GPU";
+      return;
+    }
+    if (hw.engine.gpu === "vulkan") {
+      // An imported GGUF on llama.cpp's Vulkan build, which falls back to the CPU without an error.
+      const warning = hw.engine.warning;
+      el.classList.add(warning ? "hardware-pill--warn" : "hardware-pill--gpu");
+      el.title = `${warning ?? "GPU inference with llama.cpp (Vulkan)"} — ${ramLine}`;
+      label.textContent = warning ? "GPU not in use" : "GPU";
+      if (warning && warning !== warned) toast(warning, "error", 12_000);
+      warned = warning;
       return;
     }
     el.classList.add("hardware-pill--cpu");

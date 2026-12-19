@@ -6,9 +6,10 @@
 #     bash tools/test_detect_backend.sh
 #
 # Each case builds a fake sysfs (KRULL_SYSFS_ROOT), /proc/meminfo
-# (KRULL_MEMINFO), nvidia-smi (KRULL_NVIDIA_SMI), .env (KRULL_ENV_FILE) and
-# data/models (KRULL_MODELS_DIR) in a temp folder. Apple silicon is faked
-# with uname and sysctl stubs first on PATH. Exits non-zero on the first
+# (KRULL_MEMINFO), nvidia-smi (KRULL_NVIDIA_SMI), .env (KRULL_ENV_FILE),
+# data/models (KRULL_MODELS_DIR) and /dev/dri (KRULL_DRI_DIR) in a temp
+# folder. Apple silicon is faked with uname and sysctl stubs first on PATH,
+# Docker's NVIDIA runtime with a docker stub there. Exits non-zero on the first
 # failed check.
 set -euo pipefail
 
@@ -31,11 +32,11 @@ new_case() {
     CASE="$1"
     M="$TMP/$PASS"
     rm -rf "$M"
-    mkdir -p "$M/sys/bus/pci/devices" "$M/models" "$M/bin"
+    mkdir -p "$M/sys/bus/pci/devices" "$M/models" "$M/bin" "$M/dri"
     : > "$M/env"
     meminfo 16
     export KRULL_SYSFS_ROOT="$M/sys" KRULL_MEMINFO="$M/meminfo" KRULL_ENV_FILE="$M/env" \
-        KRULL_MODELS_DIR="$M/models" KRULL_NVIDIA_SMI="$M/bin/no-nvidia-smi"
+        KRULL_MODELS_DIR="$M/models" KRULL_NVIDIA_SMI="$M/bin/no-nvidia-smi" KRULL_DRI_DIR="$M/dri"
     PATH_PREFIX=""
 }
 meminfo() { echo "MemTotal:       $(( $1 * 1048576 )) kB" > "$M/meminfo"; }
@@ -149,6 +150,199 @@ strix 31 96 kfd; import_model mygguf gguf model.gguf; detect
 has KRULL_BACKEND=llamacpp; has KRULL_MODEL_FILE=mygguf/model.gguf; lacks KRULL_HALOGEN_DIR
 has COMPOSE_PROFILES=cpu; ok
 
+# --- Imported GGUF: the GPU through Vulkan when it fits, else the CPU ---
+# render <slot>: the device's DRM render node, in sysfs and in /dev/dri.
+render() { mkdir -p "$M/sys/bus/pci/devices/$1/drm/renderD128"; : > "$M/dri/renderD128"; }
+# apu <slot> <gtt_gib>: the system RAM amdgpu lets an APU's GPU use.
+apu() { echo $(( $2 * 1073741824 )) > "$M/sys/bus/pci/devices/$1/mem_info_gtt_total"; }
+docker_stub() {  # docker_stub <runtimes>
+    printf '#!/bin/sh\necho "Runtimes: %s"\n' "$1" > "$M/bin/docker"; chmod +x "$M/bin/docker"; PATH_PREFIX="$M/bin:"
+}
+# gguf <name> <file> <size_gib> <arch> [key=json ...]: a sparse GGUF of that
+# size with real metadata. Keys without a dot-less prefix go under <arch>.
+gguf() {
+    mkdir -p "$M/models/$1"
+    python3 -I - "$M/models/$1/$2" "${@:3}" <<'PYEOF'
+import json, struct, sys
+path, gib, arch, *pairs = sys.argv[1:]
+text = lambda s: struct.pack("<Q", len(s.encode())) + s.encode()
+def value(v):
+    if isinstance(v, bool): return 7, struct.pack("<?", v)
+    if isinstance(v, int): return 4, struct.pack("<I", v)
+    if isinstance(v, str): return 8, text(v)
+    kind = value(v[0])[0]
+    return 9, struct.pack("<IQ", kind, len(v)) + b"".join(value(x)[1] for x in v)
+kv = {"general.architecture": arch, "tokenizer.ggml.tokens": ["<s>", "a", "b"]}
+kv.update((arch + "." + k, json.loads(v)) for k, v in (p.split("=", 1) for p in pairs))
+with open(path, "wb") as f:
+    f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, len(kv)))
+    for k, v in kv.items():
+        kind, raw = value(v)
+        f.write(text(k) + struct.pack("<I", kind) + raw)
+    f.truncate(max(f.tell(), int(float(gib) * 2**30)))
+PYEOF
+}
+# An 8B llama at 4 bits: 4.6 GiB, 128 KiB of cache per token, 128K at most.
+llama8b() {
+    import_model "$1" gguf model.gguf
+    gguf "$1" model.gguf 4.6 llama context_length="${2:-131072}" block_count=32 embedding_length=4096 \
+        attention.head_count=32 attention.head_count_kv=8
+}
+# A 30B at 1M: 13 of 52 layers with full attention, the rest a sliding window.
+# Its cache is 13 GiB at 1M (2 heads of 128, fp16).
+big30b() {
+    import_model "$1" gguf model.gguf
+    gguf "$1" model.gguf 14.6 muse-glimmer context_length=1048576 block_count=52 embedding_length=6144 \
+        attention.head_count=24 attention.head_count_kv=2 attention.key_length=128 attention.value_length=128 \
+        attention.sliding_window=2048 attention.sliding_window_pattern=4
+}
+# add_file <name> <key> <file>: names a file in the manifest (draft, or mmproj through files).
+add_file() {
+    python3 -I -c '
+import json, sys
+p, key, f = sys.argv[1:]
+m = json.load(open(p))
+if key == "draft": m["draft"] = f
+m["files"].append({"path": f, "bytes": 1})
+json.dump(m, open(p, "w"))' "$M/models/$1/krull-model.json" "$2" "$3"
+}
+on_vulkan() {
+    has KRULL_BACKEND=vulkan; has COMPOSE_PROFILES=vulkan; has UPSTREAM_URL=http://krull-llm-vulkan:8090/v1
+    has UPSTREAM_TIMEOUT_SECONDS=3600; has KRULL_LLM_HOST=krull-llm-vulkan; has "KRULL_MODEL_FILE=$1/model.gguf"
+}
+on_cpu() {
+    has KRULL_BACKEND=llamacpp; has COMPOSE_PROFILES=cpu; has UPSTREAM_URL=http://krull-llm:8090/v1
+    has UPSTREAM_TIMEOUT_SECONDS=3600; lacks KRULL_LLM_HOST; lacks KRULL_DRAFT; has "KRULL_MODEL_FILE=$1/model.gguf"
+}
+says() { printf '%s\n' "$OUT" | grep -qF -- "$1" || fail "expected a note with: $1"; }
+
+new_case "GGUF on an AMD RX 7900 XTX 24 GiB -> vulkan, longer than 64K but short of the model's 128K"
+pci 0000:03:00.0 0x1002 0x744c $(( 24 * 1073741824 )); render 0000:03:00.0; llama8b m; detect
+on_vulkan m; has KRULL_CONTEXT=122880; ok
+
+new_case "GGUF on an AMD RX 6700 XT 12 GiB -> vulkan at a shorter context"
+pci 0000:03:00.0 0x1002 0x73df $(( 12 * 1073741824 )); render 0000:03:00.0; llama8b m; detect
+on_vulkan m; has KRULL_CONTEXT=32768; ok
+
+new_case "GGUF on an AMD RX 6400 4 GiB -> too little memory, CPU with a context its 16 GiB of RAM holds"
+pci 0000:03:00.0 0x1002 0x743f $(( 4 * 1073741824 )); render 0000:03:00.0; llama8b m; detect
+on_cpu m; has KRULL_CONTEXT=57344; says "using the CPU"; ok
+
+new_case "GGUF on an older AMD card (mem_busy_percent) -> its own memory counts, not system RAM"
+meminfo 128; pci 0000:03:00.0 0x1002 0x67df $(( 8 * 1073741824 )); render 0000:03:00.0; apu 0000:03:00.0 64
+echo 0 > "$M/sys/bus/pci/devices/0000:03:00.0/mem_busy_percent"; llama8b m; detect
+on_cpu m; ok
+
+new_case "GGUF on an AMD laptop APU with 64 GB -> vulkan, within what amdgpu may use"
+meminfo 62; pci 0000:c1:00.0 0x1002 0x15bf 536870912; render 0000:c1:00.0; apu 0000:c1:00.0 31; llama8b m; detect
+on_vulkan m; has KRULL_CONTEXT=131072; ok
+
+new_case "GGUF on a 16 GB AMD APU -> the stack needs the memory, CPU"
+meminfo 15; pci 0000:c1:00.0 0x1002 0x15bf 536870912; render 0000:c1:00.0; apu 0000:c1:00.0 7; llama8b m; detect
+on_cpu m; ok
+
+new_case "GGUF on NVIDIA 24 GiB with the container runtime -> vulkan"
+nvidia 8.9 24564; render 0000:01:00.0; docker_stub "io.containerd.runc.v2 nvidia runc"; llama8b m; detect
+on_vulkan m; has KRULL_CONTEXT=122880; ok
+
+new_case "GGUF on a Titan Xp 12 GiB with the container runtime -> vulkan (older than Strata takes)"
+nvidia 6.1 12288; render 0000:01:00.0; docker_stub "nvidia runc"; llama8b m; detect
+on_vulkan m; has KRULL_CONTEXT=32768; ok
+
+new_case "GGUF on NVIDIA without the container runtime -> CPU, with a note"
+nvidia 8.9 24564; render 0000:01:00.0; docker_stub "runc"; llama8b m; detect
+on_cpu m; says "no NVIDIA container runtime"; ok
+
+new_case "GGUF on NVIDIA with no /dev/dri -> CPU, with a note"
+nvidia 8.9 24564; docker_stub "nvidia runc"; llama8b m; detect
+on_cpu m; says "render node"; ok
+
+new_case "GGUF on Intel integrated graphics with 32 GB -> vulkan"
+meminfo 31; pci 0000:00:02.0 0x8086 0x46a6; render 0000:00:02.0; llama8b m; detect
+on_vulkan m; has KRULL_CONTEXT=90112; ok
+
+new_case "GGUF on an Intel Arc B580 -> CPU until KRULL_GPU_MEM_GIB says how much it has"
+meminfo 64; pci 0000:00:02.0 0x8086 0x46a6; render 0000:00:02.0
+pci 0000:03:00.0 0x8086 0xe20b; render 0000:03:00.0; llama8b m; detect
+on_cpu m; says "set KRULL_GPU_MEM_GIB"
+echo KRULL_GPU_MEM_GIB=12 >> "$M/env"; detect
+on_vulkan m; has KRULL_CONTEXT=32768; ok
+
+new_case "GGUF with no GPU -> CPU; the context follows a short model, not 64K"
+llama8b m 8192; detect
+on_cpu m; has KRULL_CONTEXT=8192; ok
+
+new_case "30B at 1M on a 128 GB Strix Halo (KFD) -> vulkan at 1M, not Halogen"
+strix 121 4 kfd; render 0000:c5:00.0; apu 0000:c5:00.0 113; big30b m; detect
+on_vulkan m; has KRULL_CONTEXT=1048576; lacks KRULL_HALOGEN_DIR; ok
+
+new_case "30B on a 64 GB Strix Halo -> vulkan at a shorter context"
+strix 60 4 kfd; render 0000:c5:00.0; apu 0000:c5:00.0 30; big30b m; detect
+on_vulkan m; has KRULL_CONTEXT=942080; ok
+
+new_case "30B on a 24 GiB card -> vulkan, the model and cache sized together"
+pci 0000:03:00.0 0x1002 0x744c $(( 24 * 1073741824 )); render 0000:03:00.0; big30b m; detect
+on_vulkan m; has KRULL_CONTEXT=368640; ok
+
+new_case "Split GGUF -> every part counts, not only the first"
+pci 0000:03:00.0 0x1002 0x744c $(( 24 * 1073741824 )); render 0000:03:00.0
+import_model m gguf w-00001-of-00002.gguf
+gguf m w-00001-of-00002.gguf 4 llama context_length=131072 block_count=32 embedding_length=4096 attention.head_count=32 attention.head_count_kv=8
+truncate -s 30G "$M/models/m/w-00002-of-00002.gguf"; detect
+has KRULL_BACKEND=llamacpp; says "using the CPU"; ok
+
+new_case "KRULL_GGUF_CPU=1 -> CPU on a machine where the model fits the GPU"
+pci 0000:03:00.0 0x1002 0x744c $(( 24 * 1073741824 )); render 0000:03:00.0; llama8b m; echo KRULL_GGUF_CPU=1 >> "$M/env"; detect
+on_cpu m; says "KRULL_GGUF_CPU=1"; ok
+
+new_case "Draft model and vision file beside the model -> all three on the GPU"
+strix 121 4 kfd; render 0000:c5:00.0; apu 0000:c5:00.0 113; big30b m
+gguf m d.gguf 1.8 dflash context_length=1048576 block_count=4 embedding_length=6144 attention.head_count=24 attention.head_count_kv=2
+gguf m mmproj.gguf 1.6 clip; add_file m draft d.gguf; add_file m files mmproj.gguf; detect
+on_vulkan m; has KRULL_CONTEXT=1048576; has KRULL_DRAFT_FILE=m/d.gguf; has KRULL_DRAFT_TYPE=draft-dflash; has KRULL_MMPROJ_FILE=m/mmproj.gguf; ok
+
+new_case "Draft kinds: EAGLE-3 and a plain small model; on the CPU no draft"
+pci 0000:03:00.0 0x1002 0x744c $(( 24 * 1073741824 )); render 0000:03:00.0; llama8b m
+gguf m d.gguf 0.2 eagle3 context_length=131072 block_count=1 embedding_length=4096 attention.head_count=32 attention.head_count_kv=8
+add_file m draft d.gguf; detect
+on_vulkan m; has KRULL_DRAFT_TYPE=draft-eagle3
+gguf m d.gguf 0.5 llama context_length=131072 block_count=4 embedding_length=512 attention.head_count=8 attention.head_count_kv=2; detect
+on_vulkan m; has KRULL_DRAFT_TYPE=draft-simple
+echo KRULL_GGUF_CPU=1 >> "$M/env"; detect
+on_cpu m; says "used on the GPU only"; ok
+
+new_case "Draft model that does not fit beside the model -> the GPU without it"
+pci 0000:03:00.0 0x1002 0x73df $(( 12 * 1073741824 )); render 0000:03:00.0; llama8b m
+gguf m d.gguf 1.5 dflash context_length=131072 block_count=4 embedding_length=4096 attention.head_count=32 attention.head_count_kv=8
+add_file m draft d.gguf; detect
+on_vulkan m; lacks KRULL_DRAFT; says "only without its draft"; ok
+
+new_case "Manifest naming the draft as main -> refused, the normal pick"
+import_model m gguf d.gguf; gguf m d.gguf 1 dflash context_length=4096; add_file m draft d.gguf; detect
+lacks KRULL_MODEL_FILE; says "main names the draft model"; ok
+
+new_case "Main file that is a draft by its metadata -> refused, the normal pick"
+pci 0000:03:00.0 0x1002 0x744c $(( 24 * 1073741824 )); render 0000:03:00.0; meminfo 64
+import_model m gguf model.gguf; gguf m model.gguf 1 dflash context_length=4096 block_count=4; detect
+has KRULL_BACKEND=strata; lacks KRULL_MODEL_FILE; says "it is a draft model"; ok
+
+new_case "GGUF whose metadata cannot be read -> CPU at 64K, as before"
+pci 0000:03:00.0 0x1002 0x744c $(( 24 * 1073741824 )); render 0000:03:00.0; import_model m gguf model.gguf
+head -c 4096 /dev/urandom > "$M/models/m/model.gguf"; detect
+on_cpu m; has KRULL_CONTEXT=65536; says "metadata cannot be read"; ok
+
+new_case "GGUF on Apple silicon -> CPU at 64K, as before"
+apple 64; llama8b m; detect
+on_cpu m; has KRULL_CONTEXT=65536; ok
+
+new_case "--write: vulkan keys set, then removed when the CPU is forced"
+strix 121 4 kfd; render 0000:c5:00.0; apu 0000:c5:00.0 113; big30b m; echo "COMPOSE_PROFILES=legacy-ollama,halogen" >> "$M/env"
+gguf m d.gguf 1.8 dflash context_length=1048576 block_count=4 embedding_length=6144 attention.head_count=24 attention.head_count_kv=2
+add_file m draft d.gguf; detect --write; OUT="$(cat "$M/env")"
+has KRULL_BACKEND=vulkan; has KRULL_DRAFT_FILE=m/d.gguf; has KRULL_LLM_HOST=krull-llm-vulkan; has COMPOSE_PROFILES=legacy-ollama,vulkan
+echo KRULL_GGUF_CPU=1 >> "$M/env"; detect --write; OUT="$(cat "$M/env")"
+has KRULL_BACKEND=llamacpp; lacks KRULL_DRAFT; lacks KRULL_LLM_HOST; has COMPOSE_PROFILES=legacy-ollama,cpu; ok
+
 new_case "Imported HGN on a 128 GB Strix Halo -> halogen with the import, not the shipped pack"
 strix 31 96 kfd; import_model myhgn hgn main.hgn; detect
 has KRULL_BACKEND=halogen; has KRULL_MODEL_FILE=myhgn/main.hgn; has KRULL_HALOGEN_DIR=myhgn; ok
@@ -201,6 +395,33 @@ rm -rf "$M/sys/bus/pci/devices/"* "$M/sys/class"; meminfo 16; detect --write
 OUT="$(cat "$M/env")"
 has KRULL_BACKEND=llamacpp; lacks KRULL_MODEL_FILE; lacks KRULL_HALOGEN_DIR
 has COMPOSE_PROFILES=legacy-ollama,cpu; ok
+
+# --- krull-backend.sh helpers, against a docker stub ---
+# engine_stub <log line ...>: krull-llm-vulkan started, with this log.
+engine_stub() {
+    printf '%s\n' "$@" > "$M/log"
+    cat > "$M/bin/docker" <<STUB
+#!/bin/sh
+case "\$1" in
+    logs) cat "$M/log" ;;
+    stop) echo "\$2" >> "$M/stopped" ;;
+    inspect) case "\$3" in *Running*) echo true ;; *) echo 2026-12-19T00:00:00Z ;; esac ;;
+esac
+STUB
+    chmod +x "$M/bin/docker"
+}
+warning() { OUT="$(PATH="$M/bin:$PATH"; krull_vulkan_warning)"; }
+
+new_case "Vulkan engine warning: no GPU, part on the CPU, all on the GPU, still loading"
+engine_stub "warning: no usable GPU found, --gpu-layers option will be ignored"; warning; says "found no usable GPU"
+engine_stub "load_tensors: offloaded 20/53 layers to GPU"; warning; says "part of the model"; says "offloaded 20/53 layers to GPU"
+engine_stub "load_tensors: offloaded 53/53 layers to GPU" "load_tensors: offloaded 5/5 layers to GPU"; warning
+[ -z "$OUT" ] || fail "expected no warning"
+engine_stub "main: loading model"; warning; [ -z "$OUT" ] || fail "expected no warning"; ok
+
+new_case "Switching engines stops the other engines only"
+engine_stub ""; OUT="$(PATH="$M/bin:$PATH"; krull_stop_other_engines vulkan; cat "$M/stopped")"
+has krull-llm; has krull-halogen; ! grep -qx krull-llm-vulkan "$M/stopped" || fail "stopped the engine in use"; ok
 
 # --- install-model.sh --dry-run ---
 # A Hugging Face tree listing of the pack at its revision, with each file's

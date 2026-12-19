@@ -24,6 +24,7 @@ const RESTARTABLE = new Set<string>([
   // llama.cpp llama-server: started after the model installer finishes
   // writing its GGUF shards, the way kiwix restarts after a ZIM lands.
   "krull-llm",
+  "krull-llm-vulkan",
 ]);
 
 export function isRestartable(container: string): boolean {
@@ -122,11 +123,11 @@ export async function recreateContainerWithEnv(
 
 /**
  * The inference engines. Switching to an imported model changes what they
- * load, which lives in the command (krull-llm's -m) or in the model mount
- * and HALOGEN_CHECKPOINT (krull-halogen), so the caller patches those.
+ * load, which lives in the command (-m of krull-llm and krull-llm-vulkan) or
+ * in the model mount and HALOGEN_CHECKPOINT (krull-halogen), so the caller patches those.
  */
-export type EngineContainer = "krull-llm" | "krull-halogen";
-const ENGINES = new Set<string>(["krull-llm", "krull-halogen"]);
+export type EngineContainer = "krull-llm" | "krull-llm-vulkan" | "krull-halogen";
+const ENGINES = new Set<string>(["krull-llm", "krull-llm-vulkan", "krull-halogen"]);
 
 export interface RecreatePatch {
   Env?: string[];
@@ -187,6 +188,34 @@ export async function engineContainerState(name: EngineContainer): Promise<Engin
     if ((err as { statusCode?: number }).statusCode === 404) return { state: "missing", health: null };
     return { state: "unknown", health: null };
   }
+}
+
+/**
+ * On the vulkan backend, why the model is not (all) on the GPU, or null:
+ * llama-server falls back to the CPU without an error (llama.cpp issue
+ * 33713). Reads what krull_vulkan_warning in scripts/lib/krull-backend.sh
+ * reads, from the first ten minutes after the container's last start, when
+ * the model loads.
+ */
+export async function vulkanWarning(): Promise<string | null> {
+  try {
+    const c = docker.getContainer("krull-llm-vulkan");
+    const info = await c.inspect();
+    if (!info.State.Running) return null;
+    const since = Math.floor(Date.parse(info.State.StartedAt) / 1000);
+    const log = (await c.logs({ stdout: true, stderr: true, since, until: since + 600 })).toString("latin1");
+    if (log.includes("no usable GPU found")) {
+      return "llama.cpp found no usable GPU, so the model is running on the CPU, which is much slower. Check the GPU driver, then run ./krull start.";
+    }
+    for (const m of log.matchAll(/offloaded (\d+)\/(\d+) layers to GPU/g)) {
+      if (Number(m[1]) < Number(m[2])) {
+        return `Part of the model is running on the CPU (${m[1]} of ${m[2]} layers on the GPU), because the GPU had too little free memory. Close other programs that use it, then turn the engine off and on.`;
+      }
+    }
+  } catch {
+    /* no container, or no Docker: nothing to warn about */
+  }
+  return null;
 }
 
 async function recreate(

@@ -5,7 +5,9 @@
  *
  * Accepted (see ACCEPTED_FORMATS, which the page shows as a table):
  *   GGUF            one *.gguf, or a complete split set *-0000k-of-0000N.gguf,
- *                   plus optional mmproj*.gguf: llama.cpp (krull-llm), any machine.
+ *                   plus optional mmproj*.gguf and one optional draft model
+ *                   (DRAFT_NAME): llama.cpp, any machine, on the GPU
+ *                   (krull-llm-vulkan) when it fits, else the CPU (krull-llm).
  *   Halogen HGN     one main *.hgn (not -ngram/-drafter*\/-vision) plus
  *                   tokenizer/; optional n-gram, drafter and vision files;
  *                   sha256.txt verified when present: halogen-flash-server
@@ -27,8 +29,8 @@
  * resume or clean up. Each file arrives as slices: PUT ...?path=&offset=,
  * appended only when offset equals the bytes already on disk (otherwise 409
  * with the real size), capped at the declared size. Finish checks sizes,
- * GGUF magic and sha256.txt, writes krull-model.json and renames the folder
- * into place in one step.
+ * GGUF magic, that the main GGUF is not a draft model, and sha256.txt, writes
+ * krull-model.json and renames the folder into place in one step.
  */
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -38,7 +40,7 @@ import { PassThrough, type Readable } from "node:stream";
 import { type Owner, dropTo, repoOwner, OwnerError } from "./repoOwner.js";
 import { DEFAULT_MODEL, HGN_DIR, readEngineConfig } from "./models.js";
 import { readEnvFile, getValue } from "./envFile.js";
-import { getContainerState, recreateEngine, stopEngine } from "./docker.js";
+import { type EngineContainer, getContainerState, recreateEngine, stopEngine } from "./docker.js";
 
 const REPO = process.env.KRULL_REPO ?? "/workspace";
 const DATA_DIR = path.join(REPO, "data");
@@ -52,9 +54,9 @@ export const ACCEPTED_FORMATS = [
   {
     format: "GGUF",
     recognisedBy:
-      "One .gguf file, or every part of a split model (name-00001-of-00003.gguf and so on). An mmproj .gguf vision file may sit beside it.",
+      "One .gguf file, or every part of a split model (name-00001-of-00003.gguf and so on). An mmproj .gguf vision file may sit beside it, and one smaller draft model whose name says so (draft, dflash, eagle3 and the like).",
     engine: "llama.cpp",
-    runsOn: "Any machine (runs on the CPU).",
+    runsOn: "Any machine: on the GPU (AMD, NVIDIA or Intel) when it fits its memory, otherwise on the CPU.",
   },
   {
     format: "Halogen pack (.hgn)",
@@ -97,6 +99,8 @@ export interface Classified {
   format: ModelFormat;
   engine: ModelEngine;
   main: string;
+  /** GGUF only: the draft model beside it (speculative decoding), never the main file. */
+  draft?: string;
   files: ManifestFile[];
   skipped: Array<{ path: string; reason: string }>;
   totalBytes: number;
@@ -108,6 +112,12 @@ const IMAGE_EXT = /\.(png|jpe?g|gif|webp|svg|bmp|ico|tiff?)$/i;
 const META_EXT = /\.(json|txt|md|jinja|ya?ml)$/i;
 const DOC_NAME = /^(readme|license|licence|notice|copying)(\.[A-Za-z0-9]+)?$/i;
 const SPLIT_RE = /^(.+)-(\d{5})-of-(\d{5})\.gguf$/i;
+/**
+ * A draft model's file name: one of these words on its own, or a leading
+ * mtp-, as llama.cpp names that sidecar ("mtp" inside a name is a full model
+ * with MTP layers). A draft runs only beside the model it was made for.
+ */
+const DRAFT_NAME = /(^|[-_.\s])(draft(er)?|dflash\d?|eagle3|dspark|lilicorr|speculator)([-_.\s]|$)|^mtp[-_.]/i;
 const HGN_SIDE = /(-ngram|-drafter[^/]*|-vision)\.hgn$/i;
 
 function checkPath(p: unknown): string {
@@ -199,10 +209,26 @@ export function classify(input: unknown): Classified {
 
   let format: ModelFormat;
   let main: string;
+  let draft: string | undefined;
   if (ggufs.length) {
     format = "gguf";
-    const models = ggufs.filter((f) => !/^mmproj/i.test(f.path));
-    if (!models.length) refuse("This folder only has an mmproj vision file, not the model itself.");
+    const weights = ggufs.filter((f) => !/^mmproj/i.test(f.path));
+    if (!weights.length) refuse("This folder only has an mmproj vision file, not the model itself.");
+    const drafts = weights.filter((f) => DRAFT_NAME.test(f.path));
+    const models = weights.filter((f) => !DRAFT_NAME.test(f.path));
+    if (!models.length) {
+      refuse(`This folder only has a draft model (${drafts[0].path}), not the model it speeds up. Choose a folder with both.`);
+    }
+    if (drafts.length > 1) {
+      refuse(`This folder holds ${drafts.length} draft model files (${drafts.map((f) => f.path).join(", ")}). Krull uses one, in a single file.`);
+    }
+    draft = drafts[0]?.path;
+    if (draft && drafts[0].bytes >= models.reduce((a, f) => a + f.bytes, 0)) {
+      refuse(`"${draft}" is named as a draft model but is not smaller than the model beside it. Rename the files so only the draft says so.`);
+    }
+    if (draft && !MAIN_RE.test(draft)) {
+      refuse(`The draft model's file name "${draft}" has characters Krull cannot use. Rename it to letters, digits, dot, dash and underscore.`);
+    }
     const splits = models.map((f) => SPLIT_RE.exec(f.path));
     if (models.length === 1 && !splits[0]) {
       main = models[0].path;
@@ -221,7 +247,7 @@ export function classify(input: unknown): Classified {
       }
       main = models.find((f) => SPLIT_RE.exec(f.path)![2] === "00001")!.path;
     } else {
-      refuse(`This folder holds ${models.length} separate GGUF files. Krull imports one model per folder.`);
+      refuse(`This folder holds ${models.length} separate GGUF files. Krull imports one model per folder; a draft model beside it needs "draft" in its name.`);
     }
   } else {
     format = "hgn";
@@ -245,6 +271,7 @@ export function classify(input: unknown): Classified {
     format: format!,
     engine: format! === "gguf" ? "llamacpp" : "halogen",
     main: main!,
+    ...(draft ? { draft } : {}),
     files,
     skipped,
     totalBytes: files.reduce((a, f) => a + f.bytes, 0),
@@ -346,6 +373,18 @@ function write() {
   return undefined;
 }
 
+// general.architecture, which GGUF writers put first; null when it is not near the start.
+function ggufArch(p) {
+  const fd = fs.openSync(p, C.O_RDONLY | C.O_NOFOLLOW);
+  const b = Buffer.alloc(65536);
+  const n = fs.readSync(fd, b, 0, b.length, 0);
+  fs.closeSync(fd);
+  const key = "general.architecture";
+  const i = b.indexOf(key), at = i + key.length + 12;
+  if (i < 0 || at > n || b.readUInt32LE(i + key.length) !== 8) return null;
+  return b.toString("latin1", at, Math.min(n, at + b.readUInt32LE(at - 8)));
+}
+
 function finish() {
   realDir(op.models, "data/models");
   const st = staging();
@@ -358,6 +397,9 @@ function finish() {
       const fd = fs.openSync(path.join(st, f.path), C.O_RDONLY | C.O_NOFOLLOW);
       const b = Buffer.alloc(4); fs.readSync(fd, b, 0, 4, 0); fs.closeSync(fd);
       if (b.toString("latin1") !== "GGUF") fail(7, f.path + " is not a GGUF file (its first bytes are not GGUF)");
+      // The main file must be a model that runs on its own, whatever its name says.
+      const arch = f.path === op.main ? ggufArch(path.join(st, f.path)) : null;
+      if (arch === "dflash" || arch === "eagle3") fail(7, f.path + " is a draft model (" + arch + "), not the model itself. Import it together with its model, with the word draft in its file name.");
     }
   }
   const sums = {};
@@ -390,7 +432,7 @@ function finish() {
     }
   }
   const files = op.files.map((f) => (sums[f.path] ? { path: f.path, bytes: f.bytes, sha256: sums[f.path] } : { path: f.path, bytes: f.bytes }));
-  const manifest = { format: op.format, engine: op.engine, main: op.main, files, importedAt: op.importedAt, source: "import" };
+  const manifest = { format: op.format, engine: op.engine, main: op.main, draft: op.draft, files, importedAt: op.importedAt, source: "import" };
   fs.unlinkSync(path.join(st, ".krull-import.json"));
   writeNew(path.join(st, "krull-model.json"), JSON.stringify(manifest, null, 2) + "\\n");
   const target = path.join(op.models, op.name);
@@ -562,6 +604,16 @@ export async function detectStrixHalo(): Promise<boolean | null> {
   return false;
 }
 
+/** An NVIDIA display device on the host (sysfs). Its driver can't be asked from inside the container. */
+async function hasNvidia(): Promise<boolean> {
+  const root = path.join(SYSFS_ROOT, "bus", "pci", "devices");
+  for (const d of await fs.readdir(root).catch(() => [] as string[])) {
+    if ((await readText(path.join(root, d, "vendor"))) !== "0x10de") continue;
+    if ((await readText(path.join(root, d, "class")))?.startsWith("0x03")) return true;
+  }
+  return false;
+}
+
 export async function whereAmI(): Promise<Here> {
   const env = await readEnvFile(path.join(REPO, ".env"));
   const active = getValue(env, "KRULL_ACTIVE_MODEL") ?? "";
@@ -581,7 +633,7 @@ export const HALOGEN_ELSEWHERE =
   "This is a Halogen pack. It needs an AMD Strix Halo GPU, such as the ROG Z13, and this machine does not have one. It is stored and ready to use on that machine.";
 
 export function verdict(engine: ModelEngine, here: Here): Verdict {
-  if (engine === "llamacpp") return { runnable: "yes", why: "Runs on this machine with llama.cpp." };
+  if (engine === "llamacpp") return { runnable: "yes", why: "Runs on this machine with llama.cpp: on the GPU when the model fits its memory, otherwise on the CPU." };
   if (here.backend === "halogen" || here.strixHalo === true) {
     return { runnable: "yes", why: "Runs on this machine's AMD Strix Halo GPU with Halogen." };
   }
@@ -617,6 +669,7 @@ function meta(s: Session) {
     format: s.format,
     engine: s.engine,
     main: s.main,
+    draft: s.draft,
     files: s.files,
     skipped: s.skipped,
     totalBytes: s.totalBytes,
@@ -833,6 +886,7 @@ export async function finishImport(id: string): Promise<void> {
           format: s.format,
           engine: s.engine,
           main: s.main,
+          draft: s.draft,
           files: s.files,
           importedAt: new Date().toISOString(),
           meta: meta(s),
@@ -941,10 +995,28 @@ async function detectBackend(write: boolean): Promise<Record<string, string>> {
   });
 }
 
-const ENGINE_CONTAINER: Record<ModelEngine, "krull-llm" | "krull-halogen"> = {
-  llamacpp: "krull-llm",
-  halogen: "krull-halogen",
+/** Each backend an imported model can run on: its container, and its name for messages. */
+const ENGINE: Record<string, { container: EngineContainer; label: string }> = {
+  llamacpp: { container: "krull-llm", label: "llama.cpp on the CPU" },
+  vulkan: { container: "krull-llm-vulkan", label: "llama.cpp on the GPU" },
+  halogen: { container: "krull-halogen", label: "Halogen" },
 };
+
+/**
+ * llama-server's command (docker-compose.yml) for another model: its file,
+ * context, vision and draft files in place of the old ones. `kv` is what
+ * detect-backend.sh printed. Only the part before --host is Krull's to
+ * change; the tuning flags after it may be the user's own.
+ */
+export function llamaCommand(old: string[], kv: Record<string, string>): string[] {
+  const host = old.indexOf("--host");
+  if (old.indexOf("-m") < 0 || host < 0) throw new Error("the engine's command has no -m model path");
+  const cmd = ["-m", `/models/${kv.KRULL_MODEL_FILE}`];
+  if (kv.KRULL_MMPROJ_FILE) cmd.push("--mmproj", `/models/${kv.KRULL_MMPROJ_FILE}`);
+  if (kv.KRULL_DRAFT_FILE) cmd.push("--model-draft", `/models/${kv.KRULL_DRAFT_FILE}`, "--spec-type", kv.KRULL_DRAFT_TYPE);
+  cmd.push("-c", kv.KRULL_CONTEXT);
+  return [...cmd, ...old.slice(host)];
+}
 
 /**
  * Make an imported model the one the engine serves:
@@ -955,7 +1027,8 @@ const ENGINE_CONTAINER: Record<ModelEngine, "krull-llm" | "krull-halogen"> = {
  *      as .env, or llama.cpp and Halogen (sysfs and /proc/meminfo, which
  *      the Strix Halo memory threshold reads, are visible). Otherwise the
  *      host decides on ./krull start (Strata runs on the host, so leaving it
- *      always goes there).
+ *      always goes there). A GGUF on a machine with an NVIDIA GPU is also the
+ *      host's call: only there can the driver be asked for the GPU's memory.
  *   3. Same engine: recreate the engine container with the new model path.
  *      Engine switch: stop the old engine (compose up would leave it
  *      running) and ask for ./krull start, which also repoints chat.
@@ -971,11 +1044,14 @@ export async function useImported(name: string): Promise<{ applied: boolean; mes
   const set = await runWorker({ op: "envset", file: env, key: "KRULL_ACTIVE_MODEL", value: name }, { timeoutMs: 30_000 });
   if (set.code !== 0) throw workerError(set, "Writing .env");
 
-  const before = (await readEngineConfig()).backend;
+  const { backend: before, context: contextBefore } = await readEngineConfig();
   const dry = await detectBackend(false);
   const picked = dry.KRULL_BACKEND ?? "";
-  const judgeable = (b: string | null) => b === "llamacpp" || b === "halogen";
-  if (picked !== before && !(judgeable(picked) && (judgeable(before) || before === null))) {
+  const judgeable = (b: string | null) => b !== null && b in ENGINE;
+  if (
+    (m.engine === "llamacpp" && (await hasNvidia())) ||
+    (picked !== before && !(judgeable(picked) && (judgeable(before) || before === null)))
+  ) {
     return {
       applied: false,
       message: `Saved "${name}" as the active model. This machine's engine is chosen on the host, so run ./krull start there to apply it.`,
@@ -989,30 +1065,20 @@ export async function useImported(name: string): Promise<{ applied: boolean; mes
       message: `Saved "${name}" as the active model, but the hardware check did not pick it up (KRULL_MODEL_FILE is "${wrote.KRULL_MODEL_FILE ?? ""}"). The scripts on this machine may predate model import: run ./krull update, then ./krull start.`,
     };
   }
-  const after = wrote.KRULL_BACKEND as ModelEngine;
-  const container = ENGINE_CONTAINER[m.engine];
-  if (before !== after) {
-    const old = before === "halogen" ? "krull-halogen" : before === "llamacpp" ? "krull-llm" : null;
-    if (old && old !== container) await stopEngine(old).catch(() => undefined);
+  const { container, label } = ENGINE[wrote.KRULL_BACKEND];
+  if (before !== wrote.KRULL_BACKEND) {
+    const old = before ? ENGINE[before]?.container : undefined;
+    if (old) await stopEngine(old).catch(() => undefined);
     return {
       applied: false,
-      message: `Saved "${name}" and switched the engine to ${after === "halogen" ? "Halogen" : "llama.cpp"}. Run ./krull start on the host to start it and point chat at it.`,
+      message: `Saved "${name}" and switched the engine to ${label}. Run ./krull start on the host to start it and point chat at it.`,
     };
   }
   if ((await getContainerState(container)) === "missing") {
     return { applied: false, message: `Saved "${name}" as the active model. Run ./krull start on the host to start the engine with it.` };
   }
-  const context = parseInt(wrote.KRULL_CONTEXT ?? "", 10);
   await recreateEngine(container, (info) => {
-    if (container === "krull-llm") {
-      const cmd = [...(info.Config.Cmd ?? [])];
-      const i = cmd.indexOf("-m");
-      if (i < 0 || i + 1 >= cmd.length) throw new Error("krull-llm's command has no -m model path");
-      cmd[i + 1] = `/models/${expected}`;
-      const c = cmd.indexOf("-c");
-      if (c >= 0 && c + 1 < cmd.length && Number.isFinite(context) && context > 0) cmd[c + 1] = String(context);
-      return { Cmd: cmd };
-    }
+    if (container !== "krull-halogen") return { Cmd: llamaCommand(info.Config.Cmd ?? [], wrote) };
     // krull-halogen mounts only the active model, at /models/<name>.
     const retarget = (src: string): string | null => {
       const dir = path.posix.dirname(src);
@@ -1031,8 +1097,13 @@ export async function useImported(name: string): Promise<{ applied: boolean; mes
     envs.push(`HALOGEN_CHECKPOINT=/models/${expected}`);
     return { Env: envs, Binds: binds, Mounts: mounts };
   });
+  // The proxy and Open WebUI keep the window they started with until ./krull start.
+  const resized =
+    container !== "krull-halogen" && Number(wrote.KRULL_CONTEXT) !== contextBefore
+      ? ` Its context window is now ${wrote.KRULL_CONTEXT} tokens: run ./krull start on the host so chat and coding clients use it.`
+      : "";
   return {
     applied: true,
-    message: `Restarting ${container} with "${name}". Loading takes a few minutes for a large model; then use "Set as chat default" above.`,
+    message: `Restarting ${container} with "${name}". Loading takes a few minutes for a large model; then use "Set as chat default" above.${resized}`,
   };
 }

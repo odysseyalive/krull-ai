@@ -1,7 +1,8 @@
 #!/bin/bash
 # Shared helpers for the inference-engine backend (Strata, llama.cpp or
 # Halogen). Sourced by scripts/detect-backend.sh, scripts/install-model.sh,
-# scripts/start.sh, scripts/update.sh and scripts/heretic.sh. No URLs live here: the Kiwix gate
+# scripts/start.sh, scripts/update.sh, scripts/engine.sh and
+# scripts/heretic.sh. No URLs live here: the Kiwix gate
 # scans scripts/lib/*.sh, and the engine URLs are in detect-backend.sh.
 
 # The one model Krull ships, and the llama.cpp GGUF shards for the CPU path.
@@ -83,6 +84,40 @@ krull_env_unset() {
     grep -v -E "^${key}=" "$file" > "$tmp" || true
     cat "$tmp" > "$file"
     rm -f "$tmp"
+}
+
+# krull_stop_other_engines <backend>: stops the engine containers of the other
+# backends. `compose up` leaves a container whose profile went off running, so
+# after a switch two engines would share the GPU or the RAM.
+krull_stop_other_engines() {
+    local pair
+    for pair in llamacpp:krull-llm vulkan:krull-llm-vulkan halogen:krull-halogen; do
+        [ "${pair%%:*}" != "$1" ] || continue
+        [ "$(docker inspect --format '{{.State.Running}}' "${pair#*:}" 2>/dev/null)" = true ] || continue
+        echo "[+] Stopping ${pair#*:}, the engine used before"
+        docker stop "${pair#*:}" >/dev/null || true
+    done
+}
+
+# krull_vulkan_warning: on the vulkan backend, says so when llama-server is
+# running the model on the CPU, in whole or in part. It does that without an
+# error (llama.cpp issue 33713), so this reads its log since the container's
+# last start: the line it prints when it finds no GPU, and the layer count of
+# the model and of a draft model. Prints nothing when all is well, or when
+# the model has not got that far yet.
+krull_vulkan_warning() {
+    local since log
+    since="$(docker inspect --format '{{.State.StartedAt}}' krull-llm-vulkan 2>/dev/null)" || return 0
+    log="$(docker logs --since "$since" krull-llm-vulkan 2>&1 | grep -E 'no usable GPU found|offloaded [0-9]+/[0-9]+ layers to GPU' || true)"
+    if printf '%s\n' "$log" | grep -q 'no usable GPU found'; then
+        echo "[!] WARNING: llama.cpp found no usable GPU, so the model is running on the CPU, which is much slower."
+        echo "    Check the GPU driver (on NVIDIA also nvidia-container-toolkit), then run ./krull start."
+        echo "    To use the CPU on purpose, set KRULL_GGUF_CPU=1 in .env and run ./krull start."
+    elif printf '%s\n' "$log" | sed -n 's/.*offloaded \([0-9]*\)\/\([0-9]*\) layers.*/\1 \2/p' | awk '$1 < $2 { f = 1 } END { exit !f }'; then
+        echo "[!] WARNING: part of the model is running on the CPU, because the GPU had too little free memory:"
+        printf '%s\n' "$log" | sed -n 's/.*\(offloaded [0-9]*\/[0-9]* layers to GPU\).*/    \1/p'
+        echo "    Close other programs that use the GPU, then run ./krull engine stop and ./krull engine start."
+    fi
 }
 
 # krull_strata_port <env_file>: the host port Strata serves on. The
