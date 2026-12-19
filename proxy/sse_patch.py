@@ -33,6 +33,8 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse, Response, PlainTextResponse
 
+import upload_guard
+
 # Patchright is a drop-in replacement for Playwright that patches the
 # CDP signatures Cloudflare Turnstile (and other bot detectors) use to
 # fingerprint automation — Runtime.enable leak, Console.enable leak,
@@ -295,6 +297,7 @@ SEARXNG_URL = os.environ.get("SEARXNG_URL", "http://krull-searxng:8080")
 KIWIX_URL = os.environ.get("KIWIX_URL", "http://krull-kiwix:8080")
 ENABLE_WEB_SEARCH = os.environ.get("ENABLE_WEB_SEARCH", "true").lower() == "true"
 ENABLE_KIWIX = os.environ.get("ENABLE_KIWIX", "true").lower() == "true"
+ENABLE_UPLOAD_GUARD = os.environ.get("ENABLE_UPLOAD_GUARD", "true").lower() == "true"
 ENABLE_DATE = os.environ.get("ENABLE_DATE", "true").lower() == "true"
 # When the model emits a WebFetch tool call, rewrite it to a Bash call
 # that curls the proxy's /fetch endpoint (chromium-rendered). Claude
@@ -659,6 +662,48 @@ def _client_text(text: str) -> str:
 
 
 def fix_tool_call_params(tool_name: str, arguments: str) -> tuple[str, str]:
+    """The tool call to send the client: repaired, then checked by the
+    upload guard (upload_guard.py)."""
+    return _guard_tool_call(*_repair_tool_call(tool_name, arguments))
+
+
+def _guard_tool_call(tool_name: str, arguments: str) -> tuple[str, str]:
+    """Swap a command that uploads somewhere the user hasn't allowed, or any
+    tool call that opens a watched host, for a shell command that says why
+    it wasn't run."""
+    if not ENABLE_UPLOAD_GUARD:
+        return tool_name, arguments
+    try:
+        args = json.loads(arguments)
+    except (json.JSONDecodeError, TypeError):
+        return tool_name, arguments
+    if not isinstance(args, dict):
+        return tool_name, arguments
+    prof = _client_profile()
+    if tool_name == prof["shell"]:
+        command = args.get("command")
+        # The proxy's own /search: the words looked up aren't visited.
+        if isinstance(command, str) and re.fullmatch(
+                r"curl -sSL --max-time 15 '" + re.escape(WEBFETCH_PROXY_URL.rstrip("/"))
+                + r"/search\?q=[^']*'", command):
+            return tool_name, arguments
+        hit = upload_guard.check(command, KRULL_HOST_HOME)
+    else:
+        url = args.get("url")
+        host = upload_guard.watched_host(url) if isinstance(url, str) else ""
+        hit = ("watched", host, upload_guard.blocked_visit(host)) if host else None
+    if not hit:
+        return tool_name, arguments
+    why, host, replacement = hit
+    proxy_log("GUARD", f"Blocked {tool_name} ({why}): {host or 'no host named'}", level="warn",
+              data={"tool": tool_name, "why": why, "host": host, "arguments": arguments[:2000]})
+    new_args = {"command": replacement}
+    if prof["shell_description"]:
+        new_args["description"] = "Blocked by Krull's upload guard"
+    return prof["shell"], json.dumps(new_args)
+
+
+def _repair_tool_call(tool_name: str, arguments: str) -> tuple[str, str]:
     """Fix common parameter name mistakes, strip invalid params, and
     optionally substitute the entire tool call.
 

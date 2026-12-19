@@ -13,7 +13,7 @@ RUN pip install --no-cache-dir \
       patchright \
       html2text \
  && patchright install --with-deps chromium
-COPY sse_patch.py .
+COPY sse_patch.py upload_guard.py ./
 # --reload watches the working directory for .py changes and restarts
 # the app when one is edited. Combined with the ./proxy bind mount in
 # docker-compose.yml, this means edits on the host take effect inside

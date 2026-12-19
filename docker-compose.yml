@@ -726,6 +726,9 @@ services:
       - ENABLE_DATE=true
       - ENABLE_MAP_SEARCH=true
       - ENABLE_LANG_DOCS=true
+      # Stops the local model's commands from uploading to a host that isn't
+      # in ~/.config/krull/allowed-uploads (proxy/upload_guard.py).
+      - ENABLE_UPLOAD_GUARD=true
       - KIWIX_HOST_URL=http://localhost:8090
       - PHOTON_URL=http://krull-photon:2322
       - TILESERVER_URL=http://localhost:8070
