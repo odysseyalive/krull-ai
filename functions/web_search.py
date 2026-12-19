@@ -36,14 +36,14 @@ from typing import Optional
 # are unambiguous web intent, not over-firing. Keep the two lists in sync.
 _WEB_TRIGGERS = [
     # recency (incl. "this morning / tonight / yesterday" for recent events)
-    re.compile(r"\b(?:latest|recent|current|today|tonight|yesterday|now|news|update|breaking)\b", re.I),
+    re.compile(r"\b(?:latest|recent|current|today|tonight|yesterday|news|update|breaking)\b", re.I),
     re.compile(r"\bthis (?:morning|afternoon|evening|week|month|year)\b", re.I),
     # explicit search intent
     re.compile(r"\b(?:search|google|look up|find online|on the web|pull up)\b", re.I),
     # image intent — mirrors broker/router.py _IMAGE
     re.compile(r"\b(?:image|images|photo|photos|picture|pictures|pic|pics|logo|diagram|screenshot|wallpaper)\b", re.I),
     # video intent — mirrors broker/router.py _VIDEO
-    re.compile(r"\b(?:video|videos|youtube|watch|clip|clips|footage|trailer)\b", re.I),
+    re.compile(r"\b(?:video|videos|youtube|clip|clips|footage|trailer)\b", re.I),
     # factual questions
     re.compile(r"\b(?:who is|what is|when did|where did|how many|how much)\b", re.I),
     re.compile(r"\b(?:price|stock|score|weather|release date|version)\b", re.I),
@@ -56,7 +56,7 @@ def _wants_web_search(text: str) -> bool:
     errored): the behaviour from before Library-first."""
     if not text:
         return False
-    return any(p.search(text) for p in _WEB_TRIGGERS)
+    return any(p.search(text) for p in _WEB_TRIGGERS + _RECENCY_TRIGGERS + _MEDIA_TRIGGERS)
 
 
 # Library first, web fallback (the user's rule). kiwix_lookup (priority 1)
@@ -73,7 +73,10 @@ def _wants_web_search(text: str) -> bool:
 # Same rule as proxy/sse_patch.py web_needed; keep them in sync.
 _RECENCY_TRIGGERS = [
     re.compile(r"\b(?:latest|recent|recently|current|currently|today|tonight|"
-               r"yesterday|now|news|breaking)\b", re.I),
+               r"yesterday|news|breaking)\b", re.I),
+    # "now" only where it means recency, not in "what should I do now?"
+    re.compile(r"\b(?:right now|as of now|happening now|(?:available|out|open|live|playing|on sale) now)\b", re.I),
+    re.compile(r"\b(?:who(?:'s| is| are)|how (?:much|many|old)|costs?)\b[^.?!]*\bnow\b", re.I),
     re.compile(r"\bthis (?:morning|afternoon|evening|week|month|year)\b", re.I),
     re.compile(r"\b(?:price|prices|stock|stocks|weather|score|scores|release date)\b", re.I),
     re.compile(r"\b(?:search|look(?: it)? up|find(?: it)?)\s+(?:on\s+)?(?:the\s+)?"
@@ -85,7 +88,11 @@ _MEDIA_TRIGGERS = [
     re.compile(r"\b(?:image|images|photo|photos|picture|pictures|pic|pics|logo|"
                r"diagram|screenshot|wallpaper)\b", re.I),
     # video intent — mirrors broker/router.py _VIDEO
-    re.compile(r"\b(?:video|videos|youtube|watch|clip|clips|footage|trailer)\b", re.I),
+    re.compile(r"\b(?:video|videos|youtube|clip|clips|footage|trailer)\b", re.I),
+    # "watch" only as a verb for something on screen, not in "watch repair"
+    re.compile(r"\bwatch(?:ing)?\b[^.?!]*\b(?:online|live|on (?:tv|youtube|netflix))\b", re.I),
+    re.compile(r"\b(?:where|what|which)\b[^.?!]*\b(?:to|(?:can|could|should|do) (?:i|we|you)) watch\b(?! (?:for|out)\b)", re.I),
+    re.compile(r"\bwatch (?:a |an |the |this |that |some )?(?:[\w-]+ ){0,3}(?:movie|film|show|episode|match|game|launch|stream|series)s?\b", re.I),
 ]
 
 # Added inside the Library block when the web was skipped because the

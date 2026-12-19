@@ -726,6 +726,10 @@ services:
       - ENABLE_DATE=true
       - ENABLE_MAP_SEARCH=true
       - ENABLE_LANG_DOCS=true
+      # krull-claude and krull-opencode: look a typed question up in the
+      # Library first, and on the web with a few plain topic words when the
+      # Library comes back thin. ENABLE_KIWIX and ENABLE_WEB_SEARCH still apply.
+      - ENABLE_QUESTION_LOOKUP=true
       # Stops the local model's commands from uploading to a host that isn't
       # in ~/.config/krull/allowed-uploads (proxy/upload_guard.py).
       - ENABLE_UPLOAD_GUARD=true

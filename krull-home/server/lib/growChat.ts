@@ -284,8 +284,8 @@ function defaultScope(books: Book[]): Book[] {
  * research shelf) first, the web only when they come back thin, or when the
  * question is about something recent, asks for pictures or video, or asks
  * for the web. The lists and thresholds below are copied from
- * proxy/sse_patch.py (library_keywords, _library_stem, _RECENCY_TRIGGERS,
- * _MEDIA_TRIGGERS, _mentions_recent_year, web_intent, library_strength,
+ * proxy/sse_patch.py (library_keywords, library_topic, _library_stem, _RECENCY_TRIGGERS,
+ * _MEDIA_TRIGGERS, _mentions_recent_year, web_intent, library_matches,
  * LIBRARY_STRONG_MIN), which Open WebUI's kiwix_lookup.py and web_search.py
  * also copy. Keep all of them in sync; TECHNICAL.md "Library first, web
  * fallback" describes the rule.
@@ -303,21 +303,61 @@ const LIBRARY_STOP_WORDS = new Set(
   suggestion want need help hint tip`.split(/\s+/),
 );
 
+/* Words that do the asking and don't name the topic; only libraryTopic drops them. */
+const TOPIC_FILLER = new Set(
+  `about actually after again all also always another answer anything around
+  because before begin between both cause caused causes come comes compare
+  compared correctly curious currently describe did difference different during each
+  ever every everything exactly explain explanation first generally goes
+  going happen happened happening happens idea important instead keep keeps kind kinds
+  know latest learn least long lot made makes making many maybe mean meaning means
+  might more most much must never next often ok okay possible proper properly question
+  really reason recent recently right safely same say someone something sort start started
+  still take takes tell thing things think tips today tried try trying type types
+  typical typically understand use used uses using usually versus vs way
+  ways whenever whether while wonder wondering work working works wrong
+  ain aren couldn didn doesn don hadn hasn haven isn ll re shouldn ve wasn
+  weren won wouldn`.split(/\s+/),
+);
+
 /** The text's content words: lowercased, stop words and fillers removed. */
 export function libraryKeywords(text: string): string[] {
   return ((text || "").toLowerCase().match(/[a-z][a-z'-]*/g) ?? []).filter((t) => !LIBRARY_STOP_WORDS.has(t) && t.length > 1);
 }
 
-/** Crude suffix strip so "bake", "baked" and "baking" all match. */
+/** The question's topic words: its content words without TOPIC_FILLER and the tails of contractions, or all of them when nothing else is left. */
+function libraryTopic(text: string): string[] {
+  const words = libraryKeywords((text || "").replaceAll("\u2019", "'"))
+    .map((w) => w.split("'")[0]!)
+    .filter((w) => w.length > 1 && !LIBRARY_STOP_WORDS.has(w));
+  const topic = words.filter((w) => !TOPIC_FILLER.has(w));
+  return topic.length ? topic : words;
+}
+
+/**
+ * Kiwix finds only pages that hold every word it is given, so a long
+ * question finds nothing. The searches to try, in order, until the Library
+ * is strong: all the content words, the topic words, and the first three
+ * topic words.
+ */
+function libraryPatterns(text: string): string[] {
+  const topic = [...new Set(libraryTopic(text))];
+  return [...new Set([libraryKeywords(text), topic, topic.slice(0, 3)].map((t) => t.join(" ")).filter(Boolean))];
+}
+
+/** Crude suffix strip so "bake", "baked" and "baking" all match, and "battery" and "batteries", "run" and "running". */
 function libraryStem(word: string): string {
-  for (const suf of ["ing", "ed", "es", "s", "e"]) {
-    if (word.endsWith(suf) && word.length - suf.length >= 3) return word.slice(0, -suf.length);
-  }
-  return word;
+  const suf = ["ing", "ed", "es", "s", "e"].find((x) => word.endsWith(x) && word.length - x.length >= 3);
+  if (suf) word = word.slice(0, -suf.length);
+  if (word.length > 3 && word.at(-1) === word.at(-2)) word = word.slice(0, -1);
+  return word.length > 3 && word.endsWith("y") ? `${word.slice(0, -1)}i` : word;
 }
 
 const RECENCY_TRIGGERS = [
-  /\b(?:latest|recent|recently|current|currently|today|tonight|yesterday|now|news|breaking)\b/i,
+  /\b(?:latest|recent|recently|current|currently|today|tonight|yesterday|news|breaking)\b/i,
+  // "now" only where it means recency, not in "what should I do now?"
+  /\b(?:right now|as of now|happening now|(?:available|out|open|live|playing|on sale) now)\b/i,
+  /\b(?:who(?:'s| is| are)|how (?:much|many|old)|costs?)\b[^.?!]*\bnow\b/i,
   /\bthis (?:morning|afternoon|evening|week|month|year)\b/i,
   /\b(?:price|prices|stock|stocks|weather|score|scores|release date)\b/i,
 ];
@@ -328,7 +368,11 @@ const WEB_ASK_TRIGGERS = [
 ];
 const MEDIA_TRIGGERS = [
   /\b(?:image|images|photo|photos|picture|pictures|pic|pics|logo|diagram|screenshot|wallpaper)\b/i,
-  /\b(?:video|videos|youtube|watch|clip|clips|footage|trailer)\b/i,
+  /\b(?:video|videos|youtube|clip|clips|footage|trailer)\b/i,
+  // "watch" only as a verb for something on screen, not in "watch repair"
+  /\bwatch(?:ing)?\b[^.?!]*\b(?:online|live|on (?:tv|youtube|netflix))\b/i,
+  /\b(?:where|what|which)\b[^.?!]*\b(?:to|(?:can|could|should|do) (?:i|we|you)) watch\b(?! (?:for|out)\b)/i,
+  /\bwatch (?:a |an |the |this |that |some )?(?:[\w-]+ ){0,3}(?:movie|film|show|episode|match|game|launch|stream|series)s?\b/i,
 ];
 
 /** This year or last year named as a number ("the 2026 world cup"). */
@@ -350,25 +394,32 @@ export function webIntent(text: string): WebIntent | null {
 
 /*
  * "Thin": a result is strong when its title + snippet shares at least half
- * (rounded up, minimum 1) of the question's distinct content words, after
- * the suffix strip. The lookup is strong when at least LIBRARY_STRONG_MIN of
- * its top LIBRARY_TOP results are strong; anything less, or nothing, is thin.
+ * (rounded up) of the question's topic words, or at least two of them with
+ * one in the title, after the suffix strip. The strong results must also
+ * cover the topic between them: both words of a two-word topic, more than
+ * two fifths of a longer one (four words are always enough). The lookup is
+ * strong when at least LIBRARY_STRONG_MIN of its top LIBRARY_TOP results are
+ * strong; anything less, or nothing, is thin.
  */
 const LIBRARY_STRONG_MIN = 2;
 const LIBRARY_TOP = 3;
 
 export function libraryStrength(query: string, items: Array<{ title: string; snippet: string }>): number {
-  const q = new Set(libraryKeywords(query).map(libraryStem));
-  if (!q.size) return 0;
-  const need = Math.max(1, Math.ceil(q.size / 2));
+  const topic = new Set(libraryTopic(query).map(libraryStem));
+  const n = topic.size;
+  const covered = new Set<string>();
   let strong = 0;
   for (const it of items.slice(0, LIBRARY_TOP)) {
-    const words = new Set(libraryKeywords(`${it.title} ${it.snippet}`).map(libraryStem));
-    let shared = 0;
-    for (const w of q) if (words.has(w)) shared++;
-    if (shared >= need) strong++;
+    const title = new Set(libraryKeywords(it.title).map(libraryStem));
+    const snippet = new Set(libraryKeywords(it.snippet).map(libraryStem));
+    const shared = [...topic].filter((w) => title.has(w) || snippet.has(w));
+    if (!shared.length) continue;
+    if (shared.length >= Math.ceil(n / 2) || (shared.length >= 2 && shared.some((w) => title.has(w)))) {
+      strong++;
+      shared.forEach((w) => covered.add(w));
+    }
   }
-  return strong;
+  return covered.size >= (n <= 2 ? n : Math.min(4, Math.floor((n * 2) / 5) + 1)) ? strong : 0;
 }
 
 /** What this reply's Library and shelf lookups found, for the web gate. */
@@ -430,10 +481,16 @@ function noteWeb(turn: Turn, gate: WebGate): void {
 async function libraryFirst(turn: Turn): Promise<{ gate: WebGate; found: string }> {
   let gate = webGate(turn);
   if (gate.open || gate.reason !== "not-searched") return { gate, found: "" };
-  const q = libraryKeywords(turn.question ?? "").join(" ") || (turn.question ?? "").trim().slice(0, 400);
+  const patterns = libraryPatterns(turn.question ?? "");
+  const q = (patterns[0] ?? (turn.question ?? "").trim()).slice(0, 400);
   const found: string[] = [];
   if (q) {
-    found.push(await librarySearch(turn, { query: q }));
+    let library = await librarySearch(turn, { query: q });
+    for (const pattern of patterns.slice(1)) {
+      if (turn.library?.strong || turn.library?.libraryDown) break;
+      library = await librarySearch(turn, { query: pattern.slice(0, 400) });
+    }
+    found.push(library);
     if (turn.grow.project.papers.some((p) => !p.missing)) found.push(await paperSearchLocal(turn, { query: q }));
   }
   // Nothing to search on (an empty question): nothing can come back strong, so it counts as thin.

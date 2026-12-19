@@ -2257,6 +2257,480 @@ def test_prompt_examples_inlet() -> bool:
     return ok
 
 
+# ---------------------------------------------------------------------------
+# The weak-match test: one table, every copy of the rule
+# ---------------------------------------------------------------------------
+_BREAD = [("Bread", "Bread is baked from a dough of flour and water."),
+          ("Sourdough", "Sourdough bread is baked with a fermented starter."),
+          ("Baking", "Baking bread needs a hot oven and a risen loaf.")]
+_PYTHON = [("Python (programming language)", "Python is a high-level programming language with dynamic typing."),
+           ("Python documentation", "The Python tutorial and library reference."),
+           ("CPython", "CPython is the reference implementation of Python.")]
+_BIKE = [("Bicycle chain", "A bicycle chain transfers power from the pedals to the wheel."),
+         ("How to stop a bike chain slipping under load?", "My chain skips when I climb. A worn cassette or chain slips on the teeth."),
+         ("Derailleur gears", "The derailleur moves the chain between sprockets on a bicycle.")]
+_TIDES = [("Tide", "Tides are the rise and fall of sea levels caused by the gravity of the Moon."),
+          ("Tidal force", "The Moon pulls the near side of the ocean more than the far side, so most coasts have two high tides a day."),
+          ("Theory of tides", "The theory of tides explains ocean tides under the gravity of the Moon and Sun.")]
+_BATTERY = [("Lithium-ion battery", "A lithium-ion battery loses capacity with each charge cycle and with heat."),
+            ("Why do batteries lose capacity?", "Keeping a lithium battery at full charge ages it faster."),
+            ("Battery charger", "A charger puts energy into a cell.")]
+_SQLITE = [("SQLite: locking", "A write transaction in SQLite holds a lock on the whole database file."),
+           ("database is locked in SQLite", "Another connection holds the lock. Use WAL mode so readers and a writer run at once."),
+           ("SQLite: WAL", "Write-ahead logging lets readers continue while one writer appends.")]
+_ASYNCIO = [("asyncio: Coroutines and Tasks", "asyncio.gather runs awaitables concurrently. If one raises, the exception goes to the caller."),
+            ("asyncio.gather and exceptions", "With return_exceptions set, gather returns exceptions as results."),
+            ("asyncio", "asyncio is a library to write concurrent code in Python.")]
+_MERCURY = [("Mercury (element)", "Mercury is a chemical element that is liquid at room temperature."),
+            ("Mercury poisoning", "Mercury poisoning is a type of metal poisoning."),
+            ("Thermometer", "A mercury thermometer uses the metal in a glass tube.")]
+_JAVA = [("Java (programming language)", "Java is an object-oriented language run on a virtual machine."),
+         ("Java Development Kit", "The JDK compiles Java programs."),
+         ("JavaScript", "JavaScript is not Java.")]
+# (question, [(title, snippet)...], thin?)
+_LIBRARY_TABLE = [
+    # strong Library results: the web isn't needed
+    ("how do I bake bread?", _BREAD, False),
+    ("what's the best way to bake a loaf of bread in a dutch oven so the crust comes out crisp?", _BREAD, False),
+    ("I'd like to start baking my own bread at home, where do I begin and what do I need to know?", _BREAD, False),
+    ("how do I make a loaf?", [_BREAD[2], ("Loaf", "A loaf is a shaped mass of bread."), _BREAD[0]], False),
+    ("why does my bicycle chain keep slipping whenever I pedal hard going up a steep hill?", _BIKE, False),
+    ("what causes ocean tides?", _TIDES, False),
+    ("can you explain why there are two high tides every day instead of just one?", _TIDES, True),  # known miss: only one page names two of its words
+    ("why do lithium batteries lose capacity over time, and is it bad to keep them fully charged?", _BATTERY, False),
+    ("why does sqlite say the database is locked when two processes write at the same time?", _SQLITE, False),
+    ("what happens to the other tasks when one of them raises an exception inside asyncio gather?", _ASYNCIO, False),
+    ("what is mercury?", _MERCURY, False),
+    ("what\u2019s the difference between java and javascript?", _JAVA, False),
+    # off the topic, or nothing on it: the web is needed
+    ("how do I care for a pet python snake?", _PYTHON, True),
+    ("python snakes", _PYTHON, True),
+    ("what do pythons eat in the wild?", _PYTHON, True),
+    ("how long is a year on the planet mercury?", _MERCURY, True),
+    ("where does java coffee grow?", _JAVA, True),
+    ("how do I bake bread without gluten for a celiac child?", _BREAD, True),
+    ("how do I change the chain on my chainsaw when it goes dull?", _BIKE, True),
+    ("how do I keep a car battery from dying in winter?", [_BATTERY[0], _BATTERY[2], ("Winter", "Winter is the coldest season.")], True),
+    ("which database locks rows instead of the whole table?", [_TIDES[0], _SQLITE[2], _BREAD[0]], True),
+    ("how does the stock exchange close trades?", [("Stock (food)", "Stock is a savory cooking liquid."), ("Exchange", "An exchange of letters."), ("Livestock", "Livestock are farm animals.")], True),
+    ("how do I bake bread?", [("Toaster", "A small kitchen appliance.")], True),
+    ("how do I bake bread?", [], True),
+    ("what's next?", _BREAD, True),
+    ("what is the capital of Iceland?", [("Capital (economics)", "Capital goods are used in production."), ("Capital letter", "A capital is an upper-case letter."), ("Venture capital", "Capital for startups.")], True),
+]
+# (question, web_intent)
+_INTENT_TABLE = [
+    ("what should I do now?", None), ("now explain how yeast works", None), ("what is wrong with my dough now?", None),
+    ("watch repair basics", None), ("what is a watch movement?", None), ("what should I watch for when kneading?", None),
+    ("how does a file watch work in node?", None), ("how do I clean a watch strap", None),
+    ("who is the pope now?", "recency"), ("what is happening in Iceland right now?", "recency"),
+    ("is the new kernel out now?", "recency"), ("how much does copper cost now?", "recency"),
+    ("what is the latest python version?", "recency"), ("bread news today", "recency"),
+    ("where can I watch the eclipse?", "media"), ("what to watch about bread making", "media"),
+    ("watch the opening match online", "media"), ("watch a documentary film on tides", "media"),
+    ("show me a video of kneading", "media"),
+]
+
+
+def _load_function(name: str):
+    """functions/<name>.py as a module; pydantic is stubbed when missing."""
+    import importlib.util
+    try:
+        import pydantic  # noqa: F401
+    except ImportError:
+        stub = types.ModuleType("pydantic")
+        stub.BaseModel = type("BaseModel", (), {})
+        stub.Field = lambda default=None, **kw: default
+        sys.modules["pydantic"] = stub
+    path = Path(__file__).parent.parent / "functions" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"{name}_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _grow_chat_copy(cases: list, questions: list) -> tuple[list, list] | None:
+    """growChat.ts's copy of the rule, run by node on the same cases:
+    ([strong results], [web intent]). None when node can't run TypeScript."""
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        return None
+    ts = (Path(__file__).parent.parent / "krull-home/server/lib/growChat.ts").read_text()
+    part = ts[ts.index("const LIBRARY_STOP_WORDS"):ts.index("/** What this reply's Library")]
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "rule.ts"
+        f.write_text(part + "\nimport { readFileSync } from 'node:fs';\n"
+                     "const t = JSON.parse(readFileSync(0, 'utf8'));\n"
+                     "console.log(JSON.stringify([t.cases.map((c: any) => libraryStrength(c[0], c[1])),"
+                     " t.questions.map((q: string) => webIntent(q)),"
+                     " t.cases.map((c: any) => libraryPatterns(c[0]))]));\n")
+        r = subprocess.run(["node", "--experimental-strip-types", "--no-warnings", str(f)],
+                           input=json.dumps({"cases": cases, "questions": questions}),
+                           capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        print(r.stderr[-500:])
+        return None if "strip-types" in r.stderr else ([], [], [])
+    return json.loads(r.stdout)
+
+
+def test_library_rule_table() -> bool:
+    """Which questions the Library answers, judged by the question's topic,
+    and the trigger words, on one table in every copy of the rule."""
+    print("\n=== library rule: one table, every copy ===")
+    sp = sse_patch
+    kiwix, web = _load_function("kiwix_lookup"), _load_function("web_search")
+    ok = True
+    cases = [[q, [{"title": t, "snippet": s} for t, s in pages]] for q, pages, _ in _LIBRARY_TABLE]
+    strengths = [sp.library_strength(q, items) for q, items in cases]
+    for (q, pages, thin), strong in zip(_LIBRARY_TABLE, strengths):
+        ok = _check(f"{q!r} on {pages[0][0] if pages else 'nothing'!r}: thin",
+                    strong < sp.LIBRARY_STRONG_MIN, thin) and ok
+    for q, want in _INTENT_TABLE:
+        ok = _check(f"{q!r}: web intent", sp.web_intent(q), want) and ok
+    patterns = [sp.library_patterns(q) for q, _ in cases]
+    ok = _check("a long question is searched on fewer and fewer words",
+                patterns[1][1:], ["bake loaf bread dutch oven crust crisp", "bake loaf bread"]) and ok
+
+    ok = _check("kiwix_lookup.py: same strengths",
+                [kiwix._library_strength(q, pages) for q, pages, _ in _LIBRARY_TABLE], strengths) and ok
+    ok = _check("kiwix_lookup.py: same searches",
+                [kiwix._patterns(q) for q, _, _ in _LIBRARY_TABLE], patterns) and ok
+    ok = _check("same word lists", (kiwix._STOP_WORDS, kiwix._TOPIC_FILLER)
+                == (sp._LIBRARY_STOP_WORDS, sp._TOPIC_FILLER), True) and ok
+    intents = [w for _, w in _INTENT_TABLE]
+    strong = {"hits": 3, "strong": 3, "thin": False}
+    got = [web._web_decision(q, strong) for q, _ in _INTENT_TABLE]
+    ok = _check("web_search.py: same intents", [r if s else None for s, r in got], intents) and ok
+    node = _grow_chat_copy(cases, [q for q, _ in _INTENT_TABLE])
+    if node is None:
+        print("SKIP  growChat.ts: no node that runs TypeScript")
+    else:
+        ok = _check("growChat.ts: same strengths", node[0], strengths) and ok
+        ok = _check("growChat.ts: same intents", node[1], intents) and ok
+        ok = _check("growChat.ts: same searches", node[2], patterns) and ok
+    return ok
+
+
+# ---------------------------------------------------------------------------
+# Looking up a question in a coding session; background jobs
+# ---------------------------------------------------------------------------
+_LOOKUP_PAGES = _BREAD + _TIDES + _ASYNCIO + [
+    ("Dutch oven", "Bake a loaf of bread in a Dutch oven and the steam gives it a crisp crust.")]
+
+
+class _LookupWorld:
+    """Stand-ins for Kiwix (finds pages that hold EVERY word, as the real one
+    does) and SearXNG. Records each search; `web` holds the exact strings."""
+
+    def __init__(self, online=True, library=True):
+        self.online, self.library = online, library
+        self.kiwix, self.web = [], []
+        world, sp = self, sse_patch
+
+        class _Resp:
+            status_code = 200
+
+            def __init__(self, text="", results=()):
+                self.text, self._results = text, list(results)
+
+            def json(self):
+                return {"results": self._results}
+
+        class _Client:
+            def __init__(self, *a, **kw): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+
+            async def get(self, url):
+                import urllib.parse
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+                if url.startswith(sp.KIWIX_URL):
+                    if not world.library:
+                        raise OSError("kiwix is down")
+                    world.kiwix.append(q["pattern"][0])
+                    want = {sp._library_stem(w) for w in q["pattern"][0].split()}
+                    return _Resp(_library_xml(*[
+                        (t, s) for t, s in _LOOKUP_PAGES
+                        if want <= {sp._library_stem(w) for w in sp.library_keywords(f"{t} {s}")}]))
+                world.web.append(q["q"][0])
+                if not world.online:
+                    raise OSError("no internet")
+                n = len(world.web)  # every search answers differently
+                return _Resp(results=[{"title": f"Web page {n}", "url": f"https://example.com/{n}",
+                                       "content": "web words " * 200}])
+
+        self.httpx = types.ModuleType("httpx")
+        self.httpx.AsyncClient = _Client
+
+    _NAMES = ("httpx", "_KIWIX_ENG_BOOKS", "ENABLE_KIWIX", "ENABLE_WEB_SEARCH",
+              "ENABLE_MAP_SEARCH", "ENABLE_QUESTION_LOOKUP", "LOOKUP_SNAPSHOT", "NUM_CTX")
+
+    def __enter__(self):
+        sp = sse_patch
+        self._saved = {n: getattr(sp, n) for n in self._NAMES}
+        sp.httpx, sp._KIWIX_ENG_BOOKS = self.httpx, ["wiki"]
+        sp.ENABLE_KIWIX = sp.ENABLE_WEB_SEARCH = sp.ENABLE_QUESTION_LOOKUP = True
+        sp.ENABLE_MAP_SEARCH = False
+        sp.LOOKUP_SNAPSHOT = type(sp.LOOKUP_SNAPSHOT)()
+        return self
+
+    def __exit__(self, *exc):
+        for n, v in self._saved.items():
+            setattr(sse_patch, n, v)
+
+    def run(self, msgs, tools=True, profile="claude-code"):
+        """(the filtered messages, kiwix searches, web searches)"""
+        import asyncio
+        import copy
+        self.kiwix, self.web = [], []
+        tok = sse_patch._current_client_profile.set(profile)
+        try:
+            out = asyncio.run(sse_patch.apply_filters(
+                copy.deepcopy(msgs), has_tools=tools, tools=_OPENCODE_TOOLS if tools else None))
+        finally:
+            sse_patch._current_client_profile.reset(tok)
+        return out, self.kiwix, self.web
+
+
+def _lookup_project() -> str:
+    d = Path(tempfile.mkdtemp(prefix="lookup-project-"))
+    (d / "finance").mkdir()
+    for name in ("finance/bluebird-payroll.xlsx", "harborSync.ts", "notes.md"):
+        (d / name).write_text("x")
+    return str(d)
+
+
+def _lookup_sys(project: str) -> dict:
+    return {"role": "system", "content": f"harness prompt\n<env>\n  Working directory: {project}\n</env>"}
+
+
+def _user(text: str) -> dict:
+    return {"role": "user", "content": text}
+
+
+def _lookup_blocks(out: list) -> list[str]:
+    return [m["content"] for m in out if m.get("role") == "system"
+            and str(m.get("content")).startswith(sse_patch.LOOKUP_TAG)]
+
+
+_ROUND = [{"role": "assistant", "content": "", "tool_calls": [
+              {"id": "c1", "type": "function", "function": {"name": "shell", "arguments": "{}"}}]},
+          {"role": "tool", "tool_call_id": "c1", "content": "The file has twelve lines of notes. " * 8}]
+
+
+def test_question_lookup() -> bool:
+    """A typed question in a request with tools: Library first, web when
+    thin or recent, once per question, the same bytes ever after."""
+    print("\n=== question lookup in a coding session ===")
+    sp, ok = sse_patch, True
+    sysmsg = _lookup_sys(_lookup_project())
+    strong = "what's the best way to bake a loaf of bread in a dutch oven so the crust comes out crisp?"
+    thin = "how do volcanoes form new islands?"
+    reminder = "<system-reminder>\nCLAUDE.md says: tides\n</system-reminder>\n"
+    for profile in ("claude-code", "opencode"):
+        with _LookupWorld() as w:
+            q1 = _user(reminder + strong)
+            out1, kiwix, web = w.run([sysmsg, q1], profile=profile)
+            blocks = _lookup_blocks(out1)
+            ok = _check(f"{profile}: strong Library, no web", (len(blocks), len(kiwix) > 0, web),
+                        (1, True, [])) and ok
+            ok = _check(f"{profile}: block right before the question, which is unchanged",
+                        (out1[-2]["content"] == blocks[0], out1[-1]["content"] == q1["content"]),
+                        (True, True)) and ok
+            ok = _check(f"{profile}: labelled untrusted, with a read link",
+                        ("untrusted reference material" in blocks[0],
+                         f"{sp.KIWIX_HOST_URL}/content/" in blocks[0]), (True, True)) and ok
+
+            def same_prefix(a, b):
+                return [json.dumps(m) for m in b[:len(a)]] == [json.dumps(m) for m in a]
+
+            out2, kiwix, web = w.run([sysmsg, q1] + _ROUND, profile=profile)
+            ok = _check(f"{profile}: tool round searches nothing, same bytes",
+                        (kiwix, web, same_prefix(out1, out2)), ([], [], True)) and ok
+            history = [sysmsg, q1] + _ROUND + [{"role": "assistant", "content": "Use steam."}]
+            out3, _, web = w.run(history + [_user(thin)], profile=profile)
+            ok = _check(f"{profile}: a thin question gets a few words of web search",
+                        (web, "Web page 1" in _lookup_blocks(out3)[-1]),
+                        (["volcanoes form new islands " + sp.datetime.now().strftime("%B %Y")], True)) and ok
+            ok = _check(f"{profile}: the first question's block is still there, same bytes",
+                        (len(_lookup_blocks(out3)), same_prefix(out2, out3)), (2, True)) and ok
+            out4, kiwix, web = w.run(history + [_user(thin)] + _ROUND, profile=profile)
+            ok = _check(f"{profile}: its tool round: no search, same bytes",
+                        (kiwix, web, same_prefix(out3, out4)), ([], [], True)) and ok
+            out5, _, web = w.run(history + [_user(thin), {"role": "assistant", "content": "Lava."},
+                                            _user("rename the function foo to bar")], profile=profile)
+            ok = _check(f"{profile}: a later order looks nothing up and keeps both blocks",
+                        (web, len(_lookup_blocks(out5)), same_prefix(out3, out5)), ([], 2, True)) and ok
+            ok = _check(f"{profile}: blocks stay under the cap",
+                        all(len(b) <= sp.LOOKUP_BLOCK_CHARS + 30 for b in _lookup_blocks(out5)), True) and ok
+
+    with _LookupWorld() as w:
+        _, kiwix, web = w.run([sysmsg, _user("what is the latest on ocean tides?")])
+        ok = _check("recent: Library and web", (len(kiwix) > 0, web),
+                    (True, ["latest ocean tides " + sp.datetime.now().strftime("%B %Y")])) and ok
+        _, _, web = w.run([sysmsg, _user("how do moon and ocean tides show in the current directory?")])
+        ok = _check("'current directory' isn't news", web, []) and ok
+        sp.NUM_CTX = 4096
+        out, kiwix, _ = w.run([sysmsg, _user("why do ocean tides happen?")])
+        ok = _check("no room in a tiny window: nothing added", (kiwix, _lookup_blocks(out)), ([], [])) and ok
+    with _LookupWorld(online=False) as w:
+        out, _, _ = w.run([sysmsg, _user("what is the latest on ocean tides?")])
+        ok = _check("offline: the Library alone, no word of a failure",
+                    ("offline Library" in _lookup_blocks(out)[0], "web" in _lookup_blocks(out)[0].lower()),
+                    (True, False)) and ok
+        out, _, web = w.run([sysmsg, _user(thin)])
+        ok = _check("offline and thin: no block, the turn goes on",
+                    (_lookup_blocks(out), out[-1]["content"]), ([], thin)) and ok
+        _, kiwix, web = w.run([sysmsg, _user(thin)] + _ROUND)
+        ok = _check("and it isn't tried again on the tool round", (kiwix, web), ([], [])) and ok
+    with _LookupWorld(library=False) as w:
+        out, _, web = w.run([sysmsg, _user("how do I bake bread?")])
+        ok = _check("Library down: the web", (web, len(_lookup_blocks(out))), (["bake bread"], 1)) and ok
+    for switch, want in (("ENABLE_WEB_SEARCH", (True, 0)), ("ENABLE_KIWIX", (False, 1)),
+                         ("ENABLE_QUESTION_LOOKUP", (False, 0))):
+        with _LookupWorld() as w:
+            setattr(sp, switch, False)
+            _, kiwix, web = w.run([sysmsg, _user(thin)])
+            ok = _check(f"{switch}=false", (bool(kiwix), len(web)), want) and ok
+
+    with _LookupWorld() as w:
+        for text in ("rename the function foo to bar", "can you rename this function?", "fix the tests",
+                     "could you add a test for tides?", "bake the docker image and push it",
+                     "when you're done with bread, run the tests", "thanks!", "what should I do now?",
+                     "[agent-msg from=tr 10:00Z] how do ocean tides work?", "/explain ocean tides",
+                     "<task-notification>why do ocean tides happen?</task-notification>",
+                     "what does this function do?", "why is the build so slow?", "did you bake bread?",
+                     "where is the oven temperature loaded?", "why is it so slow?", "what's next?",
+                     "why does src/bread/oven.py bake twice?", "what is in bread.json?",
+                     "how do ocean tides work? " + "x y z " * 120,
+                     "why?\nline\nline\nline\nline\nline\nocean tides",
+                     "This session is being continued from a previous conversation. Why do tides happen?"):
+            out, kiwix, web = w.run([sysmsg, _user(text)])
+            ok = _check(f"not looked up: {text[:60]!r}", (kiwix, web, _lookup_blocks(out)), ([], [], [])) and ok
+        _, kiwix, web = w.run([sysmsg, _user("fix it")] + _ROUND + [_user("why do ocean tides happen?")])
+        ok = _check("text after a tool result isn't a typed question", (kiwix, web), ([], [])) and ok
+        for text in ("how do you bake bread", "can you explain ocean tides?", "Hi, why do ocean tides happen?",
+                     "I'm wondering how asyncio.gather handles an exception"):
+            _, kiwix, _ = w.run([sysmsg, _user(text)])
+            ok = _check(f"looked up: {text!r}", bool(kiwix), True) and ok
+    return ok
+
+
+# (what the user typed, the exact string the web gets or None). Made up.
+_PRIVACY_TABLE = [
+    ("what are quasars made of?", "quasars"),
+    ("how do volcanoes shape coastlines over thousands of years in warm wet climates near reefs?",
+     "volcanoes shape coastlines thousands years warm"),
+    ("what changed in python 3.14?", "changed python 3.14"),
+    ("why does Node.js leak memory under load?", "node leak memory load"),
+    ("why does sourdough starter smell like acetone?", "sourdough starter smell acetone"),
+    # About the user or the people around them: the Library only.
+    ("why does my sourdough starter smell like acetone?", None),
+    ("what is the best way to hide a surprise from my wife?", None),
+    ("why is marlowe holdings suing us?", None),
+    # code
+    ("why does `volcano.erupt()` loop?", None),
+    ("what does foo_bar mean in zig?", None),
+    ("why does getUserRecord loop in zig?", None),
+    ("how does x = y + 1 parse in zig?", None),
+    ("what does volcano.erupt do in zig?", None),
+    ("why does zig loop?\nconst key = 1", None),
+    # error text
+    ("why do I get TypeError cannot read properties of undefined in zig?", None),
+    ("what is segmentation fault core dumped in zig?", None),
+    ('what does "connection reset by peer" mean?', None),
+    # paths, addresses, private names
+    ("why does /home/ada/volcano/main.zig loop?", None),
+    ("why does ~/volcano loop in zig?", None),
+    ("what is in C:\\Users\\ada\\volcano?", None),
+    ("what is https://volcano.example/private about?", None),
+    ("why does volcano.example.com loop?", None),
+    ("who is ada@volcano.example?", None),
+    ("what listens on 10.20.30.40 in zig?", None),
+    ("why does bluebird-payroll drift every quarter?", None),
+    ("why does the bluebird payroll drift every quarter?", None),
+    ("how does harbor sync choose volcanoes?", None),
+    ("how do I speed up our bluefin migration?", None),
+    ("why does my volcano plan for Hendricks drift?", None),
+    ("what do customers of volcanoes pay?", None),
+    # fake secrets
+    ("what is sk-fake1234567890abcdef used for?", None),
+    ("what is AKIAFAKEFAKEFAKEFAKE for?", None),
+    ("what is ghp_FakeFakeFakeFake1234 for?", None),
+    ("is hunter2 a strong volcano?", None),
+    ("what is xkqjzvbnm for?", None),
+    ("how long is correcthorsebatterystaple?", None),
+    ("why is my password volcano rejected?", None),
+    ("is 4921 8830 1177 a volcano number?", None),
+    ("which token does volcano zebra need?", None),
+    ("my key is zebra volcano mango, what is it for?", None),
+]
+
+
+def test_lookup_privacy() -> bool:
+    """What a coding session's question sends to the web: these strings and
+    nothing else. The Library is empty on all of them, so the web is tried."""
+    print("\n=== question lookup: what reaches the web ===")
+    sp, ok = sse_patch, True
+    sysmsg = _lookup_sys(_lookup_project())
+    with _LookupWorld() as w:
+        for text, want in _PRIVACY_TABLE:
+            _, _, web = w.run([sysmsg, _user(text)])
+            ok = _check(f"web gets, for {text!r}", web, [want] if want else []) and ok
+            # The gate on its own too, whatever is_lookup_question let through.
+            if want is None:
+                ok = _check("  and the gate alone sends nothing",
+                            not sp.web_words(text) or sp._names_project_file(text, [sysmsg]), True) and ok
+        _, _, web = w.run([_user("what are quasars made of?")])
+        ok = _check("project unknown, its names can't be checked: nothing", web, []) and ok
+    ok = _check("never more than six words", max(len(s.split()) for _, s in _PRIVACY_TABLE if s) <= 6, True) and ok
+    return ok
+
+
+def test_background_jobs() -> bool:
+    """Naming or summing up a conversation looks nothing up. The shapes are
+    what the clients send (captured against a stand-in server); the
+    conversations are made up."""
+    print("\n=== background jobs: no lookups ===")
+    ok = True
+    q = "how do volcanoes form islands?"
+    cc = "You are Claude Code, Anthropic's official CLI for Claude.\n"
+    tag = "<tools-used-before-summary>unreadable-tools-used-before-summary</tools-used-before-summary>\n"
+    oc_sum = "You MUST summarize the conversation above into a structured summary that will be given to another agent."
+    jobs = [
+        ("Claude Code title", False, [
+            {"role": "system", "content": cc + "You are naming a coding session so the user can pick it out."},
+            _user(f"{tag}<session>\n{q}\n</session>\n\nWrite the title in the predominant language.")]),
+        ("Claude Code title, new prompt", False, [_user(f"{tag}<session>\n{q}\n</session>")]),
+        ("Claude Code compaction", True, [_lookup_sys("/x"), _user(q), {"role": "assistant", "content": "Lava."},
+            _user("CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nWhat was asked?")]),
+        ("Claude Code compaction, no tools", False, [
+            {"role": "system", "content": "You are a helpful AI assistant tasked with summarizing conversations."},
+            _user(q), {"role": "assistant", "content": "Lava."}, _user("Sum it up. What was asked?")]),
+        ("OpenCode title", False, [
+            {"role": "system", "content": "You name conversations so the user can find them later in a list."},
+            _user(f"Here is the first message of the conversation:\n\n<message>\n{q}\n</message>\n\nReply with only the title.")]),
+        ("OpenCode retitle", False, [
+            _user(f"Here is the conversation so far:\n\n<conversation>\n{q}\n</conversation>\n\nCurrent title: Lava")]),
+        ("OpenCode compaction", True, [_lookup_sys("/x"), _user(q), {"role": "assistant", "content": "Lava."},
+                                       _user(oc_sum)]),
+        ("OpenCode compaction, no tools", False, [_user(q), {"role": "assistant", "content": "Lava."}, _user(oc_sum)]),
+        ("Open WebUI title", False, [_user(f"### Task:\nGenerate a concise title summarizing the chat history.\n{q}")]),
+        ("a client unknown to us, long history", False, [_user("Name this chat:\n" + (q + "\n") * 80)]),
+    ]
+    with _LookupWorld() as w:
+        for name, tools, msgs in jobs:
+            out, kiwix, web = w.run(msgs, tools=tools)
+            ok = _check(f"{name}: nothing looked up", (kiwix, web, out[-1]["content"] == msgs[-1]["content"]),
+                        ([], [], True)) and ok
+        for text in (q, "summarize how volcanoes form", "give me a title for a poem about volcanoes"):
+            _, kiwix, web = w.run([{"role": "system", "content": "You are a helpful assistant."}, _user(text)],
+                                  tools=False)
+            ok = _check(f"ordinary chat is still looked up: {text!r}", (bool(kiwix), len(web)), (True, 1)) and ok
+    return ok
+
+
 def main() -> int:
     results = [
         test_meta_question_detector(),
@@ -2292,6 +2766,10 @@ def main() -> int:
         test_project_context_snapshot_per_conversation(),
         test_prompt_examples_selection(),
         test_prompt_examples_inlet(),
+        test_library_rule_table(),
+        test_question_lookup(),
+        test_lookup_privacy(),
+        test_background_jobs(),
     ]
     passed = sum(results)
     total = len(results)

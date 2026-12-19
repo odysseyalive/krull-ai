@@ -14,7 +14,14 @@ import re
 
 # Deterministic, no model. Word-boundary anchored so "imagine" does not read as
 # "image" and "overview" does not read as "view".
-_VIDEO = re.compile(r"\b(video|videos|youtube|watch|clip|clips|footage|trailer)\b", re.I)
+# "watch" only as a verb for something on screen, not in "watch repair".
+_VIDEO = re.compile(
+    r"\b(?:video|videos|youtube|clip|clips|footage|trailer)\b"
+    r"|\bwatch(?:ing)?\b[^.?!]*\b(?:online|live|on (?:tv|youtube|netflix))\b"
+    r"|\b(?:where|what|which)\b[^.?!]*\b(?:to|(?:can|could|should|do) (?:i|we|you)) watch\b(?! (?:for|out)\b)"
+    r"|\bwatch (?:a |an |the |this |that |some )?(?:[\w-]+ ){0,3}(?:movie|film|show|episode|match|game|launch|stream|series)s?\b",
+    re.I,
+)
 _IMAGE = re.compile(r"\b(image|images|photo|photos|picture|pictures|pic|pics|logo|diagram|screenshot|wallpaper)\b", re.I)
 _EXHAUSTIVE = re.compile(
     r"\b(exhaustive|thorough|thoroughly|deep dive|comprehensive|"

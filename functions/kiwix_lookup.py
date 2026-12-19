@@ -39,13 +39,25 @@ _STOP_WORDS = frozenset(
 )
 
 
-def _extract_keywords(text: str) -> str:
-    """Strip stop words and conversational fillers from a user query so
-    kiwix's keyword full-text search gets a clean signal. Falls back to
-    the original text if stripping leaves nothing."""
-    tokens = re.findall(r"[A-Za-z][A-Za-z'-]*", text.lower())
-    keywords = [t for t in tokens if t not in _STOP_WORDS and len(t) > 1]
-    return " ".join(keywords) if keywords else text
+# Words that do the asking and don't name the topic. Only _topic drops
+# them; the search keeps them. Same list as proxy/sse_patch.py _TOPIC_FILLER.
+_TOPIC_FILLER = frozenset(
+    """
+    about actually after again all also always another answer anything around
+    because before begin between both cause caused causes come comes compare
+    compared correctly curious currently describe did difference different during each
+    ever every everything exactly explain explanation first generally goes
+    going happen happened happening happens idea important instead keep keeps kind kinds
+    know latest learn least long lot made makes making many maybe mean meaning means
+    might more most much must never next often ok okay possible proper properly question
+    really reason recent recently right safely same say someone something sort start started
+    still take takes tell thing things think tips today tried try trying type types
+    typical typically understand use used uses using usually versus vs way
+    ways whenever whether while wonder wondering work working works wrong
+    ain aren couldn didn doesn don hadn hasn haven isn ll re shouldn ve wasn
+    weren won wouldn
+    """.split()
+)
 
 
 # URL patterns that mark Stack Exchange tag/index pages and other
@@ -99,35 +111,66 @@ def _wants_library(text: str) -> bool:
     return bool(_keywords(text))
 
 
+def _topic(text: str) -> list[str]:
+    """The question's topic words: its content words without _TOPIC_FILLER
+    and the tails of contractions. Same as proxy/sse_patch.py library_topic."""
+    words = [w.split("'")[0] for w in _keywords((text or "").replace("\u2019", "'"))]
+    words = [w for w in words if len(w) > 1 and w not in _STOP_WORDS]
+    topic = [w for w in words if w not in _TOPIC_FILLER]
+    return list(dict.fromkeys(topic or words))
+
+
+def _patterns(query: str) -> list[str]:
+    """Kiwix finds only pages that hold every word it is given, so a
+    long question finds nothing. The searches to try, in order, until enough
+    pages come back: all the content words, the topic words, and the first
+    three topic words. Same as proxy/sse_patch.py library_patterns."""
+    topic = _topic(query)
+    tries = (_keywords(query), topic, topic[:3])
+    return list(dict.fromkeys(" ".join(t) for t in tries if t)) or [query]
+
+
 def _stem(word: str) -> str:
-    """Crude suffix strip so "bake", "baked" and "baking" all match."""
+    """Crude suffix strip so "bake", "baked" and "baking" all match, and
+    "battery" and "batteries", "run" and "running"."""
     for suf in ("ing", "ed", "es", "s", "e"):
         if word.endswith(suf) and len(word) - len(suf) >= 3:
-            return word[: -len(suf)]
-    return word
+            word = word[: -len(suf)]
+            break
+    if len(word) > 3 and word[-1] == word[-2]:
+        word = word[:-1]
+    return word[:-1] + "i" if len(word) > 3 and word[-1] == "y" else word
 
 
 # "Thin" — when the Library's answer is not enough on its own, so the web
 # filter (web_search.py) searches too.
 #
-# A result is STRONG when its title + snippet shares at least half
-# (rounded up, minimum 1) of the query's distinct content words, after a
-# crude suffix strip. The Library is STRONG when at least
-# LIBRARY_STRONG_MIN of the kept results (junk links removed) are strong;
-# otherwise it is THIN. Zero results is thin. Same definition as
-# proxy/sse_patch.py library_strength; keep them in sync.
+# Judged on the question's topic words: its content words without the ones
+# that only do the asking ("how does ... work", "what's the best way to").
+# A result is STRONG when its title + snippet shares at least half of them
+# (rounded up), or at least two of them with one in the title, after a crude
+# suffix strip. So a long question doesn't need a page that repeats it.
+# The strong results must also cover the topic between them: both words of a
+# two-word topic, and more than two fifths of a longer one (four words are
+# always enough). Three pages on the Python language don't answer "python
+# snakes". The Library is STRONG when at least LIBRARY_STRONG_MIN of the kept
+# results (junk links removed) are strong; otherwise it is THIN.
+# Zero results is thin. Same definition as proxy/sse_patch.py library_matches;
+# keep them in sync.
 LIBRARY_STRONG_MIN = 2
 
 
 def _library_strength(query: str, items: list[tuple[str, str]]) -> int:
-    q = {_stem(w) for w in _keywords(query)}
-    if not q:
-        return 0
-    need = max(1, (len(q) + 1) // 2)
-    return sum(
-        1 for title, snippet in items
-        if len(q & {_stem(w) for w in _keywords(f"{title} {snippet}")}) >= need
-    )
+    topic = {_stem(w) for w in _topic(query)}
+    n = len(topic)
+    strong, covered = 0, set()
+    for title_text, snippet in items:
+        title = {_stem(w) for w in _keywords(title_text)}
+        shared = topic & (title | {_stem(w) for w in _keywords(snippet)})
+        if shared and (len(shared) >= (n + 1) // 2 or (len(shared) >= 2 and topic & title)):
+            strong += 1
+            covered |= shared
+    return strong if len(covered) >= (n if n <= 2 else min(4, n * 2 // 5 + 1)) else 0
 
 
 def _record(body: dict, query: str, items: list[tuple[str, str]]) -> None:
@@ -254,11 +297,6 @@ class Filter:
             body["_krull_library"] = {"skipped": True}
             return body
 
-        # Strip stop words and conversational fillers — kiwix is a
-        # keyword full-text search engine, not semantic, so a long
-        # natural-language question dilutes the relevance signal.
-        search_pattern = _extract_keywords(query)
-
         try:
             import aiohttp
 
@@ -266,49 +304,43 @@ class Filter:
             if not book_names:
                 return body
 
-            # Over-fetch so we have headroom to filter out junk results
-            # (tag listings, index pages, etc) and still end up with
-            # num_results actual content items.
-            params = [
-                ("pattern", search_pattern),
-                ("format", "xml"),
-                ("pageLength", str(self.valves.num_results * 4)),
-            ]
-            params.extend(("books.name", b) for b in book_names)
-            search_url = (
-                f"{self.valves.kiwix_url}/search?"
-                + urllib.parse.urlencode(params)
-            )
-
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    search_url, timeout=aiohttp.ClientTimeout(total=10)
-                ) as resp:
-                    if resp.status != 200:
-                        return body
-                    xml_text = await resp.text()
-
-            root = ET.fromstring(xml_text)
-            channel = root.find("channel")
-            if channel is None:
-                _record(body, query, [])
-                return body
-
-            raw_items = channel.findall("item")
-            if not raw_items:
-                _record(body, query, [])
-                return body
-
-            # Filter out junk: tag listings, index pages, etc. Keep up
-            # to num_results actual content items.
             items = []
-            for item in raw_items:
-                link_el = item.find("link")
-                link = link_el.text if link_el is not None else ""
-                if _is_junk_link(link):
-                    continue
-                items.append(item)
-                if len(items) >= self.valves.num_results:
+            seen = set()
+            for pattern in _patterns(query):
+                # Over-fetch so we have headroom to filter out junk results
+                # (tag listings, index pages, etc) and still end up with
+                # num_results actual content items.
+                params = [
+                    ("pattern", pattern),
+                    ("format", "xml"),
+                    ("pageLength", str(self.valves.num_results * 4)),
+                ]
+                params.extend(("books.name", b) for b in book_names)
+                search_url = (
+                    f"{self.valves.kiwix_url}/search?"
+                    + urllib.parse.urlencode(params)
+                )
+
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(
+                        search_url, timeout=aiohttp.ClientTimeout(total=10)
+                    ) as resp:
+                        if resp.status != 200:
+                            if items:
+                                break
+                            return body
+                        xml_text = await resp.text()
+
+                channel = ET.fromstring(xml_text).find("channel")
+                for item in channel.findall("item") if channel is not None else []:
+                    link = item.findtext("link") or ""
+                    if _is_junk_link(link) or (link and link in seen):
+                        continue
+                    if len(items) >= self.valves.num_results:
+                        break
+                    seen.add(link)
+                    items.append(item)
+                if len(items) >= LIBRARY_STRONG_MIN:
                     break
 
             _record(body, query, [

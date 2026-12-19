@@ -23,6 +23,13 @@ def test_video_words():
         assert router.classify(q) == router.VIDEO, q
 
 
+def test_watch_is_video_only_on_a_screen():
+    for q in ["where can I watch the eclipse", "watch the opening match online"]:
+        assert router.classify(q) == router.VIDEO, q
+    for q in ["watch repair basics", "what should I watch for when buying a used car"]:
+        assert router.classify(q) == router.TEXT, q
+
+
 def test_exhaustive_wins_over_media():
     # An exhaustive ask that also mentions images must route exhaustive, not image.
     assert router.classify("give me a comprehensive overview with images of Hawaii") == router.EXHAUSTIVE
