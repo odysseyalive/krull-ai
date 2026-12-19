@@ -6810,6 +6810,10 @@ def responses_input_to_messages(input_items):
         item_type = item.get("type", "")
         if item_type == "message":
             role = item.get("role", "user")
+            # LiteLLM sends the client's system prompt as `developer`; every
+            # filter here looks for `system`, and the engine reads both alike.
+            if role == "developer":
+                role = "system"
             content_parts = item.get("content", [])
             if isinstance(content_parts, str):
                 messages.append({"role": role, "content": content_parts})

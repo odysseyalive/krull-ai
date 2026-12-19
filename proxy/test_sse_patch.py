@@ -1643,6 +1643,36 @@ def test_client_profile_filters() -> bool:
     return ok
 
 
+def test_developer_role_is_system() -> bool:
+    """LiteLLM sends the client's system prompt as a `developer` message.
+    It must count as system: the advertised skills and the cwd are read
+    from it, a typed /skill is recognized, and filters insert after it."""
+    token = sse_patch._current_client_profile.set("opencode")
+    try:
+        prompt = ("You are an AI agent.\n<env>\n  Working directory: /tmp/proj\n</env>\n"
+                  "<available_skills><skill><id>handoff</id></skill></available_skills>")
+        msgs = sse_patch.responses_request_to_chat({"input": [
+            {"type": "message", "role": "developer",
+             "content": [{"type": "input_text", "text": prompt}]},
+            {"type": "message", "role": "user",
+             "content": [{"type": "input_text", "text": "/handoff now"}]},
+        ]})["messages"]
+        got = (
+            [m["role"] for m in msgs],
+            sse_patch._advertised_skill_ids(msgs),
+            sse_patch.extract_cwd_from_messages(msgs),
+            "<command-name>/handoff</command-name>"
+            in sse_patch.normalize_bare_slash_commands(msgs)[-1]["content"],
+            [m["content"] for m in sse_patch._insert_after_system_messages(msgs, "X")][1],
+        )
+    finally:
+        sse_patch._current_client_profile.reset(token)
+    want = (["system", "user"], {"handoff"}, "/tmp/proj", True, "X")
+    ok = got == want
+    print(f"{'OK  ' if ok else 'FAIL'}  developer role is system  expected={want}  got={got}")
+    return ok
+
+
 def test_project_context_snapshot_prefix_stable() -> bool:
     """The project-context message sits before the whole history, so it
     must render the same bytes for a retried request and for every later
@@ -2174,6 +2204,7 @@ def main() -> int:
         test_client_profile_tools_and_params(),
         test_inline_skill_load_reshape(),
         test_bare_slash_and_advertised_skills(),
+        test_developer_role_is_system(),
         test_client_profile_filters(),
         test_project_context_snapshot_prefix_stable(),
         test_project_context_snapshot_per_conversation(),
