@@ -152,7 +152,7 @@ On a Strix Halo, memory means system RAM plus the BIOS VRAM carve-out. Halogen k
 
 | Your GPU (Linux) | What it needs | Status |
 |---|---|---|
-| AMD, graphics card or integrated | The normal kernel driver | Set up for this, not run by us yet |
+| AMD, graphics card or integrated | The normal kernel driver | Run on an AMD Strix Halo with a small model; other AMD GPUs untested |
 | NVIDIA | The driver and `nvidia-container-toolkit` | **Untested** |
 | Intel, integrated or Arc | The normal kernel driver; on Arc also `KRULL_GPU_MEM_GIB=<GiB>` in `.env`, because its driver doesn't report the memory size | **Untested** |
 

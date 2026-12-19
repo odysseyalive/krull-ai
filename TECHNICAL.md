@@ -173,7 +173,7 @@ To see llama.cpp's cache and checkpoint decisions in `docker logs krull-llm`, ad
 
 ### Imported GGUFs on the GPU (Vulkan)
 
-**Nothing here has been run on a GPU yet.** The detector, the compose files and the import are tested against fake hardware. It was written with AMD Strix Halo in mind; NVIDIA and Intel are untested, and llama.cpp's own CI builds the Vulkan image without running it.
+**Run on one GPU so far:** an AMD Strix Halo (Radeon 8060S, 2026-12-19), with a 1.5B model at 32K context. All of it loaded on the GPU and answered, and both CPU-fallback warnings were checked against the engine's real log. Not run yet: a large model, a long context, a draft or vision file, a switch from the Settings page. Other AMD GPUs, NVIDIA and Intel are tested against fake hardware only, and llama.cpp's own CI builds the Vulkan image without running it.
 
 `scripts/detect-backend.sh` reads the GGUF's metadata (layers, attention heads, context limit, sliding-window and recurrent layers) and works out what the weights, vision file, draft model, cache and working memory take. It picks the longest context that fits, in steps of 8K, from the model's own limit (1M at most) down to 32K. If 32K does not fit, the model runs on the CPU. Run it without `--write` to see the numbers. The memory it counts:
 
