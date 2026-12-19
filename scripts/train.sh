@@ -87,7 +87,7 @@ confirm() {
     [[ "$a" =~ ^[Yy] ]]
 }
 
-# no_links, gpu_groups, refuse_if_engine_running: the same checks heretic.sh makes.
+# no_links, gpu_groups, refuse_if_engine_running, power_guard: as in heretic.sh.
 # shellcheck source=lib/krull-tools.sh
 source "$SCRIPT_DIR/lib/krull-tools.sh"
 
@@ -114,7 +114,7 @@ run_tool() {
     no_links "$TRAIN_DIR" "$RUNS" path
     no_links "$TRAIN_DIR" "$TWORK" path
     no_links "$HERETIC_DIR" "$HWORK" path
-    compose run --rm --user "$OWNER_UID:$OWNER_GID" "${opts[@]}" "$svc" "$@"
+    compose run --rm --label "krull.guard=$$" --user "$OWNER_UID:$OWNER_GID" "${opts[@]}" "$svc" "$@"
 }
 
 ensure_image() {
@@ -312,6 +312,7 @@ cmd_run() {
     gpu_groups
     run_tool train-gpu -- python -c 'import torch, sys; ok = torch.cuda.is_available(); print("torch", torch.__version__, "HIP", torch.version.hip, "GPU:", torch.cuda.get_device_name(0) if ok else "none visible"); sys.exit(0 if ok else 1)' \
         || die "PyTorch in krull-train sees no GPU; check /dev/kfd, the video/render group ids (KRULL_VIDEO_GID, KRULL_RENDER_GID) and the ROCm driver"
+    power_guard
     run_tool train-gpu -- python -I "$TRAINER" train --run "/runs/$name" --base "/bases/$BASE_REL" "${args[@]}"
     [ -f "$run/adapter/adapter_config.json" ] || die "the run ended without an adapter; run the same command to resume"
     echo "[+] Adapter: data/train/runs/$name/adapter"
@@ -337,6 +338,7 @@ cmd_merge() {
     refuse_if_training
     disk_question "$GB_MERGED" "merged BF16 copy"
     ensure_image
+    power_guard
     run_tool train -- python -I "$TRAINER" merge --base "/bases/$BASE_REL" --adapter "/runs/$name/adapter" --out "/work/$name-merged"
     [ -f "$TWORK/$name-merged/config.json" ] || die "the merge ended without data/train/work/$name-merged"
     echo "[+] Merged BF16 model: data/train/work/$name-merged"

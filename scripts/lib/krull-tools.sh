@@ -1,6 +1,7 @@
 # Shared by the on-demand tool scripts (scripts/heretic.sh, scripts/train.sh):
 # the symlink check before every host-side read, write or delete, the GPU
-# group ids, and the refusal while the engine holds the GPU's memory.
+# group ids, the refusal while the engine holds the GPU's memory, and the
+# power guard for the hours-long steps.
 # Needs PROJECT_DIR (physical path), ENV_FILE and die() from the caller, and
 # krull_env_get from lib/krull-backend.sh.
 
@@ -59,4 +60,19 @@ refuse_if_engine_running() {
     if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx krull-halogen; then
         die "krull-halogen is running and holds the GPU's shared memory, which $1 needs too. Stop it first with: docker stop krull-halogen, or the Engine switch in Krull Home's top bar (./krull start brings it back)"
     fi
+}
+
+# The ROG Flow Z13 GZ302EA can lose power under a long steady load. Call this
+# right before such a step (after the questions and downloads): it holds 45 W
+# and full fans until this script ends (lib/power_guard.py). Other machines
+# are left alone. The step's containers carry the label krull.guard=$$.
+power_guard() {
+    grep -qs GZ302EA /sys/class/dmi/id/product_name || return 0
+    if [ "${KRULL_POWER_GUARD:-on}" = off ]; then
+        echo "    WARNING: KRULL_POWER_GUARD=off; this laptop can lose power under a long load."
+        return 0
+    fi
+    # 9 is the caller's lock, which must not outlive it in the watcher.
+    python3 -I "$SCRIPT_DIR/lib/power_guard.py" start $$ 9>&- \
+        || die "the power guard is not on, so the step was not started (KRULL_POWER_GUARD=off runs it unprotected)"
 }

@@ -109,7 +109,7 @@ check_owner() {
     done
 }
 
-# no_links, gpu_groups, refuse_if_engine_running: shared with scripts/train.sh.
+# no_links, gpu_groups, refuse_if_engine_running, power_guard: shared with scripts/train.sh.
 # shellcheck source=lib/krull-tools.sh
 source "$SCRIPT_DIR/lib/krull-tools.sh"
 
@@ -129,7 +129,7 @@ run_tool() {
     for src in "$HERETIC_DIR" "$HERETIC_DIR/calibration" "$HERETIC_DIR/halogen-models" "$HERETIC_DIR/work"; do
         no_links "$HERETIC_DIR" "$src" path
     done
-    compose run --rm --user "$OWNER_UID:$OWNER_GID" "${opts[@]}" "$svc" "$@"
+    compose run --rm --label "krull.guard=$$" --user "$OWNER_UID:$OWNER_GID" "${opts[@]}" "$svc" "$@"
 }
 
 ensure_image() {
@@ -250,6 +250,7 @@ cmd_apply() {
     disk_question "$need" "BF16 source if not yet downloaded, plus the edited shards"
     ensure_image
     source_present || download_source
+    power_guard
     echo "[+] Applying the edit_basis on the CPU..."
     # python -I: third-party script, no site/user path, nothing loaded from the cwd.
     run_tool heretic -- python -I /opt/krull-heretic/yanauto/apply_edit_basis.py \
@@ -359,6 +360,7 @@ cmd_run() {
         || die "the GPU step (no network) cannot see all the data this config reads; run ./krull heretic fetch --source $src --name $name --config $cfg, then run again"
     run_tool heretic-gpu -- python -c 'import torch, sys; ok = torch.cuda.is_available(); print("torch", torch.__version__, "HIP", torch.version.hip, "GPU:", torch.cuda.get_device_name(0) if ok else "none visible"); sys.exit(0 if ok else 1)' \
         || die "PyTorch in krull-heretic sees no GPU; check /dev/kfd, the video/render group ids (KRULL_VIDEO_GID, KRULL_RENDER_GID) and the ROCm driver"
+    power_guard
     # --model-action save fixes the only action, so Heretic never offers to
     # upload to Hugging Face (it would fail with no network anyway).
     run_tool heretic-gpu -w "/heretic/runs/$name" -e "HERETIC_CONFIG_FILE=$CFG_IN" -- \
@@ -450,6 +452,7 @@ cmd_quant() {
     no_links "$BASE" "$marker" path
     rm -f -- "$marker"
     (set -o noclobber; : > "$marker")
+    power_guard
     run_tool halogen-quant -- halogen quant "/finetunes/$name-bf16" --name "$name" "${args[@]}" "${yes_flag[@]}"
     for f in "$name.hgn" "$name-ngram.hgn"; do
         [ -f "$BASE/$f" ] || die "halogen quant ended without data/heretic/halogen-models/$f; re-run the same command to resume"
