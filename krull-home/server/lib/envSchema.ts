@@ -99,12 +99,30 @@ export const ENV_SCHEMA: EnvField[] = [
   },
   {
     key: "KRULL_UNCENSORED",
-    label: "Uncensored Mistral 5 Nano",
+    label: "Uncensored version",
     description:
-      "1 makes chat, krull-claude and krull-opencode use the uncensored version of an imported Mistral 5 Nano; empty or 0 the normal one. Applies on the next ./krull start.",
+      "1 uses the uncensored version of the active imported model, when its folder has an add-on for it; empty or 0 the normal one. The buttons under Imported models set it. Applies on the next ./krull start.",
     kind: "text",
     group: "Engine",
     affects: [],
+  },
+  {
+    key: "KRULL_ADDON",
+    label: "LoRA add-on",
+    description:
+      "Another LoRA add-on of the active imported GGUF, by its path in the model's folder; empty for none. The buttons under Imported models set it. Applies on the next ./krull start.",
+    kind: "text",
+    group: "Engine",
+    affects: [],
+  },
+  {
+    key: "KRULL_LORA_FILE",
+    label: "LoRA add-on in use",
+    description: `The add-on llama.cpp loads with the model, relative to data/models. ${DETECTED}`,
+    kind: "text",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
   },
   {
     key: "KRULL_GGUF_CPU",

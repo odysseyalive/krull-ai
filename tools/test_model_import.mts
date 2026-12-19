@@ -17,6 +17,7 @@ process.on("exit", () => fs.rmSync(repo, { recursive: true, force: true }));
 fs.mkdirSync(path.join(repo, "data"));
 fs.writeFileSync(path.join(repo, ".env"), "");
 process.env.KRULL_REPO = repo;
+fs.cpSync(new URL("../scripts", import.meta.url).pathname, path.join(repo, "scripts"), { recursive: true });
 const lib = await import("../krull-home/server/lib/modelImport.js");
 
 let passed = 0;
@@ -72,7 +73,7 @@ const gguf = (arch: string, size: number): Buffer => {
   const head = Buffer.from("GGUF\x03\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0", "latin1");
   return Buffer.concat([head, text("general.architecture"), Buffer.from([8, 0, 0, 0]), text(arch), Buffer.alloc(size)]);
 };
-async function importAll(name: string, content: Record<string, Buffer>): Promise<{ state: string; error: string | null }> {
+async function importAll(name: string, content: Record<string, Buffer>): Promise<{ state: string; error: string | null; notes: string[] }> {
   const list = Object.entries(content).map(([p, b]) => ({ path: p, bytes: b.length }));
   const { id } = await lib.startImport({ name, files: list }, true);
   for (const [p, b] of Object.entries(content)) await lib.writeSlice(id!, p, 0, b.length, Readable.from([b]));
@@ -100,6 +101,111 @@ await check("a draft model under an ordinary name is refused by its metadata", a
   assert.ok(!fs.existsSync(path.join(repo, "data/models/hidden-draft")));
 });
 
+/* ---------- What the files say about themselves ---------- */
+
+type Dims = Record<string, number[]>;
+const u64 = (n: number) => {
+  const b = Buffer.alloc(8);
+  b.writeBigUInt64LE(BigInt(n));
+  return b;
+};
+const u32 = (n: number) => u64(n).subarray(0, 4);
+const str = (s: string) => Buffer.concat([u64(Buffer.byteLength(s)), Buffer.from(s)]);
+/** A whole small GGUF: text and number metadata, F32 tensors that share their data. */
+const real = (kv: Record<string, string | number>, tensors: Dims = {}, size = 64): Buffer =>
+  Buffer.concat([
+    Buffer.from("GGUF"), u32(3), u64(Object.keys(tensors).length), u64(Object.keys(kv).length),
+    ...Object.entries(kv).map(([k, v]) => Buffer.concat([str(k), typeof v === "string" ? Buffer.concat([u32(8), str(v)]) : Buffer.concat([u32(4), u32(v)])])),
+    ...Object.entries(tensors).map(([k, d]) => Buffer.concat([str(k), u32(d.length), ...d.map(u64), u32(0), u64(0)])),
+    Buffer.alloc(size),
+  ]);
+const W = "blk.0.attn_output.weight";
+const MODEL = real({ "general.architecture": "llama", "general.name": "Base 8B", "llama.context_length": 8192, "llama.block_count": 2, "llama.embedding_length": 64, "llama.attention.head_count": 4 }, { [W]: [64, 64] }, 9000);
+const DRAFT = real({ "general.architecture": "dflash", "dflash.context_length": 8192, "dflash.block_count": 1, "dflash.embedding_length": 64, "dflash.attention.head_count": 4 });
+const VISION = real({ "general.architecture": "clip", "general.type": "mmproj" });
+const loraOf = (name: string, arch = "llama", width = 64) =>
+  real({ "general.architecture": arch, "general.type": "adapter", "adapter.type": "lora", ...(name ? { "general.name": name } : {}) }, { [`${W}.lora_a`]: [width, 2], [`${W}.lora_b`]: [2, 64] });
+/** What the page sends: the list as one JSON line, then each file's first bytes. */
+const look = (name: string, content: Record<string, Buffer>, open = false, head = (b: Buffer) => b.length) => {
+  const list = Object.entries(content).map(([p, b]) => ({ path: p, bytes: b.length, head: head(b) }));
+  return lib.startImport(Readable.from([Buffer.from(`${JSON.stringify({ name, files: list })}\n`), ...Object.values(content).map((b) => b.subarray(0, head(b)))]), open);
+};
+const leftovers = () => fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("krull-look-"));
+const before = leftovers();
+
+await check("preview: misnamed draft and vision files, a LoRA in a subfolder, and what the machine will do", async () => {
+  const p = await look("seen", { "big.gguf": MODEL, "fast.gguf": DRAFT, "eyes.gguf": VISION, "more/a.gguf": loraOf("Base 8B Abliterated LoRA"), "style.gguf": loraOf("Pirate talk") });
+  assert.deepEqual([p.main, p.draft, p.mmproj], ["big.gguf", "fast.gguf", "eyes.gguf"]);
+  assert.deepEqual(p.loras!.map((l) => [l.path, l.name, l.uncensored]).sort(), [["more/a.gguf", "Base 8B Abliterated LoRA", true], ["style.gguf", "Pirate talk", false]]);
+  assert.match(p.verdict.why, /^Runs (on your [CG]PU )?with llama\.cpp.* Found: draft model, image support, uncensored add-on, 1 other add-on\.$/);
+  assert.ok(!fs.existsSync(path.join(repo, "data/models/seen")));
+});
+await check("preview: a LoRA for another model, of another size, or damaged is left out with the reason, and not copied", async () => {
+  for (const [bad, why] of [[loraOf("x", "qwen4"), /another kind of model \(qwen4; this one is llama\)/], [loraOf("x", "llama", 48), /another size/], [loraOf("x").subarray(0, 90), /cannot be read/]] as const) {
+    const p = await look("unfit", { "m.gguf": MODEL, "x-lora.gguf": bad });
+    assert.equal(p.main, "m.gguf");
+    assert.ok(!p.loras?.length);
+    assert.match(p.notes.join(" "), why);
+    assert.deepEqual(p.files.map((f) => f.path), ["m.gguf"]);
+  }
+});
+await check("preview: a PEFT add-on is named and explained; alone, or a LoRA alone, is refused", async () => {
+  const peft = { "lora/adapter_model.safetensors": Buffer.from("x"), "lora/adapter_config.json": Buffer.from('{"peft_type":"LORA"}') };
+  const p = await look("peft", { "m.gguf": MODEL, ...peft });
+  assert.match(p.notes.join(" "), /adapter_model\.safetensors is a LoRA add-on in Hugging Face \(PEFT\) format.*GGUF/);
+  assert.ok(!p.files.some((f) => f.path.endsWith(".safetensors")));
+  await assert.rejects(look("peft", peft), /\(PEFT\) format, not a model/);
+  await assert.rejects(look("alone", { "innocent.gguf": loraOf("x") }), /only has a LoRA add-on \(innocent\.gguf\)/);
+  refused({ "adapter_model.bin": 5, "adapter_config.json": 5 }, /\(PEFT\) format, not a model/);
+});
+await check("preview: damaged model headers and wrong bodies are refused plainly, and nothing is left behind", async () => {
+  await assert.rejects(look("bad", { "m.gguf": MODEL.subarray(0, 60) }), /"m\.gguf" cannot be read as a GGUF file: cut short/);
+  await assert.rejects(look("bad", { "m.gguf": Buffer.alloc(900) }), /not a GGUF file/);
+  const raw = (line: string, ...rest: string[]) => lib.startImport(Readable.from([line, ...rest].map((x) => Buffer.from(x))), false);
+  await assert.rejects(raw("{"), /file list is missing/);
+  await assert.rejects(raw("nonsense\n"), /not JSON/);
+  await assert.rejects(raw('{"name":"x","files":[{"path":"m.gguf","bytes":9,"head":99}]}\n'), /wrong head size/);
+  await assert.rejects(raw('{"name":"x","files":[{"path":"m.gguf","bytes":9,"head":9}]}\n', "GG"), /cut short/);
+  await assert.rejects(raw('{"name":"x","files":[{"path":"../m.gguf","bytes":9,"head":9}]}\n', "GGUFGGUFG"), /not a plain path/);
+  await assert.rejects(raw('{"name":"../x","files":[{"path":"m.gguf","bytes":9,"head":9}]}\n', "GGUFGGUFG"), /The name may use/);
+  assert.deepEqual(leftovers(), before);
+});
+await check("preview: a header longer than the part sent is said to be checked later, not refused", async () => {
+  const p = await look("long", { "m.gguf": MODEL }, false, (b) => Math.min(b.length, 80));
+  assert.equal(p.main, "m.gguf");
+  assert.match(p.notes.join(" "), /could not be worked out before the copy/);
+});
+await check("an import records the vision file and the LoRAs that fit, from the copied files", async () => {
+  const content = { "big.gguf": MODEL, "fast.gguf": DRAFT, "eyes.gguf": VISION, "more/a.gguf": loraOf("", "llama"), "more/uncensored-b.gguf": loraOf("") };
+  const { id } = await look("whole", content, true);
+  for (const [p, b] of Object.entries(content)) await lib.writeSlice(id!, p, 0, b.length, Readable.from([b]));
+  await lib.finishImport(id!);
+  let s = await lib.importStatus(id!);
+  while (s.state === "verifying") {
+    await new Promise((r) => setTimeout(r, 50));
+    s = await lib.importStatus(id!);
+  }
+  assert.equal(s.state, "done", s.error ?? "");
+  const m = JSON.parse(fs.readFileSync(path.join(repo, "data/models/whole/krull-model.json"), "utf8"));
+  assert.deepEqual([m.main, m.draft, m.mmproj], ["big.gguf", "fast.gguf", "eyes.gguf"]);
+  assert.deepEqual(m.loras.map((l: { path: string; uncensored: boolean }) => [l.path, l.uncensored]), [["more/a.gguf", false], ["more/uncensored-b.gguf", true]]);
+});
+await check("a LoRA that turns out not to fit after the copy is kept out of the manifest, and said so", async () => {
+  const s = await importAll("late", { "m.gguf": MODEL, "x-lora.gguf": loraOf("x", "qwen4") });
+  assert.equal(s.state, "done", s.error ?? "");
+  assert.match(s.notes.join(" "), /another kind of model/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(repo, "data/models/late/krull-model.json"), "utf8")).loras, undefined);
+});
+await check("LoRAs beside a Halogen pack or Mistral 5 Nano are left out; more than one folder down too", () => {
+  const h = lib.classify(files({ "m.hgn": 9, "tokenizer/t.json": 1, "x-lora.gguf": 2 }));
+  assert.equal(h.format, "hgn");
+  assert.match(h.notes.join(" "), /Halogen cannot use/);
+  assert.ok(!h.files.some((f) => f.path === "x-lora.gguf"));
+  const g = lib.classify(files({ "m.gguf": 9, "a/b/x-lora.gguf": 2, "a/y lora.gguf": 2 }));
+  assert.equal(g.adapters, undefined);
+  assert.match(g.notes.join(" "), /rename it.*more than one folder down/);
+});
+
 await check("switching models replaces the vision and draft files and keeps the tuning flags", () => {
   const tail = ["--host", "0.0.0.0", "--port", "8090", "-ngl", "auto", "--spec-type", "ngram-mod", "-ub", "1024"];
   const old = ["-m", "/models/a/a.gguf", "--mmproj", "/models/a/mmproj.gguf", "--model-draft", "/models/a/d.gguf", "--spec-type", "draft-dflash", "-c", "65536", ...tail];
@@ -107,6 +213,9 @@ await check("switching models replaces the vision and draft files and keeps the 
   assert.deepEqual(plain, ["-m", "/models/b/b.gguf", "-c", "32768", ...tail]);
   const back = lib.llamaCommand(plain, { KRULL_MODEL_FILE: "a/a.gguf", KRULL_CONTEXT: "65536", KRULL_MMPROJ_FILE: "a/mmproj.gguf", KRULL_DRAFT_FILE: "a/d.gguf", KRULL_DRAFT_TYPE: "draft-dflash" });
   assert.deepEqual(back, old);
+  const lora = lib.llamaCommand(old, { KRULL_MODEL_FILE: "b/b.gguf", KRULL_CONTEXT: "1", KRULL_LORA_FILE: "b/x.gguf", KRULL_DRAFT_FILE: "b/d.gguf", KRULL_DRAFT_TYPE: "draft-dflash", KRULL_DRAFT_N_MAX: "6" });
+  assert.deepEqual(lora, ["-m", "/models/b/b.gguf", "--lora", "/models/b/x.gguf", "--model-draft", "/models/b/d.gguf", "--spec-type", "draft-dflash", "--spec-draft-n-max", "6", "-c", "1", ...tail]);
+  assert.deepEqual(lib.llamaCommand(lora, { KRULL_MODEL_FILE: "b/b.gguf", KRULL_CONTEXT: "1" }), ["-m", "/models/b/b.gguf", "-c", "1", ...tail]);
 });
 
 const PARTS = { "consolidated-00001-of-00002.safetensors": 90, "consolidated-00002-of-00002.safetensors": 10 };
@@ -141,7 +250,6 @@ await check("both versions can be chosen, normal unless asked", async () => {
   const s = await importAll("nano", nanoFiles({ dim: 3072, n_layers: 72, moe: { num_experts: 512 } }));
   assert.equal(s.state, "done", s.error ?? "");
   // A stand-in for the hardware check: the real one is tested by tools/test_detect_backend.sh.
-  fs.mkdirSync(path.join(repo, "scripts"));
   const detect = (file: string, note: string) =>
     fs.writeFileSync(path.join(repo, "scripts/detect-backend.sh"), `echo KRULL_BACKEND=crucible; echo KRULL_MODEL_FILE=${file}; echo "# ${note}" >&2\n`);
   detect("nano/consolidated.safetensors.index.json", "");
@@ -163,6 +271,29 @@ await check("both versions can be chosen, normal unless asked", async () => {
   detect("", "imported model nano needs 80 GiB of unified memory on Crucible and this machine has 62; using the engine picked above");
   assert.match((await lib.useImported("nano")).message, /did not pick it: .*needs 80 GiB/);
   await assert.rejects(lib.useImported("with-draft", true), /no uncensored version/);
+});
+await check("a GGUF's versions: normal, uncensored, or one other add-on, never two", async () => {
+  const listed = async (n = "whole") => (await lib.listImported()).models.find((m) => m.name === n)!;
+  // The stand-in answers as the real check would; the engine in .env is another one, so no container is touched.
+  fs.writeFileSync(path.join(repo, "scripts/detect-backend.sh"), `. "${envFile}"; echo KRULL_BACKEND=vulkan; echo KRULL_MODEL_FILE=whole/big.gguf
+if [ "$KRULL_UNCENSORED" = 1 ]; then echo KRULL_LORA_FILE=whole/more/uncensored-b.gguf; elif [ -n "$KRULL_ADDON" ]; then echo KRULL_LORA_FILE=whole/$KRULL_ADDON; fi\n`);
+  fs.writeFileSync(envFile, "KRULL_BACKEND=\n");
+  assert.deepEqual((await listed()).uncensored, { available: true, active: false });
+  assert.deepEqual((await listed()).addons, [{ path: "more/a.gguf", name: "a", active: false }]);
+  await lib.useImported("whole", true);
+  assert.match(env(), /^KRULL_UNCENSORED=1$/m);
+  assert.deepEqual((await listed()).uncensored, { available: true, active: true });
+  await lib.useImported("whole", false, "more/a.gguf");
+  assert.match(env(), /^KRULL_UNCENSORED=0$/m);
+  assert.match(env(), /^KRULL_ADDON=more\/a\.gguf$/m);
+  assert.equal((await listed()).addons![0].active, true);
+  assert.equal((await listed()).uncensored!.active, false);
+  await lib.useImported("whole");
+  assert.match(env(), /^KRULL_ADDON=$/m);
+  for (const bad of ["nosuch.gguf", "../whole/more/a.gguf", "$(id)"]) await assert.rejects(lib.useImported("whole", false, bad), /no such add-on/);
+  // An old manifest has no versions and no new fields.
+  const old = await listed("with-draft");
+  assert.deepEqual([old.uncensored, old.addons], [undefined, undefined]);
 });
 await check("Crucible only where a Strix Halo is, with the reason elsewhere", () => {
   const here = { backend: "strata", strixHalo: false, activeModel: null, uncensored: false } as const;
