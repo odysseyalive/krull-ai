@@ -5,9 +5,10 @@
  *
  * Accepted (see ACCEPTED_FORMATS, which the page shows as a table):
  *   GGUF            one *.gguf, or a complete split set *-0000k-of-0000N.gguf,
- *                   plus optional mmproj*.gguf and one optional draft model
- *                   (DRAFT_NAME): llama.cpp, any machine, on the GPU
- *                   (krull-llm-vulkan) when it fits, else the CPU (krull-llm).
+ *                   plus an optional vision file, one optional draft model and
+ *                   any number of LoRA add-ons: llama.cpp, any machine, on the
+ *                   GPU (krull-llm-vulkan) when it fits, else the CPU
+ *                   (krull-llm). The three extras may sit one folder down.
  *   Halogen HGN     one main *.hgn (not -ngram/-drafter*\/-vision) plus
  *                   tokenizer/; optional n-gram, drafter and vision files;
  *                   sha256.txt verified when present: halogen-flash-server
@@ -22,6 +23,14 @@
  * and never uploaded. README/LICENSE and small text metadata (*.json, *.txt,
  * *.md, *.jinja, *.yaml) are kept.
  *
+ * What each GGUF is comes from its header, read by scripts/lib/model_files.py,
+ * and from its name only when the header was not there to read. The page sends
+ * the start of each file with the list (receiveHeads); they go into a temp
+ * folder as sparse stand-ins of the full size, so the preview can run the same
+ * header checks, and the same scripts/detect-backend.sh that decides at every
+ * start, on a model that is not copied yet. Finish reads the copied files
+ * again, and that answer is the one krull-model.json records.
+ *
  * Root never touches data/models: every mkdir, write, hash, rename and
  * delete there runs in a node child as the repo owner (repoOwner.ts), the
  * same drop the Grow page uses, with each path component checked by lstat
@@ -33,16 +42,17 @@
  * data/models/.import-<id>/ with the manifest saved inside, so a restart can
  * resume or clean up. Each file arrives as slices: PUT ...?path=&offset=,
  * appended only when offset equals the bytes already on disk (otherwise 409
- * with the real size), capped at the declared size. Finish checks sizes,
- * GGUF magic, that the main GGUF is not a draft model, and sha256.txt, writes
+ * with the real size), capped at the declared size. Finish checks sizes, what
+ * each GGUF is, that each add-on fits the model, and sha256.txt, writes
  * krull-model.json and renames the folder into place in one step.
  */
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { PassThrough, type Readable } from "node:stream";
-import { type Owner, dropTo, repoOwner, OwnerError } from "./repoOwner.js";
+import { PassThrough, Readable } from "node:stream";
+import { IS_ROOT, type Owner, dropTo, repoOwner, OwnerError } from "./repoOwner.js";
 import { DEFAULT_MODEL, HGN_DIR, readEngineConfig } from "./models.js";
 import { readEnvFile, getValue } from "./envFile.js";
 import { type EngineContainer, getContainerState, recreateEngine, stopEngine } from "./docker.js";
@@ -59,7 +69,7 @@ export const ACCEPTED_FORMATS = [
   {
     format: "GGUF",
     recognisedBy:
-      "One .gguf file, or every part of a split model (name-00001-of-00003.gguf and so on). An mmproj .gguf vision file may sit beside it, and one smaller draft model whose name says so (draft, dflash, eagle3 and the like).",
+      "One .gguf file, or every part of a split model (name-00001-of-00003.gguf and so on). A vision file (mmproj), one smaller draft model and LoRA add-ons may sit beside it or one folder down. Krull reads what each file is from the file itself.",
     engine: "llama.cpp",
     runsOn: "Any machine: on the GPU (AMD, NVIDIA or Intel) when it fits its memory, otherwise on the CPU.",
   },
@@ -80,7 +90,7 @@ export const ACCEPTED_FORMATS = [
 ];
 
 export const REFUSED_FORMATS =
-  "Not accepted: other Hugging Face safetensors folders, Ollama model folders, and Strata packs (Strata installs its own).";
+  "Not accepted: other Hugging Face safetensors folders, LoRA add-ons that are not GGUF files, Ollama model folders, and Strata packs (Strata installs its own).";
 
 /** Folder and file names: plain, no leading dot (staging is .import-*), as detect-backend.sh requires. */
 const NAME_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
@@ -113,12 +123,39 @@ export interface Classified {
   main: string;
   /** GGUF only: the draft model beside it (speculative decoding), never the main file. */
   draft?: string;
+  /** GGUF only: its vision file. */
+  mmproj?: string;
+  /** GGUF only: files that are LoRA add-ons, not yet checked against the model. */
+  adapters?: string[];
+  /** GGUF only: the LoRA add-ons that fit the model. One at a time can be used, none by default. */
+  loras?: Lora[];
+  /** What was left out, and why, in plain words. */
+  notes: string[];
   /** Mistral 5 Nano only: the add-on file its uncensored version needs. */
   ablate?: string;
   files: ManifestFile[];
   skipped: Array<{ path: string; reason: string }>;
   totalBytes: number;
 }
+
+/** A LoRA add-on as krull-model.json lists it. */
+export interface Lora {
+  path: string;
+  name: string;
+  /** True only with evidence (KNOWN_UNCENSORING and the rules beside it in model_files.py). */
+  uncensored: boolean;
+  evidence?: string;
+}
+
+/** What model_files.py says a file is. `short`: only its start was there to read. */
+interface Fact {
+  kind?: "model" | "draft" | "mmproj" | "adapter" | "peft" | "part" | "other";
+  arch?: string;
+  name?: string;
+  error?: string;
+  short?: boolean;
+}
+type Facts = Record<string, Fact>;
 
 /* ---------- Classification ---------- */
 
@@ -132,6 +169,11 @@ const SPLIT_RE = /^(.+)-(\d{5})-of-(\d{5})\.gguf$/i;
  * with MTP layers). A draft runs only beside the model it was made for.
  */
 const DRAFT_NAME = /(^|[-_.\s])(draft(er)?|dflash\d?|eagle3|dspark|lilicorr|speculator)([-_.\s]|$)|^mtp[-_.]/i;
+/** File names used only when the header could not be read. */
+const MMPROJ_NAME = /^mmproj/i;
+const LORA_NAME = /(^|[-_.\s])(q?lora|adapter)([-_.\s]|$)/i;
+/** A LoRA as Hugging Face's PEFT library saves it. The .bin and .pt ones are never opened. */
+const PEFT_NAME = /^adapter_(model|config)([-_.].*)?\.(safetensors|bin|pt|json)$/i;
 const HGN_SIDE = /(-ngram|-drafter[^/]*|-vision)\.hgn$/i;
 /** Mistral 5 Nano as Mistral publishes it; the index is the manifest's main file. */
 const CRUCIBLE_INDEX = "consolidated.safetensors.index.json";
@@ -165,13 +207,20 @@ export function checkName(name: unknown): string {
   return name;
 }
 
+/** A path Krull can hand to the engine: plain names, at most one folder down. */
+function usable(p: string): boolean {
+  const parts = p.split("/");
+  return parts.length <= 2 && parts.every((s) => MAIN_RE.test(s) && s !== "." && s !== "..");
+}
+
 /** Folder name to a default model name: unsafe characters become dashes. */
 export function defaultName(folder: string): string {
   const n = folder.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[.-]+/, "").slice(0, 64);
   return n || "imported-model";
 }
 
-export function classify(input: unknown): Classified {
+/** The chosen folder's file list, checked: plain paths, whole sizes, no doubles. */
+function fileList(input: unknown): ManifestFile[] {
   if (!Array.isArray(input) || input.length === 0) {
     throw new ImportError(400, "The chosen folder has no files.");
   }
@@ -179,7 +228,7 @@ export function classify(input: unknown): Classified {
     throw new ImportError(422, `The folder has ${input.length} files; a model folder has far fewer. Choose the model's own folder.`, { code: "refused" });
   }
   const seen = new Set<string>();
-  const all: ManifestFile[] = input.map((f: { path?: unknown; bytes?: unknown }) => {
+  return input.map((f: { path?: unknown; bytes?: unknown }) => {
     const p = checkPath(f?.path);
     const bytes = f?.bytes;
     if (typeof bytes !== "number" || !Number.isInteger(bytes) || bytes < 0 || bytes > MAX_BYTES) {
@@ -189,13 +238,30 @@ export function classify(input: unknown): Classified {
     seen.add(p);
     return { path: p, bytes };
   });
+}
 
+export function classify(input: unknown, facts: Facts = {}): Classified {
+  const all = fileList(input);
+  const seen = new Set(all.map((f) => f.path));
+  const notes: string[] = [];
   const refuse = (reason: string): never => {
     throw new ImportError(422, reason, { code: "refused" });
   };
   const has = (re: RegExp) => all.some((f) => re.test(f.path));
   const safetensors = has(/\.safetensors$/i) || has(/(^|\/)pytorch_model[^/]*\.bin$/i);
   const ollama = has(/(^|\/)blobs\/sha256[-:][0-9a-f]+$/i) || has(/(^|\/)manifests\/registry\.ollama\.ai\//i);
+
+  /** What a GGUF is: its own header first, its name when that was not read. */
+  const kindOf = (p: string): string => {
+    const base = p.split("/").pop()!;
+    const kind = facts[p]?.kind;
+    // A draft can be an ordinary small model, so there the name still counts.
+    if (kind === "model") return DRAFT_NAME.test(base) ? "draft" : "model";
+    if (kind && kind !== "part") return kind;
+    if (MMPROJ_NAME.test(base)) return "mmproj";
+    if (kind !== "part" && LORA_NAME.test(base)) return "adapter";
+    return DRAFT_NAME.test(base) ? "draft" : "model";
+  };
 
   const crucible = [CRUCIBLE_INDEX, "params.json", "tekken.json"].every((p) => seen.has(p));
 
@@ -206,13 +272,20 @@ export function classify(input: unknown): Classified {
     const base = parts[parts.length - 1];
     if (parts.some((s) => s.startsWith("."))) skipped.push({ path: f.path, reason: "hidden (cache or git data)" });
     else if (IMAGE_EXT.test(base)) skipped.push({ path: f.path, reason: "image" });
+    else if ((PEFT_NAME.test(base) || facts[f.path]?.kind === "peft") && !META_EXT.test(base)) {
+      skipped.push({ path: f.path, reason: "LoRA add-on in Hugging Face format; llama.cpp needs it as a GGUF file" });
+    } else if (/\.gguf$/i.test(base) && kindOf(f.path) === "other") skipped.push({ path: f.path, reason: "not a model, vision file or LoRA add-on" });
     else if (/\.(gguf|hgn)$/i.test(base) || parts[0] === "tokenizer" || (crucible && (CRUCIBLE_PART.test(f.path) || f.path === CRUCIBLE_ABLATE)) || DOC_NAME.test(base) || META_EXT.test(base)) files.push(f);
     else skipped.push({ path: f.path, reason: "not used by the engine" });
   }
 
   const top = (re: RegExp) => files.filter((f) => !f.path.includes("/") && re.test(f.path));
-  const nested = files.filter((f) => f.path.includes("/") && /\.(gguf|hgn)$/i.test(f.path));
-  const ggufs = top(/\.gguf$/i);
+  const extras = (kind: string) =>
+    files.filter((f) => /\.gguf$/i.test(f.path) && kindOf(f.path) === kind).sort((a, b) => a.path.split("/").length - b.path.split("/").length);
+  const nested = files.filter((f) => f.path.includes("/") && (/\.hgn$/i.test(f.path) || (/\.gguf$/i.test(f.path) && kindOf(f.path) === "model")));
+  let loras = extras("adapter");
+  const peft = all.filter((f) => PEFT_NAME.test(f.path.split("/").pop()!) || facts[f.path]?.kind === "peft");
+  const ggufs = top(/\.gguf$/i).filter((f) => kindOf(f.path) !== "adapter");
   const hgns = top(/\.hgn$/i);
 
   if (ggufs.length && hgns.length) refuse("This folder holds both GGUF and Halogen files. Choose a folder with one model.");
@@ -220,6 +293,12 @@ export function classify(input: unknown): Classified {
   if (!ggufs.length && !hgns.length && !crucible) {
     if (nested.length) {
       refuse(`The model files sit in a subfolder (${nested[0].path}). Choose that subfolder instead.`);
+    }
+    if (loras.length) {
+      refuse(`This folder only has a LoRA add-on (${loras[0].path}), not the model it changes. Put it in the model's folder and choose that folder.`);
+    }
+    if (peft.length) {
+      refuse("This is a LoRA add-on in Hugging Face (PEFT) format, not a model. llama.cpp needs the add-on as a GGUF file, in the folder of a GGUF model it was made for.");
     }
     if (ollama) refuse("This is an Ollama model folder. Krull no longer uses Ollama; import the model as a GGUF file instead.");
     if (safetensors) {
@@ -232,6 +311,16 @@ export function classify(input: unknown): Classified {
   let main: string;
   let draft: string | undefined;
   let ablate: string | undefined;
+  let mmproj: string | undefined;
+  if (loras.length && (crucible || hgns.length)) {
+    const engine = crucible ? "Crucible" : "Halogen";
+    notes.push(`${loras.map((f) => f.path).join(", ")} is left out: ${engine} cannot use GGUF LoRA add-ons.`);
+    for (const f of loras) {
+      files.splice(files.indexOf(f), 1);
+      skipped.push({ path: f.path, reason: `${engine} cannot use it` });
+    }
+    loras = [];
+  }
   if (crucible) {
     format = "crucible";
     main = CRUCIBLE_INDEX;
@@ -245,22 +334,52 @@ export function classify(input: unknown): Classified {
     if (files.some((f) => f.path === CRUCIBLE_ABLATE)) ablate = CRUCIBLE_ABLATE;
   } else if (ggufs.length) {
     format = "gguf";
-    const weights = ggufs.filter((f) => !/^mmproj/i.test(f.path));
+    // Only-a-draft and only-vision folders are told apart by what is at the top.
+    const weights = ggufs.filter((f) => kindOf(f.path) !== "mmproj");
     if (!weights.length) refuse("This folder only has an mmproj vision file, not the model itself.");
-    const drafts = weights.filter((f) => DRAFT_NAME.test(f.path));
-    const models = weights.filter((f) => !DRAFT_NAME.test(f.path));
+    const models = weights.filter((f) => kindOf(f.path) !== "draft");
+    let drafts = weights.filter((f) => kindOf(f.path) === "draft");
     if (!models.length) {
-      refuse(`This folder only has a draft model (${drafts[0].path}), not the model it speeds up. Choose a folder with both.`);
+      const arch = facts[drafts[0].path]?.arch;
+      refuse(
+        arch && !DRAFT_NAME.test(drafts[0].path)
+          ? `${drafts[0].path} is a draft model (${arch}), not the model itself. Choose a folder with both.`
+          : `This folder only has a draft model (${drafts[0].path}), not the model it speeds up. Choose a folder with both.`,
+      );
+    }
+    for (const f of [...ggufs, ...extras("mmproj"), ...extras("draft")]) {
+      const bad = facts[f.path];
+      if (bad?.error && !bad.short) refuse(`"${f.path}" cannot be read as a GGUF file: ${bad.error}. Download it again.`);
     }
     if (drafts.length > 1) {
       refuse(`This folder holds ${drafts.length} draft model files (${drafts.map((f) => f.path).join(", ")}). Krull uses one, in a single file.`);
     }
+    if (!drafts.length) {
+      drafts = extras("draft").filter((f) => f.path.split("/").length === 2);
+      if (drafts.length > 1) notes.push(`${drafts.slice(1).map((f) => f.path).join(", ")}: not used. Krull uses one draft model, ${drafts[0].path}.`);
+    }
     draft = drafts[0]?.path;
     if (draft && drafts[0].bytes >= models.reduce((a, f) => a + f.bytes, 0)) {
-      refuse(`"${draft}" is named as a draft model but is not smaller than the model beside it. Rename the files so only the draft says so.`);
+      refuse(`"${draft}" is a draft model by its name or metadata but is not smaller than the model beside it. Rename the files so only the draft says so.`);
     }
-    if (draft && !MAIN_RE.test(draft)) {
+    if (draft && !usable(draft)) {
       refuse(`The draft model's file name "${draft}" has characters Krull cannot use. Rename it to letters, digits, dot, dash and underscore.`);
+    }
+    const visions = extras("mmproj").filter((f) => f.path.split("/").length <= 2);
+    mmproj = visions.find((f) => usable(f.path))?.path;
+    if (visions.length && !mmproj) notes.push(`Images will not work: the vision file's name "${visions[0].path}" has characters Krull cannot use. Rename it to letters, digits, dot, dash and underscore.`);
+    else if (visions.length > 1) notes.push(`${visions.filter((f) => f.path !== mmproj).map((f) => f.path).join(", ")}: not used. Krull uses one vision file, ${mmproj}.`);
+    loras = loras.filter((f) => {
+      if (usable(f.path)) return true;
+      const deep = f.path.split("/").length > 2;
+      files.splice(files.indexOf(f), 1);
+      skipped.push({ path: f.path, reason: deep ? "more than one folder down" : "its name has characters Krull cannot use" });
+      notes.push(`The add-on ${f.path} is left out: ${deep ? "it sits more than one folder down" : "rename it to letters, digits, dot, dash and underscore"}.`);
+      return false;
+    });
+    const weightsOnly = peft.filter((f) => !META_EXT.test(f.path));
+    if (peft.length && !loras.length) {
+      notes.push(`${(weightsOnly[0] ?? peft[0]).path} is a LoRA add-on in Hugging Face (PEFT) format. llama.cpp needs it as a GGUF file, so it is left out.`);
     }
     const splits = models.map((f) => SPLIT_RE.exec(f.path));
     if (models.length === 1 && !splits[0]) {
@@ -280,7 +399,7 @@ export function classify(input: unknown): Classified {
       }
       main = models.find((f) => SPLIT_RE.exec(f.path)![2] === "00001")!.path;
     } else {
-      refuse(`This folder holds ${models.length} separate GGUF files. Krull imports one model per folder; a draft model beside it needs "draft" in its name.`);
+      refuse(`This folder holds ${models.length} separate GGUF files (${models.slice(0, 4).map((f) => f.path).join(", ")}). Krull imports one model per folder; a draft model beside it needs "draft" in its name.`);
     }
   } else {
     format = "hgn";
@@ -306,10 +425,198 @@ export function classify(input: unknown): Classified {
     main: main!,
     ...(draft ? { draft } : {}),
     ...(ablate ? { ablate } : {}),
+    ...(mmproj ? { mmproj } : {}),
+    ...(loras.length ? { adapters: loras.map((f) => f.path) } : {}),
+    notes,
     files,
     skipped,
     totalBytes: files.reduce((a, f) => a + f.bytes, 0),
   };
+}
+
+/* ---------- Reading what the files say ---------- */
+
+const MAX_LIST = 2 * 1024 ** 2;
+/** The page sends up to 32 MiB of each GGUF; a 200,000-token vocabulary takes about 13. */
+const MAX_HEAD = 32 * 1024 ** 2;
+const MAX_HEADS = 512 * 1024 ** 2;
+
+/** scripts/lib/model_files.py as the repo owner, on files under `dir`. Throws when it cannot run. */
+async function modelFiles<T>(command: "facts" | "addons", dir: string, ask: unknown, onSpawn?: (kill: () => void) => void): Promise<T> {
+  const who = await owner();
+  return new Promise((resolve, reject) => {
+    const child = spawn("python3", ["-I", "-B", path.join(REPO, "scripts/lib/model_files.py"), command, dir], {
+      cwd: "/",
+      env: { PATH: process.env.PATH ?? "" },
+      stdio: ["pipe", "pipe", "pipe"],
+      timeout: 600_000,
+      ...dropTo(who),
+    });
+    onSpawn?.(() => child.kill("SIGTERM"));
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (c: Buffer) => (out += c.toString()));
+    child.stderr.on("data", (c: Buffer) => (err = (err + c.toString()).slice(-500)));
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(JSON.stringify(ask));
+    const failed = (why: string) => reject(new Error(`The model files could not be checked (${why}).`));
+    child.on("error", (e) => failed(e.message));
+    child.on("close", (code) => {
+      try {
+        if (code === 0) return resolve(JSON.parse(out) as T);
+      } catch {
+        /* below */
+      }
+      failed(err.trim().split("\n").pop() || `exit ${code}`);
+    });
+  });
+}
+
+/** Classify the files in `dir` by what they contain, and check each LoRA against the model. */
+async function examine(dir: string, files: ManifestFile[], heads: Record<string, number> | null, onSpawn?: (kill: () => void) => void): Promise<Classified & { facts: Facts }> {
+  // Without heads the files are whole (finish), and only GGUFs can be left among them.
+  const ask = files.filter((f) => (heads ? f.path in heads : /\.gguf$/i.test(f.path))).map((f) => ({ path: f.path, ...(heads ? { head: heads[f.path] } : {}) }));
+  const facts = ask.length ? await modelFiles<Facts>("facts", dir, { files: ask }, onSpawn) : {};
+  const c = { ...classify(files, facts), facts };
+  if (!c.adapters) return c;
+  const checked = await modelFiles<Array<Lora & { misfit?: string; unchecked?: boolean }>>("addons", dir, { main: c.main, adapters: c.adapters, heads }, onSpawn);
+  c.loras = [];
+  for (const { path: p, name, uncensored, evidence, misfit, unchecked } of checked) {
+    if (misfit) {
+      c.notes.push(`The add-on ${p} is left out: ${misfit}.`);
+      // Not copied when that is known beforehand.
+      if (heads) {
+        c.files = c.files.filter((f) => f.path !== p);
+        c.skipped.push({ path: p, reason: "add-on that does not fit this model" });
+      }
+      continue;
+    }
+    if (unchecked) c.notes.push(`Whether the add-on ${p} fits is checked after the copy.`);
+    c.loras.push({ path: p, name, uncensored, ...(evidence ? { evidence } : {}) });
+  }
+  c.totalBytes = c.files.reduce((a, f) => a + f.bytes, 0);
+  return c;
+}
+
+/**
+ * The page's check: one JSON line { name, folder, files: [{ path, bytes,
+ * head? }] }, then the first `head` bytes of each file that has one, in that
+ * order. Each becomes a sparse file of its full size in a temp folder that is
+ * gone when this returns.
+ */
+async function inspect(body: Readable, plan: boolean): Promise<{ asked: { name?: unknown; folder?: unknown }; found: Classified & { facts: Facts }; kv: Record<string, string> | null }> {
+  const who = await owner();
+  const chunks = body[Symbol.asyncIterator]() as AsyncIterator<Buffer>;
+  let buf: Buffer = Buffer.alloc(0);
+  let nl: number;
+  while ((nl = buf.indexOf(10)) < 0) {
+    const next = await chunks.next();
+    if (next.done || buf.length + next.value.length > MAX_LIST + MAX_HEAD) throw new ImportError(400, "The file list is missing or too long.");
+    buf = Buffer.concat([buf, next.value]);
+    if (buf.length > MAX_LIST && buf.indexOf(10) < 0) throw new ImportError(413, "The file list is too long.");
+  }
+  let asked: { name?: unknown; folder?: unknown; files?: Array<{ head?: unknown }> };
+  try {
+    asked = JSON.parse(buf.toString("utf8", 0, nl));
+  } catch {
+    throw new ImportError(400, "The file list is not JSON.");
+  }
+  buf = buf.subarray(nl + 1);
+  const files = fileList(asked?.files);
+  const name = checkName(asked.name ?? defaultName(String(asked.folder ?? "")));
+  const heads: Record<string, number> = {};
+  let sum = 0;
+  files.forEach((f, i) => {
+    const head = asked.files![i].head;
+    if (head === undefined) return;
+    if (typeof head !== "number" || !Number.isInteger(head) || head < 0 || head > Math.min(f.bytes, MAX_HEAD) || (sum += head) > MAX_HEADS) {
+      throw new ImportError(400, `"${f.path}" has a wrong head size.`);
+    }
+    heads[f.path] = head;
+  });
+
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "krull-look-"));
+  try {
+    const dir = path.join(tmp, name);
+    const give = (p: string) => (IS_ROOT ? fs.chown(p, who.uid, who.gid) : Promise.resolve());
+    const folder = async (p: string): Promise<void> => {
+      if (p === tmp) return;
+      await folder(path.dirname(p));
+      await fs.mkdir(p).then(() => give(p), (e: NodeJS.ErrnoException) => {
+        if (e.code !== "EEXIST") throw e;
+      });
+    };
+    await give(tmp);
+    for (const f of files) {
+      if (!(f.path in heads)) continue;
+      const to = path.join(dir, f.path);
+      await folder(path.dirname(to));
+      const h = await fs.open(to, "wx", 0o600);
+      try {
+        let left = heads[f.path];
+        while (left > 0) {
+          if (!buf.length) {
+            const next = await chunks.next();
+            if (next.done) throw new ImportError(400, "The check was cut short. Choose the folder again.");
+            buf = next.value;
+          }
+          const part = buf.subarray(0, left);
+          await h.writeFile(part);
+          left -= part.length;
+          buf = buf.subarray(part.length);
+        }
+        await h.truncate(f.bytes);
+      } finally {
+        await h.close();
+      }
+      await give(to);
+    }
+    const found = await examine(dir, files, heads);
+    if (!plan) return { asked, found, kv: null };
+
+    // What scripts/detect-backend.sh would do with it. Files that were not
+    // sent only have to exist. Of .env it sees the two keys that steer it.
+    for (const f of found.files) {
+      if (f.path in heads || !(f.path === found.main || f.path === found.ablate)) continue;
+      const to = path.join(dir, f.path);
+      await folder(path.dirname(to));
+      await fs.writeFile(to, "", { flag: "wx" });
+      await give(to);
+    }
+    const manifest = { format: found.format, engine: found.engine, main: found.main, draft: found.draft, mmproj: found.mmproj, ablate: found.ablate, files: [] };
+    await fs.writeFile(path.join(dir, "krull-model.json"), JSON.stringify(manifest), { flag: "wx" });
+    const env = await readEnvFile(path.join(REPO, ".env"));
+    const steer = ["KRULL_GPU_MEM_GIB", "KRULL_GGUF_CPU"].map((k) => [k, getValue(env, k) ?? ""]).filter(([, v]) => /^[0-9]+$/.test(v));
+    const envFile = path.join(tmp, ".env");
+    await fs.writeFile(envFile, [["KRULL_ACTIVE_MODEL", name], ...steer].map(([k, v]) => `${k}=${v}\n`).join(""), { flag: "wx" });
+    for (const p of [path.join(dir, "krull-model.json"), envFile]) await give(p);
+    // A header longer than its head would read as damaged here.
+    const cut = [found.main, found.draft, found.mmproj].some((p) => p !== undefined && found.facts[p]?.short);
+    const kv = cut ? null : await detectBackend(false, { KRULL_ENV_FILE: envFile, KRULL_MODELS_DIR: tmp, KRULL_PLAN: "1" }).catch(() => null);
+    return { asked, found, kv };
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+}
+
+/** The preview's one-paragraph answer, from what detect-backend.sh printed for this model. */
+async function planned(c: Classified, kv: Record<string, string>, name: string, here: Here): Promise<Verdict> {
+  const extras = [c.draft && "draft model", c.mmproj && "image support", (c.ablate || c.loras?.some((l) => l.uncensored)) && "uncensored add-on"].filter(Boolean) as string[];
+  const others = c.loras?.filter((l) => !l.uncensored).length ?? 0;
+  if (others) extras.push(others === 1 ? "1 other add-on" : `${others} other add-ons`);
+  const found = extras.length ? ` Found: ${extras.join(", ")}.` : "";
+  const window = Number(kv.KRULL_CONTEXT).toLocaleString("en-US");
+  if (c.engine === "llamacpp" && (await hasNvidia())) {
+    return { runnable: "yes", why: `Runs with llama.cpp. ./krull start decides between the GPU and the CPU, because only the host can ask the NVIDIA driver for its memory.${found}` };
+  }
+  if (kv.KRULL_MODEL_FILE !== `${name}/${c.main}`) {
+    const v = verdict(c.engine, here);
+    return { runnable: v.runnable === "yes" ? "no" : v.runnable, why: `${v.runnable === "yes" ? "It cannot run on this machine as it is now; the reason is below. It can still be stored here." : v.why}${found}` };
+  }
+  const size = kv.PLAN_NEED_MIB ? `, using about ${Math.ceil(Number(kv.PLAN_NEED_MIB) / 1024)} of ${Math.floor(Number(kv.PLAN_HAVE_MIB) / 1024)} GiB of its memory` : "";
+  const where =
+    kv.KRULL_BACKEND === "llamacpp" ? "Runs on your CPU with llama.cpp" : `Runs on your GPU with ${kv.KRULL_BACKEND === "vulkan" ? "llama.cpp" : kv.KRULL_BACKEND === "halogen" ? "Halogen" : "Crucible"}`;
+  return { runnable: "yes", why: `${where}${size}, with room for ${window} tokens of conversation.${found}` };
 }
 
 /* ---------- The owner child ---------- */
@@ -407,18 +714,6 @@ function write() {
   return undefined;
 }
 
-// general.architecture, which GGUF writers put first; null when it is not near the start.
-function ggufArch(p) {
-  const fd = fs.openSync(p, C.O_RDONLY | C.O_NOFOLLOW);
-  const b = Buffer.alloc(65536);
-  const n = fs.readSync(fd, b, 0, b.length, 0);
-  fs.closeSync(fd);
-  const key = "general.architecture";
-  const i = b.indexOf(key), at = i + key.length + 12;
-  if (i < 0 || at > n || b.readUInt32LE(i + key.length) !== 8) return null;
-  return b.toString("latin1", at, Math.min(n, at + b.readUInt32LE(at - 8)));
-}
-
 function finish() {
   realDir(op.models, "data/models");
   const st = staging();
@@ -427,14 +722,6 @@ function finish() {
     const s = lst(path.join(st, f.path));
     if (!s || !s.isFile()) fail(7, f.path + " was not uploaded");
     if (s.size !== f.bytes) fail(7, f.path + " is " + s.size + " bytes on disk, but the folder had " + f.bytes);
-    if (/\\.gguf$/i.test(f.path)) {
-      const fd = fs.openSync(path.join(st, f.path), C.O_RDONLY | C.O_NOFOLLOW);
-      const b = Buffer.alloc(4); fs.readSync(fd, b, 0, 4, 0); fs.closeSync(fd);
-      if (b.toString("latin1") !== "GGUF") fail(7, f.path + " is not a GGUF file (its first bytes are not GGUF)");
-      // The main file must be a model that runs on its own, whatever its name says.
-      const arch = f.path === op.main ? ggufArch(path.join(st, f.path)) : null;
-      if (arch === "dflash" || arch === "eagle3") fail(7, f.path + " is a draft model (" + arch + "), not the model itself. Import it together with its model, with the word draft in its file name.");
-    }
   }
   if (op.format === "crucible") {
     // Other Mistral models come as the same files; Krull runs Crucible for this one only.
@@ -472,7 +759,7 @@ function finish() {
     }
   }
   const files = op.files.map((f) => (sums[f.path] ? { path: f.path, bytes: f.bytes, sha256: sums[f.path] } : { path: f.path, bytes: f.bytes }));
-  const manifest = { format: op.format, engine: op.engine, main: op.main, draft: op.draft, ablate: op.ablate, files, importedAt: op.importedAt, source: "import" };
+  const manifest = { format: op.format, engine: op.engine, main: op.main, draft: op.draft, mmproj: op.mmproj, loras: op.loras, ablate: op.ablate, files, importedAt: op.importedAt, source: "import" };
   fs.unlinkSync(path.join(st, ".krull-import.json"));
   writeNew(path.join(st, "krull-model.json"), JSON.stringify(manifest, null, 2) + "\\n");
   const target = path.join(op.models, op.name);
@@ -609,8 +896,10 @@ export interface Here {
   /** true: AMD Strix Halo (gfx1151) seen in sysfs; false: not there; null: sysfs unreadable. */
   strixHalo: boolean | null;
   activeModel: string | null;
-  /** KRULL_UNCENSORED=1: Mistral 5 Nano's uncensored version is the one Krull uses. */
+  /** KRULL_UNCENSORED=1: the active model's uncensored version is the one Krull uses. */
   uncensored: boolean;
+  /** KRULL_ADDON: the LoRA add-on chosen by name, when not the uncensored version. */
+  addon?: string;
 }
 
 async function readText(p: string): Promise<string | null> {
@@ -664,6 +953,7 @@ export async function whereAmI(): Promise<Here> {
     strixHalo: await detectStrixHalo(),
     activeModel: NAME_RE.test(active) ? active : null,
     uncensored: getValue(env, "KRULL_UNCENSORED") === "1",
+    addon: getValue(env, "KRULL_ADDON") || undefined,
   };
 }
 
@@ -701,6 +991,7 @@ export function verdict(engine: ModelEngine, here: Here): Verdict {
 type SessionState = "uploading" | "verifying" | "done" | "failed";
 
 interface Session extends Classified {
+  facts?: Facts;
   id: string;
   name: string;
   createdAt: string;
@@ -724,6 +1015,8 @@ function meta(s: Session) {
     draft: s.draft,
     ablate: s.ablate,
     files: s.files,
+    facts: s.facts,
+    notes: s.notes,
     skipped: s.skipped,
     totalBytes: s.totalBytes,
     createdAt: s.createdAt,
@@ -738,7 +1031,7 @@ function sameFiles(a: ManifestFile[], b: ManifestFile[]): boolean {
 
 function fromMeta(id: string, m: Record<string, unknown>): Session | null {
   try {
-    const c = classify(m.files);
+    const c = classify(m.files, (m.facts as Facts | undefined) ?? {});
     const name = checkName(m.name);
     return { ...c, skipped: (m.skipped as Session["skipped"]) ?? [], id, name, createdAt: String(m.createdAt), state: "uploading", busy: new Set(), kills: new Set() };
   } catch {
@@ -765,9 +1058,13 @@ export interface Preview extends Classified {
  * Classify a chosen folder and check the name and the disk. With open=false
  * (the page's preview) nothing is written. With open=true the staging folder
  * is created, or an unfinished import of the same name and files is resumed.
+ * The page sends the files' heads too (see inspect); a plain JSON body has
+ * only names to go by until finish.
  */
-export async function startImport(body: { name?: unknown; folder?: unknown; files?: unknown }, open: boolean): Promise<Preview> {
-  const c = classify(body.files);
+export async function startImport(input: { name?: unknown; folder?: unknown; files?: unknown } | Readable, open: boolean): Promise<Preview> {
+  const look = input instanceof Readable ? await inspect(input, !open) : null;
+  const body = look?.asked ?? (input as { name?: unknown; folder?: unknown; files?: unknown });
+  const c: Classified & { facts?: Facts } = look?.found ?? classify((body as { files?: unknown }).files);
   const name = checkName(body.name ?? defaultName(String(body.folder ?? "")));
   const here = await whereAmI();
   const disk = await scan();
@@ -792,6 +1089,13 @@ export async function startImport(body: { name?: unknown; folder?: unknown; file
   const free = await freeBytes();
   const need = c.totalBytes - have + DISK_HEADROOM;
   const preview: Preview = { ...c, name, freeBytes: free, needBytes: need, verdict: verdict(c.engine, here) };
+  delete (preview as { facts?: Facts }).facts;
+  if (look?.kv) {
+    preview.verdict = await planned(c, look.kv, name, here);
+    preview.notes = [...c.notes, ...look.kv.plan.split("\n").filter(Boolean).map((n) => `${n[0].toUpperCase()}${n.slice(1)}.`)];
+  } else if (look && !open) {
+    preview.notes = [...c.notes, "How it will run could not be worked out before the copy. Krull checks again when you use the model."];
+  }
   if (free < need) {
     throw new ImportError(507, `Not enough free disk: this model needs ${gib(need)} (its size plus 2 GiB to spare), and data/models has ${gib(free)} free.`, {
       code: "no-space",
@@ -930,6 +1234,13 @@ export async function finishImport(id: string): Promise<void> {
   s.error = undefined;
   void (async () => {
     try {
+      // A file of the wrong size gets the worker's plain message below; only
+      // whole files are read here. What they say now replaces the preview's answer.
+      const disk = (await scan()).staging.find((x) => x.id === id)?.bytes ?? {};
+      if (s.files.every((f) => disk[f.path] === f.bytes)) {
+        const { files: _files, skipped: _skipped, totalBytes: _total, ...now } = await examine(path.join(MODELS_DIR, `.import-${id}`), s.files, null, (k) => s.kills.add(k));
+        Object.assign(s, { draft: undefined, mmproj: undefined, adapters: undefined, loras: undefined }, now);
+      }
       const r = await runWorker(
         {
           op: "finish",
@@ -940,6 +1251,8 @@ export async function finishImport(id: string): Promise<void> {
           engine: s.engine,
           main: s.main,
           draft: s.draft,
+          mmproj: s.mmproj,
+          loras: s.loras?.length ? s.loras : undefined,
           ablate: s.ablate,
           files: s.files,
           importedAt: new Date().toISOString(),
@@ -989,8 +1302,18 @@ export interface ImportedModel {
   importedAt: string | null;
   active: boolean;
   verdict: Verdict;
-  /** Mistral 5 Nano: whether the uncensored version can be chosen, and whether it is the one in use. */
+  /** Set when the model has versions: whether the uncensored one can be chosen, and whether it is the one in use. */
   uncensored?: { available: boolean; active: boolean };
+  /** Other LoRA add-ons of a GGUF, used one at a time and only when chosen. */
+  addons?: Array<{ path: string; name: string; active: boolean }>;
+}
+
+/** The manifest's `loras`, as far as they can be trusted. */
+function lorasOf(manifest: Record<string, unknown>): Lora[] {
+  const list = Array.isArray(manifest.loras) ? (manifest.loras as Array<Partial<Lora> | null>) : [];
+  return list
+    .filter((l): l is Lora => typeof l?.path === "string" && usable(l.path) && l.path !== manifest.main)
+    .map((l) => ({ path: l.path, name: typeof l.name === "string" && l.name ? l.name.slice(0, 80) : l.path, uncensored: l.uncensored === true }));
 }
 
 export async function listImported(): Promise<{ models: ImportedModel[]; here: Here }> {
@@ -1006,6 +1329,11 @@ export async function listImported(): Promise<{ models: ImportedModel[]; here: H
     if (!((fmt === "gguf" && engine === "llamacpp") || (fmt === "hgn" && engine === "halogen") || (fmt === "crucible" && engine === "crucible"))) continue;
     if (typeof main !== "string" || !MAIN_RE.test(main)) continue;
     const files = Array.isArray(manifest.files) ? (manifest.files as Array<{ bytes?: unknown }>) : [];
+    const loras = fmt === "gguf" ? lorasOf(manifest) : [];
+    const active = here.activeModel === name;
+    const uncensorable = fmt === "crucible" ? typeof manifest.ablate === "string" : loras.some((l) => l.uncensored);
+    // The detector takes the first uncensoring add-on; any further one is offered by name.
+    const named = loras.filter((l) => l !== loras.find((x) => x.uncensored));
     models.push({
       name,
       format: fmt,
@@ -1013,11 +1341,10 @@ export async function listImported(): Promise<{ models: ImportedModel[]; here: H
       main,
       bytes: files.reduce((a, f) => a + (typeof f.bytes === "number" ? f.bytes : 0), 0),
       importedAt: typeof manifest.importedAt === "string" ? manifest.importedAt : null,
-      active: here.activeModel === name,
+      active,
       verdict: verdict(engine, here),
-      ...(fmt === "crucible"
-        ? { uncensored: { available: typeof manifest.ablate === "string", active: here.activeModel === name && here.uncensored && typeof manifest.ablate === "string" } }
-        : {}),
+      ...(fmt === "crucible" || loras.length ? { uncensored: { available: uncensorable, active: active && here.uncensored && uncensorable } } : {}),
+      ...(named.length ? { addons: named.map((l) => ({ path: l.path, name: l.name, active: active && !here.uncensored && here.addon === l.path })) } : {}),
     });
   }
   models.sort((a, b) => a.name.localeCompare(b.name));
@@ -1026,13 +1353,16 @@ export async function listImported(): Promise<{ models: ImportedModel[]; here: H
 
 const DETECT_TIMEOUT_MS = 60_000;
 
-/** scripts/detect-backend.sh as the repo owner; returns its KEY=VALUE lines, and what it noted ("# ...") under "notes". */
-async function detectBackend(write: boolean): Promise<Record<string, string>> {
+/**
+ * scripts/detect-backend.sh as the repo owner; returns its KEY=VALUE lines,
+ * what it noted ("# ...") under "notes", and its PLAN_NOTE lines under "plan".
+ */
+async function detectBackend(write: boolean, extra: Record<string, string> = {}): Promise<Record<string, string>> {
   const who = await owner();
   return new Promise((resolve, reject) => {
     const child = spawn("bash", ["scripts/detect-backend.sh", ...(write ? ["--write"] : [])], {
       cwd: REPO,
-      env: { PATH: process.env.PATH ?? "", HOME: "/tmp", KRULL_REPO: REPO },
+      env: { PATH: process.env.PATH ?? "", HOME: "/tmp", KRULL_REPO: REPO, ...extra },
       stdio: ["ignore", "pipe", "pipe"],
       timeout: DETECT_TIMEOUT_MS,
       ...dropTo(who),
@@ -1044,10 +1374,11 @@ async function detectBackend(write: boolean): Promise<Record<string, string>> {
     child.on("error", (e) => reject(new Error(`detect-backend.sh did not start: ${e.message}`)));
     child.on("close", (code) => {
       if (code !== 0) return reject(new Error(`detect-backend.sh exited ${code}: ${err.trim().split("\n").pop() ?? ""}`));
-      const kv: Record<string, string> = { notes: err };
+      const kv: Record<string, string> = { notes: err, plan: "" };
       for (const line of out.split("\n")) {
         const m = /^([A-Z_][A-Z0-9_]*)=(.*)$/.exec(line.trim());
-        if (m) kv[m[1]] = m[2];
+        if (m?.[1] === "PLAN_NOTE") kv.plan += `${m[2]}\n`;
+        else if (m) kv[m[1]] = m[2];
       }
       resolve(kv);
     });
@@ -1064,7 +1395,7 @@ const ENGINE: Record<string, { container: EngineContainer; label: string }> = {
 
 /**
  * llama-server's command (docker-compose.yml) for another model: its file,
- * context, vision and draft files in place of the old ones. `kv` is what
+ * context, vision, add-on and draft files in place of the old ones. `kv` is what
  * detect-backend.sh printed. Only the part before --host is Krull's to
  * change; the tuning flags after it may be the user's own.
  */
@@ -1073,7 +1404,9 @@ export function llamaCommand(old: string[], kv: Record<string, string>): string[
   if (old.indexOf("-m") < 0 || host < 0) throw new Error("the engine's command has no -m model path");
   const cmd = ["-m", `/models/${kv.KRULL_MODEL_FILE}`];
   if (kv.KRULL_MMPROJ_FILE) cmd.push("--mmproj", `/models/${kv.KRULL_MMPROJ_FILE}`);
+  if (kv.KRULL_LORA_FILE) cmd.push("--lora", `/models/${kv.KRULL_LORA_FILE}`);
   if (kv.KRULL_DRAFT_FILE) cmd.push("--model-draft", `/models/${kv.KRULL_DRAFT_FILE}`, "--spec-type", kv.KRULL_DRAFT_TYPE);
+  if (kv.KRULL_DRAFT_N_MAX) cmd.push("--spec-draft-n-max", kv.KRULL_DRAFT_N_MAX);
   cmd.push("-c", kv.KRULL_CONTEXT);
   return [...cmd, ...old.slice(host)];
 }
@@ -1095,14 +1428,19 @@ export function llamaCommand(old: string[], kv: Record<string, string>): string[
  * Mistral 5 Nano has two versions: `uncensored` picks one, saved as .env
  * KRULL_UNCENSORED. The engine serves both, so only the id that chat and the
  * coding clients ask for changes, which ./krull start does.
+ * A GGUF with LoRA add-ons works the same way: `uncensored` takes its first
+ * uncensoring add-on, `addon` another one by path (.env KRULL_ADDON), and
+ * neither the normal version. llama.cpp loads the add-on with the model.
  */
-export async function useImported(name: string, uncensored = false): Promise<{ applied: boolean; message: string }> {
+export async function useImported(name: string, uncensored = false, addon = ""): Promise<{ applied: boolean; message: string }> {
   checkName(name);
   const { models, here } = await listImported();
   const m = models.find((x) => x.name === name);
   if (!m) throw new ImportError(404, `No imported model named "${name}".`);
   if (m.verdict.runnable !== "yes") throw new ImportError(409, m.verdict.why);
   if (uncensored && !m.uncensored?.available) throw new ImportError(409, `"${name}" has no uncensored version in its folder.`);
+  const lora = addon ? m.addons?.find((a) => a.path === addon) : undefined;
+  if (addon && (!lora || uncensored)) throw new ImportError(409, `"${name}" has no such add-on to use.`);
 
   const env = path.join(REPO, ".env");
   const save = async (key: string, value: string): Promise<void> => {
@@ -1110,7 +1448,9 @@ export async function useImported(name: string, uncensored = false): Promise<{ a
     if (set.code !== 0) throw workerError(set, "Writing .env");
   };
   await save("KRULL_ACTIVE_MODEL", name);
-  if (m.engine === "crucible") await save("KRULL_UNCENSORED", uncensored ? "1" : "0");
+  // Both keys describe the active model, so one left from another model is cleared.
+  if (m.uncensored || here.uncensored) await save("KRULL_UNCENSORED", uncensored ? "1" : "0");
+  if (addon || here.addon) await save("KRULL_ADDON", addon);
 
   const { backend: before, context: contextBefore } = await readEngineConfig();
   const dry = await detectBackend(false);
@@ -1141,7 +1481,11 @@ export async function useImported(name: string, uncensored = false): Promise<{ a
     };
   }
   const { container, label } = ENGINE[wrote.KRULL_BACKEND];
-  const version = m.engine === "crucible" ? ` (${uncensored ? "the uncensored" : "the normal"} version)` : "";
+  const asked = lora ? ` (with ${lora.name})` : m.uncensored ? ` (${uncensored ? "the uncensored" : "the normal"} version)` : "";
+  // The hardware check reads the add-on again and leaves out one that does not fit.
+  const dropped = m.engine === "llamacpp" && (uncensored || lora) && !wrote.KRULL_LORA_FILE;
+  const reason = wrote.notes.split("\n").find((l) => l.includes("add-on"))?.replace(/^# /, "");
+  const version = dropped ? ` (the normal version: ${reason ?? "its add-on could not be used"})` : asked;
   if (before !== wrote.KRULL_BACKEND) {
     const old = before ? ENGINE[before]?.container : undefined;
     if (old) await stopEngine(old).catch(() => undefined);
@@ -1157,7 +1501,7 @@ export async function useImported(name: string, uncensored = false): Promise<{ a
     };
   }
   if ((await getContainerState(container)) === "missing") {
-    return { applied: false, message: `Saved "${name}" as the active model. Run ./krull start on the host to start the engine with it.` };
+    return { applied: false, message: `Saved "${name}"${version} as the active model. Run ./krull start on the host to start the engine with it.` };
   }
   await recreateEngine(container, (info) => {
     if (container !== "krull-halogen") return { Cmd: llamaCommand(info.Config.Cmd ?? [], wrote) };
@@ -1186,6 +1530,6 @@ export async function useImported(name: string, uncensored = false): Promise<{ a
       : "";
   return {
     applied: true,
-    message: `Restarting ${container} with "${name}". Loading takes a few minutes for a large model; then use "Set as chat default" above.${resized}`,
+    message: `Restarting ${container} with "${name}"${version}. Loading takes a few minutes for a large model; then use "Set as chat default" above.${resized}`,
   };
 }

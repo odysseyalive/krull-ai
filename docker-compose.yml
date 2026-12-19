@@ -43,7 +43,8 @@ services:
   #
   # KRULL_MODEL_FILE (written by detect-backend.sh for an imported GGUF in
   # data/models/<KRULL_ACTIVE_MODEL>/) replaces the shipped model path;
-  # KRULL_MMPROJ_FILE, when its manifest lists an mmproj*.gguf, adds --mmproj.
+  # KRULL_MMPROJ_FILE, when its manifest lists an mmproj*.gguf, adds --mmproj,
+  # and KRULL_LORA_FILE, when a version with a LoRA add-on is chosen, --lora.
   #
   # Every server flag lives here. KRULL_LLM_FLAGS replaces the tuning flags
   # as one string; the model path, context and listen address stay fixed.
@@ -74,6 +75,7 @@ services:
     command: >-
       -m /models/${KRULL_MODEL_FILE:-${KRULL_MODEL:-qwen4-35b-a3b}/Qwen4-35B-A3B-${KRULL_MODEL_VARIANT:-UD-IQ3_XXS}-00001-of-00002.gguf}
       ${KRULL_MMPROJ_FILE:+--mmproj /models/$KRULL_MMPROJ_FILE}
+      ${KRULL_LORA_FILE:+--lora /models/$KRULL_LORA_FILE}
       -c ${KRULL_CONTEXT:-65536}
       --host 0.0.0.0 --port 8090
       ${KRULL_LLM_FLAGS:--ngl 0 -t 4 --jinja -lm mmap -lzm on --reasoning-format deepseek -np 1 -ub 2048 --cache-ram 4096}
@@ -104,7 +106,9 @@ services:
   # builds get no server-vulkan tag, so check that one exists before moving it.
   #
   # KRULL_DRAFT_FILE / KRULL_DRAFT_TYPE (written by detect-backend.sh when the
-  # import has a draft model) add speculative decoding. KRULL_VULKAN_FLAGS
+  # import has a draft model) add speculative decoding, KRULL_DRAFT_N_MAX sets
+  # its block size, and KRULL_LORA_FILE loads the add-on of the version in use.
+  # A flag given again in KRULL_VULKAN_FLAGS wins. KRULL_VULKAN_FLAGS
   # replaces the tuning flags as one string.
   # -ngl auto: every layer on the GPU, fewer if something else holds its
   # memory, instead of failing to load. With no usable GPU llama-server runs
@@ -128,7 +132,9 @@ services:
     command: >-
       -m /models/${KRULL_MODEL_FILE:-none}
       ${KRULL_MMPROJ_FILE:+--mmproj /models/$KRULL_MMPROJ_FILE}
+      ${KRULL_LORA_FILE:+--lora /models/$KRULL_LORA_FILE}
       ${KRULL_DRAFT_FILE:+--model-draft /models/$KRULL_DRAFT_FILE --spec-type $KRULL_DRAFT_TYPE}
+      ${KRULL_DRAFT_N_MAX:+--spec-draft-n-max $KRULL_DRAFT_N_MAX}
       -c ${KRULL_CONTEXT:-65536}
       --host 0.0.0.0 --port 8090
       -ngl auto -lv 4

@@ -299,13 +299,13 @@ new_case "Draft model and vision file beside the model -> all three on the GPU"
 strix 121 4 kfd; render 0000:c5:00.0; apu 0000:c5:00.0 113; big30b m
 gguf m d.gguf 1.8 dflash context_length=1048576 block_count=4 embedding_length=6144 attention.head_count=24 attention.head_count_kv=2
 gguf m mmproj.gguf 1.6 clip; add_file m draft d.gguf; add_file m files mmproj.gguf; detect
-on_vulkan m; has KRULL_CONTEXT=1048576; has KRULL_DRAFT_FILE=m/d.gguf; has KRULL_DRAFT_TYPE=draft-dflash; has KRULL_MMPROJ_FILE=m/mmproj.gguf; ok
+on_vulkan m; has KRULL_CONTEXT=1048576; has KRULL_DRAFT_FILE=m/d.gguf; has KRULL_DRAFT_TYPE=draft-dflash; has KRULL_DRAFT_N_MAX=6; has KRULL_MMPROJ_FILE=m/mmproj.gguf; ok
 
 new_case "Draft kinds: EAGLE-3 and a plain small model; on the CPU no draft"
 pci 0000:03:00.0 0x1002 0x744c $(( 24 * 1073741824 )); render 0000:03:00.0; llama8b m
 gguf m d.gguf 0.2 eagle3 context_length=131072 block_count=1 embedding_length=4096 attention.head_count=32 attention.head_count_kv=8
 add_file m draft d.gguf; detect
-on_vulkan m; has KRULL_DRAFT_TYPE=draft-eagle3
+on_vulkan m; has KRULL_DRAFT_TYPE=draft-eagle3; lacks KRULL_DRAFT_N_MAX
 gguf m d.gguf 0.5 llama context_length=131072 block_count=4 embedding_length=512 attention.head_count=8 attention.head_count_kv=2; detect
 on_vulkan m; has KRULL_DRAFT_TYPE=draft-simple
 echo KRULL_GGUF_CPU=1 >> "$M/env"; detect
@@ -316,6 +316,92 @@ pci 0000:03:00.0 0x1002 0x73df $(( 12 * 1073741824 )); render 0000:03:00.0; llam
 gguf m d.gguf 1.5 dflash context_length=131072 block_count=4 embedding_length=4096 attention.head_count=32 attention.head_count_kv=8
 add_file m draft d.gguf; detect
 on_vulkan m; lacks KRULL_DRAFT; says "only without its draft"; ok
+
+# loras <json list>: model m becomes a 4.6 GiB llama with one real tensor
+# entry, and its manifest gets that `loras` list.
+loras() {
+    llama8b m
+    python3 -I - "$M/models/m" "$1" <<'PYEOF'
+import json, os, struct, sys
+folder, listed = sys.argv[1:]
+text = lambda s: struct.pack("<Q", len(s)) + s.encode()
+def write(name, kv, tensors, size):
+    with open(os.path.join(folder, name), "wb") as f:
+        f.write(b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kv)))
+        for k, v in kv.items(): f.write(text(k) + (struct.pack("<I", 8) + text(v) if isinstance(v, str) else struct.pack("<II", 4, v)))
+        for k, d in tensors.items(): f.write(text(k) + struct.pack("<I%dQIQ" % len(d), len(d), *d, 0, 0))
+        f.truncate(size)
+main = {"general.architecture": "llama", "llama.context_length": 131072, "llama.block_count": 32, "llama.embedding_length": 4096,
+        "llama.attention.head_count": 32, "llama.attention.head_count_kv": 8}
+t = "blk.0.attn_output.weight"
+write("model.gguf", main, {t: (4096, 4096)}, int(4.6 * 2**30))
+os.mkdir(os.path.join(folder, "extra"))
+add = lambda arch, width: ({"general.architecture": arch, "general.type": "adapter", "adapter.type": "lora"}, {t + ".lora_a": (width, 1), t + ".lora_b": (1, 4096)}, 2**20)
+write("extra/un.gguf", *add("llama", 4096))
+write("style.gguf", *add("llama", 4096))
+write("wide.gguf", *add("llama", 5120))
+p = os.path.join(folder, "krull-model.json")
+m = json.load(open(p)); m["loras"] = json.loads(listed); json.dump(m, open(p, "w"))
+PYEOF
+}
+TWO='[{"path": "style.gguf", "name": "Style", "uncensored": false}, {"path": "extra/un.gguf", "name": "Un", "uncensored": true}, {"path": "wide.gguf", "name": "Wide", "uncensored": false}]'
+
+new_case "LoRA add-ons: none by default, the uncensoring one, another by path, never both"
+pci 0000:03:00.0 0x1002 0x744c $(( 24 * 1073741824 )); render 0000:03:00.0; loras "$TWO"; detect
+on_vulkan m; lacks KRULL_LORA_FILE
+echo KRULL_ADDON=style.gguf >> "$M/env"; detect
+on_vulkan m; has KRULL_LORA_FILE=m/style.gguf
+echo KRULL_UNCENSORED=1 >> "$M/env"; detect
+on_vulkan m; has KRULL_LORA_FILE=m/extra/un.gguf; lacks style; ok
+
+new_case "LoRA add-on on the CPU too"
+meminfo 32; loras "$TWO"; echo KRULL_UNCENSORED=1 >> "$M/env"; detect
+on_cpu m; has KRULL_LORA_FILE=m/extra/un.gguf; ok
+
+new_case "LoRA add-on that does not fit the model, is missing, or is not listed -> the normal version, with the reason"
+meminfo 32; loras "$TWO"; echo KRULL_ADDON=wide.gguf >> "$M/env"; detect
+on_cpu m; lacks KRULL_LORA_FILE; says "another size"
+echo KRULL_ADDON=style.gguf >> "$M/env"; rm "$M/models/m/style.gguf"; detect
+on_cpu m; lacks KRULL_LORA_FILE; says "is missing"
+for bad in 'nosuch.gguf' '../m/extra/un.gguf' '$(touch x)'; do
+    echo "KRULL_ADDON=$bad" >> "$M/env"; detect
+    on_cpu m; lacks KRULL_LORA_FILE; says "not an add-on of m"
+done; ok
+
+new_case "LoRA add-on that is a link out of the model's folder -> the normal version"
+meminfo 32; loras "$TWO"; cp "$M/models/m/style.gguf" "$M/outside.gguf"; ln -sf "$M/outside.gguf" "$M/models/m/style.gguf"
+echo KRULL_ADDON=style.gguf >> "$M/env"; detect
+on_cpu m; lacks KRULL_LORA_FILE; says "outside the model's folder"; ok
+
+new_case "Manifest loras that are not a list of plain paths -> ignored; an old manifest works as before"
+meminfo 32; echo KRULL_UNCENSORED=1 >> "$M/env"
+for bad in '"x"' '{"a": 1}' '[1, null, {"uncensored": true}, {"path": "../x", "uncensored": true}, {"path": "a b", "uncensored": true}, {"path": "model.gguf", "uncensored": true}]'; do
+    rm -rf "$M/models/m"; loras "$bad"; detect; on_cpu m; lacks KRULL_LORA_FILE
+done
+rm -rf "$M/models/m"; llama8b m; detect; on_cpu m; lacks KRULL_LORA_FILE; ok
+
+new_case "--write sets the add-on and the draft's block size, and removes both again"
+strix 121 4 kfd; render 0000:c5:00.0; apu 0000:c5:00.0 113; loras "$TWO"
+gguf m d.gguf 0.2 dflash context_length=131072 block_count=1 embedding_length=4096 attention.head_count=32 attention.head_count_kv=8
+add_file m draft d.gguf; echo KRULL_UNCENSORED=1 >> "$M/env"; detect --write; OUT="$(cat "$M/env")"
+has KRULL_LORA_FILE=m/extra/un.gguf; has KRULL_DRAFT_N_MAX=6
+printf 'KRULL_UNCENSORED=0\nKRULL_GGUF_CPU=1\n' >> "$M/env"; detect --write; OUT="$(cat "$M/env")"
+lacks KRULL_LORA_FILE; lacks KRULL_DRAFT_N_MAX; ok
+
+new_case "KRULL_PLAN=1: what the import preview shows, and nothing without it"
+strix 121 4 kfd; render 0000:c5:00.0; apu 0000:c5:00.0 113; big30b m; detect; lacks PLAN_
+export KRULL_PLAN=1; detect; says PLAN_NEED_MIB=; says PLAN_HAVE_MIB=; lacks PLAN_NOTE; ok
+new_case "A machine too small for the model -> CPU, and the plan says it will be slow"
+big30b m; detect
+on_cpu m; says "PLAN_NOTE=no $M/dri render node"; says "this machine has 16 GiB, so it would be read from disk all the time"
+unset KRULL_PLAN; ok
+
+new_case "A manifest's own mmproj wins, and may sit in a subfolder"
+strix 121 4 kfd; render 0000:c5:00.0; apu 0000:c5:00.0 113; big30b m
+mkdir "$M/models/m/vision"; gguf m vision/eyes.gguf 1 clip; gguf m mmproj-b.gguf 1 clip; add_file m files mmproj-b.gguf; detect
+has KRULL_MMPROJ_FILE=m/mmproj-b.gguf
+sed -i 's|"files"|"mmproj": "vision/eyes.gguf", "files"|' "$M/models/m/krull-model.json"; detect
+has KRULL_MMPROJ_FILE=m/vision/eyes.gguf; ok
 
 new_case "Manifest naming the draft as main -> refused, the normal pick"
 import_model m gguf d.gguf; gguf m d.gguf 1 dflash context_length=4096; add_file m draft d.gguf; detect

@@ -383,6 +383,9 @@ elif [ -n "${KRULL_MODEL_FILE:-}" ]; then
     else
         echo "[!] Imported model file data/models/$KRULL_MODEL_FILE is missing; re-import it on the Settings page."
     fi
+    if [ -n "${KRULL_LORA_FILE:-}" ]; then
+        echo "    With the add-on data/models/$KRULL_LORA_FILE. For the normal version, use the Settings page, or set KRULL_UNCENSORED=0 and an empty KRULL_ADDON in .env and run ./krull start."
+    fi
     if [ "$KRULL_BACKEND" = halogen ]; then
         echo "    krull-halogen loads the model for several minutes; its health stays 'starting' until it answers."
     elif [ "$KRULL_BACKEND" = crucible ]; then

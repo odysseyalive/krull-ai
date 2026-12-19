@@ -260,6 +260,12 @@ export interface ImportVerdict {
   runnable: "yes" | "no" | "unknown";
   why: string;
 }
+export interface ImportLora {
+  path: string;
+  name: string;
+  uncensored: boolean;
+  evidence?: string;
+}
 export interface ImportPreview {
   name: string;
   format: "gguf" | "hgn" | "crucible";
@@ -267,6 +273,10 @@ export interface ImportPreview {
   main: string;
   draft?: string;
   ablate?: string;
+  mmproj?: string;
+  loras?: ImportLora[];
+  /** What was left out or will not be used, and why. */
+  notes: string[];
   files: ImportFile[];
   skipped: Array<{ path: string; reason: string }>;
   totalBytes: number;
@@ -283,6 +293,7 @@ export interface ImportStatus {
   hashed: number;
   hashTotal: number;
   error: string | null;
+  notes: string[];
   onDisk: Record<string, number>;
 }
 export interface ImportedModel {
@@ -294,8 +305,10 @@ export interface ImportedModel {
   importedAt: string | null;
   active: boolean;
   verdict: ImportVerdict;
-  /** Mistral 5 Nano: whether the uncensored version can be chosen, and whether it is the one in use. */
+  /** Set when the model has versions: whether the uncensored one can be chosen, and whether it is the one in use. */
   uncensored?: { available: boolean; active: boolean };
+  /** Other LoRA add-ons, used one at a time and only when chosen. */
+  addons?: Array<{ path: string; name: string; active: boolean }>;
 }
 
 /** A refusal from the import API: the server's message plus its fields (code, pending, bytes…). */
@@ -325,16 +338,41 @@ export async function fetchImportFormats(): Promise<{ accepted: ImportFormat[]; 
   return importJson(await fetch("/api/models/import/formats"));
 }
 
-/** preview: classify and check only; otherwise open (or resume) the import. */
+const MIB = 1024 * 1024;
+
+/** How much of a file's start the server needs to see what it is, or 0 (modelImport.ts inspect). */
+function headSize(path: string, bytes: number): number {
+  const base = path.split("/").pop()!;
+  let want = 0;
+  if (path.split("/").length > 2) want = 0;
+  else if (/\.gguf$/i.test(base)) want = /-(?!00001)\d{5}-of-\d{5}\.gguf$/i.test(base) ? MIB : 32 * MIB;
+  else if (/^adapter_config\.json$/i.test(base) || (/\.safetensors$/i.test(base) && /lora|adapter/i.test(path))) want = MIB;
+  return Math.min(want, bytes);
+}
+
+/**
+ * preview: check only; otherwise open (or resume) the import. The body is one
+ * JSON line with the file list, then the first bytes of the files that have a
+ * head, in list order: enough to read what each file is before it is copied.
+ */
 export async function postImport(
-  body: { name?: string; folder: string; files: ImportFile[] },
+  body: { name?: string; folder: string; files: Map<string, File> },
   preview: boolean,
 ): Promise<ImportPreview> {
+  let budget = 512 * MIB;
+  const heads: Blob[] = [];
+  const files = [...body.files].map(([path, f]) => {
+    const head = headSize(path, f.size);
+    if (!head || head > budget) return { path, bytes: f.size };
+    budget -= head;
+    heads.push(f.slice(0, head));
+    return { path, bytes: f.size, head };
+  });
   return importJson(
     await fetch(`/api/models/import${preview ? "?preview=1" : ""}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
+      headers: { "content-type": "application/octet-stream" },
+      body: new Blob([`${JSON.stringify({ name: body.name, folder: body.folder, files })}\n`, ...heads]),
     }),
   );
 }
@@ -390,8 +428,10 @@ export async function fetchImported(): Promise<{ models: ImportedModel[] }> {
   return importJson(await fetch("/api/models/imported"));
 }
 
-export async function useImportedModel(name: string, uncensored = false): Promise<{ applied: boolean; message: string }> {
-  return importJson(await fetch(`/api/models/imported/${encodeURIComponent(name)}/use${uncensored ? "?uncensored=1" : ""}`, { method: "POST" }));
+/** One version of an imported model: the normal one, the uncensored one, or with one LoRA add-on. */
+export async function useImportedModel(name: string, version: { uncensored?: boolean; addon?: string } = {}): Promise<{ applied: boolean; message: string }> {
+  const q = version.uncensored ? "?uncensored=1" : version.addon ? `?addon=${encodeURIComponent(version.addon)}` : "";
+  return importJson(await fetch(`/api/models/imported/${encodeURIComponent(name)}/use${q}`, { method: "POST" }));
 }
 
 async function errorText(res: Response): Promise<string> {

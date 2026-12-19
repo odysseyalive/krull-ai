@@ -119,11 +119,16 @@ router.get("/models/import/formats", (_req, res) => {
   res.json({ accepted: ACCEPTED_FORMATS, refused: REFUSED_FORMATS });
 });
 
-/** ?preview=1: classify, name and disk only, nothing written. Otherwise open (or resume) the import. */
+/**
+ * ?preview=1: classify, name and disk only, nothing kept. Otherwise open (or
+ * resume) the import. The page sends the file list and the files' first bytes
+ * as one octet-stream, which no parser in index.ts touches; JSON is the list alone.
+ */
 router.post("/models/import", async (req, res) => {
   try {
-    res.json(await startImport(req.body ?? {}, req.query.preview !== "1"));
+    res.json(await startImport(req.is("application/octet-stream") ? req : (req.body ?? {}), req.query.preview !== "1"));
   } catch (err) {
+    if (!req.complete) res.setHeader("Connection", "close");
     sendError(res, err);
   }
 });
@@ -181,7 +186,7 @@ router.get("/models/imported", async (_req, res) => {
 
 router.post("/models/imported/:name/use", async (req, res) => {
   try {
-    res.json(await useImported(req.params.name, req.query.uncensored === "1"));
+    res.json(await useImported(req.params.name, req.query.uncensored === "1", typeof req.query.addon === "string" ? req.query.addon : ""));
   } catch (err) {
     sendError(res, err);
   }

@@ -157,10 +157,6 @@ export function ModelImport(): HTMLElement {
     void preview(undefined, hidden);
   });
 
-  function manifest(): ImportFile[] {
-    return [...files].map(([path, f]) => ({ path, bytes: f.size }));
-  }
-
   function showError(message: string, extra?: HTMLElement): void {
     const box = el("div", "import-message import-message--error");
     box.setAttribute("role", "alert");
@@ -173,7 +169,7 @@ export function ModelImport(): HTMLElement {
     stage.replaceChildren(el("p", "form-status", "Checking the folder…"));
     let p: ImportPreview;
     try {
-      p = await postImport({ name, folder, files: manifest() }, true);
+      p = await postImport({ name, folder, files }, true);
     } catch (err) {
       handleRefusal(err);
       return;
@@ -199,6 +195,12 @@ export function ModelImport(): HTMLElement {
     showError((err as Error).message);
   }
 
+  function notesBox(notes: string[]): HTMLElement {
+    const box = el("div", "import-message import-message--warn");
+    for (const n of notes) box.append(el("p", "", n));
+    return box;
+  }
+
   function renderPreview(p: ImportPreview, hidden: number): void {
     const box = el("div", "import-preview");
     const facts = el("dl", "import-facts");
@@ -208,13 +210,22 @@ export function ModelImport(): HTMLElement {
     fact("Format", `${FORMAT_LABEL[p.format]} for ${ENGINE_LABEL[p.engine]}`);
     fact("Model file", p.main);
     if (p.draft) fact("Draft model", p.draft);
+    if (p.mmproj) fact("Image support", p.mmproj);
+    const uncensoring = p.loras?.find((l) => l.uncensored);
     if (p.ablate) fact("Uncensored version", "Included. You choose it after the import; the normal version is used until then.");
+    if (uncensoring) {
+      fact("Uncensored version", `${uncensoring.path}: ${uncensoring.evidence ?? "marked as uncensoring"}. You choose it after the import; the normal version is used until then.`);
+    }
+    for (const l of p.loras ?? []) {
+      if (l !== uncensoring) fact("Add-on", `${l.name} (${l.path}). Off until you choose it.`);
+    }
     fact("Size", `${formatBytes(p.totalBytes)} in ${p.files.length} file${p.files.length === 1 ? "" : "s"}`);
     fact("Free disk", `${formatBytes(p.freeBytes)} (needs ${formatBytes(p.needBytes)})`);
     box.append(facts);
 
     const runs = el("p", `import-message${p.verdict.runnable === "yes" ? "" : " import-message--warn"}`, p.verdict.why);
     box.append(runs);
+    if (p.notes.length) box.append(notesBox(p.notes));
 
     const details = el("details", "import-files");
     details.append(el("summary", "", `Files to copy (${p.files.length})`));
@@ -263,7 +274,7 @@ export function ModelImport(): HTMLElement {
   async function begin(name: string): Promise<void> {
     let p: ImportPreview;
     try {
-      p = await postImport({ name, folder, files: manifest() }, false);
+      p = await postImport({ name, folder, files }, false);
     } catch (err) {
       handleRefusal(err);
       return;
@@ -357,6 +368,7 @@ export function ModelImport(): HTMLElement {
         const ok = el("div", "import-message import-message--ok");
         ok.append(el("p", "", `${s.name} is imported into data/models/${s.name}.`));
         stage.replaceChildren(ok);
+        if (s.notes.length) stage.append(notesBox(s.notes));
         toast(`Imported ${s.name}.`, "success");
         await refreshList();
         return;
@@ -401,18 +413,20 @@ export function ModelImport(): HTMLElement {
       const facts = el("p", "model-card__desc", `${FORMAT_LABEL[m.format]} for ${ENGINE_LABEL[m.engine]} · ${m.main}`);
       const why = el("p", `model-card__best-for${m.verdict.runnable === "yes" ? "" : " import-why--warn"}`, m.verdict.why);
       const bottom = el("div", "model-card__bottom");
+      const addon = m.addons?.find((a) => a.active);
+      const versions = Boolean(m.uncensored?.available || m.addons?.length);
       const badge = el(
         "span",
         `model-card__badge${m.active ? " model-card__badge--active" : m.verdict.runnable === "yes" ? "" : " model-card__badge--pending"}`,
-        m.active ? (m.uncensored?.active ? "Active · uncensored" : "Active") : m.verdict.runnable === "yes" ? "Ready" : "Stored",
+        m.active ? (m.uncensored?.active ? "Active · uncensored" : addon ? `Active · with ${addon.name}` : "Active") : m.verdict.runnable === "yes" ? "Ready" : "Stored",
       );
       bottom.append(badge);
-      const offer = (text: string, kind: "primary" | "ghost", uncensored = false): void => {
+      const offer = (text: string, kind: "primary" | "ghost", version: { uncensored?: boolean; addon?: string } = {}): void => {
         const use = button(text, kind, async () => {
           use.disabled = true;
           use.textContent = "Switching…";
           try {
-            const r = await useImportedModel(m.name, uncensored);
+            const r = await useImportedModel(m.name, version);
             toast(r.message, r.applied ? "success" : "info", 9000);
             window.dispatchEvent(new CustomEvent("krull:models-changed"));
           } catch (err) {
@@ -423,14 +437,24 @@ export function ModelImport(): HTMLElement {
         bottom.append(use);
       };
       if (m.verdict.runnable === "yes") {
-        if (!m.active) offer(m.uncensored?.available ? "Use the normal version" : "Use this model", "primary");
-        else if (m.uncensored?.active) offer("Switch to the normal version", "ghost");
-        if (m.uncensored?.available && !m.uncensored.active) offer("Use the uncensored version", "ghost", true);
+        if (!m.active) offer(versions ? "Use the normal version" : "Use this model", "primary");
+        else if (m.uncensored?.active || addon) offer("Switch to the normal version", "ghost");
+        if (m.uncensored?.available && !m.uncensored.active) offer("Use the uncensored version", "ghost", { uncensored: true });
+        for (const a of m.addons ?? []) if (!a.active) offer(`Use with ${a.name}`, "ghost", { addon: a.path });
       }
       li.append(top, facts, why);
       if (m.uncensored?.available) {
-        li.append(el("p", "model-card__best-for", "The uncensored version has the model's refusals edited out, so it answers requests the normal one turns down."));
+        li.append(
+          el(
+            "p",
+            "model-card__best-for",
+            m.format === "crucible"
+              ? "The uncensored version has the model's refusals edited out, so it answers requests the normal one turns down."
+              : "The uncensored version loads an add-on whose maker says it removes the model's refusals. Krull has not tested what it changes.",
+          ),
+        );
       }
+      if (m.addons?.length) li.append(el("p", "model-card__best-for", "Add-ons are used one at a time, and only when you choose one."));
       li.append(bottom);
       ul.append(li);
     }

@@ -122,7 +122,7 @@ echo "Detecting inference engine..."
 "$SCRIPT_DIR/detect-backend.sh" --write
 # The detector may have removed these; a stale export would still win.
 unset COMPOSE_PROFILES UPSTREAM_TIMEOUT_SECONDS KRULL_MODEL_FILE KRULL_MMPROJ_FILE KRULL_HALOGEN_DIR \
-  KRULL_DRAFT_FILE KRULL_DRAFT_TYPE KRULL_LLM_HOST KRULL_CRUCIBLE_DIR KRULL_CRUCIBLE_ABLATE KRULL_CRUCIBLE_USER
+  KRULL_DRAFT_FILE KRULL_DRAFT_TYPE KRULL_DRAFT_N_MAX KRULL_LORA_FILE KRULL_LLM_HOST KRULL_CRUCIBLE_DIR KRULL_CRUCIBLE_ABLATE KRULL_CRUCIBLE_USER
 set -a
 # shellcheck disable=SC1091
 source .env || echo "Warning: .env could not be fully sourced; continuing."
