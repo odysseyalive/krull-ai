@@ -184,19 +184,21 @@ The hardware check sets the context window along with the engine: 64K on the CPU
 The first `./krull start` automatically provisions Open WebUI's filters and installs the `krull-claude` and `krull-opencode` launchers to `~/.local/bin/`. After that:
 
 ```bash
-krull-opencode --auto   # recommended: OpenCode in auto mode, no subscription
+krull-opencode --auto   # recommended: auto mode, no subscription needed
 krull-claude            # Claude Code, manual mode only
 ```
 
-> **Heads up: `krull-claude` is manual mode only.** Claude Code's auto mode needs a Claude model on Anthropic's servers to check each action, and your local model can't stand in for it. So Krull turns it off, and you approve the actions yourself. If you'd rather let the model keep working, run `krull-opencode --auto`. It gives you auto mode with no subscription fee. Just know that it approves everything that isn't blocked, and nothing checks an action first, so use it on a project you can restore.
+> **Heads up: `krull-claude` is manual mode only.** Claude Code's auto mode has a Claude model on Anthropic's servers check each action, and your local model can't stand in for it. So Krull turns auto mode off, and you approve actions as they come up. Shift+Tab still gets you accept edits and plan mode.
+>
+> If you'd rather let the model keep working, `krull-opencode --auto` is the better choice, and you don't need a subscription for it. Just know what you're turning on: it approves everything that isn't explicitly denied, including files outside your project, and no second model checks an action first. Use it on a machine and a project you can restore.
 
-Your existing Claude Code skills, plan mode, hooks, and workflows all keep working — Krull plugs in at the model layer.
+With `krull-claude`, your existing Claude Code skills, plan mode, hooks, and workflows all keep working — Krull plugs in at the model layer.
 
 On the CPU engine, each session starts with about 20 to 25 minutes of the model reading Claude Code's opening prompt of 12,000 to 13,000 tokens (see [The model](#the-model)). `krull-claude` waits for it. Later turns reuse the cache and take minutes. On a 4-core i7, a four-step task took 35 minutes from start to finish.
 
 **OpenCode.** `krull-opencode` runs OpenCode against the same model, through the same LiteLLM and SSE proxy path as `krull-claude`, so Krull's filters apply. Every session gets its own private OpenCode server (`--standalone`), because your background OpenCode service never sees Krull's settings. Pass `--server` if you want a server of your own instead. Krull's settings are passed inline, so `~/.config/opencode` is left untouched. The launcher also copies the environment you gave your `opencode service` (for example `OPENCODE_DISABLE_CLAUDE_CODE`), so it sees the same plugins, skills and agents as your normal OpenCode. Only the model changes.
 
-A few things are switched off for the local model. Code Mode is denied, so the model calls OpenCode's tools directly instead of writing JavaScript that calls them. The question tool is denied, and so is opening `.env` files with the read tool. That keeps `run` from stalling on a read it would otherwise ask about; it isn't a sandbox, since the shell can still read them, just as Claude Code's Bash can. `krull-opencode run` doesn't approve anything OpenCode would normally ask you about, so that step waits with nobody to answer it. Set `KRULL_OPENCODE_AUTO=1` to approve those asks automatically. The denials hold either way.
+A few things are switched off for the local model. Code Mode is denied, so the model calls OpenCode's tools directly instead of writing JavaScript that calls them. The question tool is denied, and so is opening `.env` files with the read tool. That keeps `run` from stalling on a read it would otherwise ask about; it isn't a sandbox, since the shell can still read them, just as Claude Code's Bash can. `krull-opencode run` doesn't approve anything OpenCode would normally ask you about, so that step waits with nobody to answer it. For `krull-opencode run`, set `KRULL_OPENCODE_AUTO=1` to approve those asks automatically. The denials hold either way.
 
 There's no time limit on a whole request, because a CPU turn can run past an hour. Only the wait for the reply to start and the gaps between its pieces are limited, by the proxy's own `UPSTREAM_TIMEOUT_SECONDS` (an hour on the CPU engine), so a stalled engine is still caught. OpenCode compacts by its own rule, 15% of the window (at least 16K) before the end.
 
