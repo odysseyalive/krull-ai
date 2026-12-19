@@ -119,10 +119,12 @@ def main():
     assert refuses(guard(lap=FakeLaptop(rpm=13400)))
 
     # Quiet while cool is fine, for the start and for the whole job; the curve only rises, to 100%.
-    g = guard(lap=FakeLaptop(cpu_c=48, rpm=3500))
-    g.arm()
-    ticks(g, 60)
-    assert not g.stopped
+    # One busy core heats only the processor's sensor: no reason to stop, or to refuse.
+    for cpu in (48, 85):
+        g = guard(lap=FakeLaptop(cpu_c=cpu, rpm=3500))
+        g.arm()
+        ticks(g, 60)
+        assert not g.stopped, cpu
     assert len(pg.FAN_CURVE) == 8 and list(pg.FAN_CURVE) == sorted(pg.FAN_CURVE)
     assert [p for _, p in pg.FAN_CURVE] == sorted(p for _, p in pg.FAN_CURVE) and pg.FAN_CURVE[-1][1] == 100
 
@@ -148,7 +150,7 @@ def main():
     assert g.lap.watts == 45 and not g.stopped
 
     # Each of these stops the job, once.
-    for now, n in (({"gpu_c": 86}, 1), ({"cpu_c": 95}, 1), ({"rpm": 1200}, 15), ({"rpm": 13400}, 15), ({"cpu_c": 80, "rpm": 6400}, 15), ({"watts": 70}, 25), (None, 3)):
+    for now, n in (({"gpu_c": 86}, 1), ({"cpu_c": 95}, 1), ({"rpm": 1200}, 15), ({"rpm": 13400}, 15), ({"gpu_c": 80, "rpm": 6400}, 15), ({"watts": 70}, 25), (None, 3)):
         g = guard()
         g.arm()
         g.lap.now = None if now is None else {**COOL, **now}

@@ -35,8 +35,9 @@ class GuardError(RuntimeError):
 
 
 def fans_ok(s):
-    """Both fans turning, at a speed that is possible and enough for the temperature."""
-    return (FULL_RPM if s["cpu_c"] >= FULL_C else IDLE_RPM) <= s["rpm"] <= MAX_RPM
+    """Both fans turning, at a speed that is possible and enough for the temperature.
+    The GPU's: one busy core alone reads 85 C, and the fans may not follow it."""
+    return (FULL_RPM if s["gpu_c"] >= FULL_C else IDLE_RPM) <= s["rpm"] <= MAX_RPM
 
 
 def say(msg):
@@ -257,7 +258,7 @@ class Guard:
             self.lost, self.slow_fan = 0, -25      # the fans need a moment to come back up
             say("the power mode was changed; protection taken back")
         elif self.slow_fan >= 15:
-            self.stop(f"the fans read {s['rpm']} rpm at {s['cpu_c']:.0f} C")
+            self.stop(f"the fans read {s['rpm']} rpm with the GPU at {s['gpu_c']:.0f} C")
         elif self.over_cap >= 25:
             self.stop(f"the power limit did not hold ({s['watts']:.0f} W)")
 
