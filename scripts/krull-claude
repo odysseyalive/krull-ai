@@ -7,15 +7,26 @@
 # which would be silently blocked in --print mode without this. Interactive
 # sessions are unaffected — the prompts still appear there.
 PRINT_MODE=0
+OWN_SETTINGS=0
 for arg in "$@"; do
   case "$arg" in
-    -p|--print) PRINT_MODE=1; break ;;
+    -p|--print) PRINT_MODE=1 ;;
+    --settings|--settings=*) OWN_SETTINGS=1 ;;
   esac
 done
 
 EXTRA=()
 if [ "$PRINT_MODE" -eq 1 ]; then
   EXTRA+=(--permission-mode acceptEdits)
+fi
+
+# Claude Code 2.1.283+ starts interactive sessions in auto mode, whose safety
+# check runs on Anthropic's servers. A local model cannot answer it, so every
+# checked action stopped at "Auto mode can't check actions in this session".
+# Without auto mode Claude Code starts in Manual, or in the defaultMode of
+# your settings, for these sessions only. Left out when you pass --settings.
+if [ "$OWN_SETTINGS" -eq 0 ]; then
+  EXTRA+=(--settings '{"permissions":{"disableAutoMode":"disable"}}')
 fi
 
 # Session ID, so proxy logs can be correlated with this invocation.
