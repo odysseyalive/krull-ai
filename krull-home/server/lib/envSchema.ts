@@ -284,16 +284,6 @@ export const ENV_SCHEMA: EnvField[] = [
     affects: [],
     readOnly: true,
   },
-  {
-    key: "KRULL_TOOL_CALL_HARD_CAP",
-    label: "Tool-call hard cap",
-    description:
-      "Total tool-call turns allowed across the whole conversation before the SSE proxy strips tools and forces a final answer. Guards against tool-call loops.",
-    kind: "number",
-    default: "20",
-    group: "Agents",
-    affects: ["krull-sse-proxy"],
-  },
   // NOTE: AGENT_MAX_PARALLEL, KRULL_AGENT_TOKEN_BUDGET and KRULL_AGENT_TIMEOUT_SECONDS
   // were removed — they were written to the per-session meta JSON but no consumer
   // (proxy, krull-claude launcher, or Claude Code) ever read them.

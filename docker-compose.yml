@@ -895,7 +895,6 @@ services:
       # own before that.
       - OLLAMA_NUM_CTX=${KRULL_CONTEXT:-65536}
       - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-30m}
-      - KRULL_TOOL_CALL_HARD_CAP=${KRULL_TOOL_CALL_HARD_CAP:-20}
       - KRULL_HOST_HOME=${HOME}
       # Where the read-only mount above puts data/grow.
       - KRULL_GROW_DIR=/krull-data/grow
