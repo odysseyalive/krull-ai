@@ -98,13 +98,33 @@ def main():
     # Refusals leave the laptop's own profile.
     g = guard(comfy=FakeComfy(drawing=True))
     assert refuses(g) and g.lap.prepared == 0
-    g = guard(lap=FakeLaptop(rpm=6400))
+    g = guard(lap=FakeLaptop(rpm=1200))
     assert refuses(g) and g.lap.name == "quiet"
     g = guard(comfy=FakeComfy(armed=500))
     assert refuses(g) and g.lap.prepared == 0
     g = guard(comfy=FakeComfy(armed=30))
     g.arm()
     assert g.lap.name == pg.PROFILE
+
+    # Fans restarting: an impossible speed, then none, then up. Only a steady speed counts.
+    class Restarting(FakeLaptop):
+        speeds = [13400] + [0] * 5 + [1100, 1600, 2600]
+
+        def read(self):
+            return {**COOL, "rpm": self.speeds.pop(0) if self.speeds else 4000}
+
+    g = guard(lap=Restarting())
+    g.arm()
+    assert not g.lap.speeds
+    assert refuses(guard(lap=FakeLaptop(rpm=13400)))
+
+    # Quiet while cool is fine, for the start and for the whole job; the curve only rises, to 100%.
+    g = guard(lap=FakeLaptop(cpu_c=48, rpm=3500))
+    g.arm()
+    ticks(g, 60)
+    assert not g.stopped
+    assert len(pg.FAN_CURVE) == 8 and list(pg.FAN_CURVE) == sorted(pg.FAN_CURVE)
+    assert [p for _, p in pg.FAN_CURVE] == sorted(p for _, p in pg.FAN_CURVE) and pg.FAN_CURVE[-1][1] == 100
 
     # After a crash the profile is still ours: the one remembered then counts.
     g = guard()
@@ -128,7 +148,7 @@ def main():
     assert g.lap.watts == 45 and not g.stopped
 
     # Each of these stops the job, once.
-    for now, n in (({"gpu_c": 86}, 1), ({"cpu_c": 95}, 1), ({"rpm": 6400}, 15), ({"watts": 70}, 25), (None, 3)):
+    for now, n in (({"gpu_c": 86}, 1), ({"cpu_c": 95}, 1), ({"rpm": 1200}, 15), ({"rpm": 13400}, 15), ({"cpu_c": 80, "rpm": 6400}, 15), ({"watts": 70}, 25), (None, 3)):
         g = guard()
         g.arm()
         g.lap.now = None if now is None else {**COOL, **now}

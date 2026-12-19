@@ -64,7 +64,7 @@ refuse_if_engine_running() {
 
 # The ROG Flow Z13 GZ302EA can lose power under a long steady load. Call this
 # right before such a step (after the questions and downloads): it holds 45 W
-# and full fans until this script ends (lib/power_guard.py). Other machines
+# and steady fans until this script ends (lib/power_guard.py). Other machines
 # are left alone. The step's containers carry the label krull.guard=$$.
 power_guard() {
     grep -qs GZ302EA /sys/class/dmi/id/product_name || return 0
