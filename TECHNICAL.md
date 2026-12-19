@@ -211,7 +211,7 @@ A LoRA in GGUF format, in the model's folder or one folder down, goes into the m
 
 To add a known one, copy its sha256 and size from its file page on Hugging Face into `KNOWN_UNCENSORING`.
 
-Tested with small made-up files (`python3 -B tools/test_model_files.py`, `bash tools/test_detect_backend.sh`, `tools/test_model_import.mts`) and on the headers of Muse Glimmer 1.5 30B with its draft, vision file and LoRA. That LoRA also loaded with `--lora` in a separate run, where the stock model refused none of the questions it finished, so nothing here shows that the LoRA removes refusals. Not tested: an add-on chosen on the Settings page with a running engine, and any other published LoRA.
+Tested with small made-up files (`python3 -B tools/test_model_files.py`, `bash tools/test_detect_backend.sh`, `tools/test_model_import.mts`) and on the headers of Muse Glimmer 1.5 30B with its draft, vision file and LoRA. Both versions of that model also ran on a Strix Halo with the engine command the detector and compose file produce: 1,048,576 tokens of context, draft, vision file and `medium` thinking, ready in under 10 seconds, with four short requests each, one a tool call. The conversations were short, so a nearly full context is untested. The stock model refused nothing it finished, so nothing here shows that the LoRA removes refusals. Not tested: an add-on chosen on the Settings page with a running engine, and any other published LoRA.
 
 **Tuning.** `KRULL_VULKAN_FLAGS` replaces the tuning flags as one string (default `--jinja --reasoning-format deepseek -np 1 -ub 1024 --cache-ram 8192`), and `KRULL_VULKAN_IMAGE` the image.
 
