@@ -424,14 +424,19 @@ export async function cancelImport(id: string): Promise<void> {
   await importJson(await fetch(`/api/models/import/${encodeURIComponent(id)}`, { method: "DELETE" }));
 }
 
-export async function fetchImported(): Promise<{ models: ImportedModel[] }> {
+export async function fetchImported(): Promise<{ models: ImportedModel[]; starter: boolean }> {
   return importJson(await fetch("/api/models/imported"));
 }
 
-/** One version of an imported model: the normal one, the uncensored one, or with one LoRA add-on. */
-export async function useImportedModel(name: string, version: { uncensored?: boolean; addon?: string } = {}): Promise<{ applied: boolean; message: string }> {
+/** Start switching back to the starter model. */
+export async function useStarterModel(): Promise<void> {
+  await importJson(await fetch("/api/models/starter/use", { method: "POST" }));
+}
+
+/** Start switching to one version of an imported model: the normal one, the uncensored one, or with one LoRA add-on. */
+export async function useImportedModel(name: string, version: { uncensored?: boolean; addon?: string } = {}): Promise<void> {
   const q = version.uncensored ? "?uncensored=1" : version.addon ? `?addon=${encodeURIComponent(version.addon)}` : "";
-  return importJson(await fetch(`/api/models/imported/${encodeURIComponent(name)}/use${q}`, { method: "POST" }));
+  await importJson(await fetch(`/api/models/imported/${encodeURIComponent(name)}/use${q}`, { method: "POST" }));
 }
 
 async function errorText(res: Response): Promise<string> {
@@ -1456,6 +1461,8 @@ export interface EngineStatus {
   state: EngineState;
   /** Docker's health check while running: "starting" while the model loads, then "healthy". */
   health: string | null;
+  /** The model switch or engine start under way, or how the last one ended. */
+  switch: { phase: "idle" | "running" | "complete" | "failed"; message: string };
 }
 
 export async function fetchEngine(): Promise<EngineStatus> {

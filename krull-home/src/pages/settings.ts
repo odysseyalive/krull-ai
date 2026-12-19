@@ -150,7 +150,7 @@ export async function SettingsPage(): Promise<HTMLElement> {
         result.recreated.length === 0 &&
         Object.keys(result.recreateErrors).length === 0
       ) {
-        toast("Saved to .env. These settings apply on the next ./krull start.", "info");
+        toast("Saved to .env. Engine settings apply when you turn the engine off and on in the top bar.", "info");
       }
     } catch (err) {
       toast(`Save failed: ${(err as Error).message}`, "error", 6000);

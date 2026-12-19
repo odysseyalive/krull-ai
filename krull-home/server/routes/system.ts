@@ -3,10 +3,10 @@ import {
   engineContainerState,
   isRestartable,
   restartContainer,
-  startEngine,
   stopEngine,
   type EngineContainer,
 } from "../lib/docker.js";
+import { startSwitch, switchStatus } from "../lib/engineSwitch.js";
 import { detectHardware } from "../lib/hardware.js";
 import { readEngineConfig } from "../lib/models.js";
 
@@ -34,7 +34,9 @@ router.get("/system/hardware", async (_req, res) => {
  * ./krull engine stop|start does for the container that holds the model:
  * krull-halogen on Halogen, krull-crucible on Crucible, krull-llm on the CPU, krull-llm-vulkan for an
  * imported GGUF on the GPU (krull-llm-relay is a
- * socat forwarder that holds no memory and is left alone). Stopping frees
+ * socat forwarder that holds no memory and is left alone). Starting goes
+ * through scripts/switch-engine.sh, which also creates a container that does
+ * not exist yet and applies what .env says now. Stopping frees
  * the model's memory, for training or anything else, while the rest of
  * Krull keeps running. Strata runs on the host, outside Docker, so it has
  * no switch here. One change at a time: a second request while one is
@@ -48,14 +50,16 @@ function engineContainer(backend: string | null): EngineContainer | null {
   return null;
 }
 
-let engineBusy: "starting" | "stopping" | null = null;
+let stopping = false;
 
 async function engineStatus(): Promise<Record<string, unknown>> {
   const { backend } = await readEngineConfig();
   const container = engineContainer(backend);
-  if (!container) return { backend, container: null, state: backend === "strata" ? "external" : "missing", health: null };
+  const change = await switchStatus();
+  if (!container) return { backend, container: null, state: change.phase === "running" ? "starting" : backend === "strata" ? "external" : "missing", health: null, switch: change };
   const { state, health } = await engineContainerState(container);
-  return { backend, container, state: engineBusy ?? state, health };
+  const busy = stopping ? "stopping" : change.phase === "running" ? "starting" : null;
+  return { backend, container, state: busy ?? state, health, switch: change };
 }
 
 router.get("/engine", async (_req, res) => {
@@ -72,8 +76,8 @@ router.post("/engine/:action", async (req, res) => {
     res.status(404).json({ error: `unknown engine action: ${action}` });
     return;
   }
-  if (engineBusy) {
-    res.status(409).json({ error: `the engine is already ${engineBusy}` });
+  if (stopping || (await switchStatus()).phase === "running") {
+    res.status(409).json({ error: `the engine is already ${stopping ? "stopping" : "starting"}` });
     return;
   }
   try {
@@ -87,12 +91,15 @@ router.post("/engine/:action", async (req, res) => {
       });
       return;
     }
-    engineBusy = action === "start" ? "starting" : "stopping";
-    try {
-      if (action === "start") await startEngine(container);
-      else await stopEngine(container);
-    } finally {
-      engineBusy = null;
+    if (action === "start") {
+      await startSwitch([]);
+    } else {
+      stopping = true;
+      try {
+        await stopEngine(container);
+      } finally {
+        stopping = false;
+      }
     }
     res.json(await engineStatus());
   } catch (err) {

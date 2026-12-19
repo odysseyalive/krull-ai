@@ -43,6 +43,7 @@ data/train/
 # Runtime state files tracked by mistake in earlier commits — untracked
 # with `git rm --cached` but kept on disk so the running stack keeps
 # writing its normal state.
+data/.engine-status
 data/.install-log
 data/.setup-complete
 data/.update-log

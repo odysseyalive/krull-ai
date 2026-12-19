@@ -101,7 +101,7 @@ export const ENV_SCHEMA: EnvField[] = [
     key: "KRULL_UNCENSORED",
     label: "Uncensored version",
     description:
-      "1 uses the uncensored version of the active imported model, when its folder has an add-on for it; empty or 0 the normal one. The buttons under Imported models set it. Applies on the next ./krull start.",
+      "1 uses the uncensored version of the active imported model, when its folder has an add-on for it; empty or 0 the normal one. The buttons under Imported models set it. Applies when you turn the engine off and on in the top bar.",
     kind: "text",
     group: "Engine",
     affects: [],
@@ -110,7 +110,7 @@ export const ENV_SCHEMA: EnvField[] = [
     key: "KRULL_ADDON",
     label: "LoRA add-on",
     description:
-      "Another LoRA add-on of the active imported GGUF, by its path in the model's folder; empty for none. The buttons under Imported models set it. Applies on the next ./krull start.",
+      "Another LoRA add-on of the active imported GGUF, by its path in the model's folder; empty for none. The buttons under Imported models set it. Applies when you turn the engine off and on in the top bar.",
     kind: "text",
     group: "Engine",
     affects: [],
@@ -128,7 +128,7 @@ export const ENV_SCHEMA: EnvField[] = [
     key: "KRULL_THINKING_LEVEL",
     label: "Thinking level",
     description:
-      "How hard an imported GGUF with thinking levels thinks when a request does not say: low, medium, high, or another level the model has; default leaves it to the model. Empty means medium, where the model has it. Higher is slower. Applies on the next ./krull start.",
+      "How hard an imported GGUF with thinking levels thinks when a request does not say: low, medium, high, or another level the model has; default leaves it to the model. Empty means medium, where the model has it. Higher is slower. Applies when you turn the engine off and on in the top bar.",
     kind: "text",
     group: "Engine",
     affects: [],
@@ -146,7 +146,7 @@ export const ENV_SCHEMA: EnvField[] = [
     key: "KRULL_GGUF_CPU",
     label: "Imported GGUFs on the CPU",
     description:
-      "1 keeps an imported GGUF on the CPU even when it fits the GPU; empty lets the hardware check choose. Applies on the next ./krull start.",
+      "1 keeps an imported GGUF on the CPU even when it fits the GPU; empty lets the hardware check choose. Applies when you turn the engine off and on in the top bar.",
     kind: "text",
     group: "Engine",
     affects: [],
@@ -155,7 +155,7 @@ export const ENV_SCHEMA: EnvField[] = [
     key: "KRULL_GPU_MEM_GIB",
     label: "GPU memory (GiB)",
     description:
-      "How much memory the GPU has, in whole GiB, for an imported GGUF. Only needed where the driver does not report it, as on Intel Arc. Applies on the next ./krull start.",
+      "How much memory the GPU has, in whole GiB, for an imported GGUF. Only needed where the driver does not report it, as on Intel Arc. Applies when you turn the engine off and on in the top bar.",
     kind: "number",
     group: "Engine",
     affects: [],
@@ -218,7 +218,7 @@ export const ENV_SCHEMA: EnvField[] = [
     key: "KRULL_LLM_FLAGS",
     label: "llama.cpp flags",
     description:
-      "llama-server tuning flags on the CPU as one string (threads, GPU layers, reasoning format). Applies on the next ./krull start: the flags are part of the container's command, which a save cannot change.",
+      "llama-server tuning flags on the CPU as one string (threads, GPU layers, reasoning format). Applies when you turn the engine off and on in the top bar: the flags are part of the container's command, which a save cannot change.",
     kind: "text",
     default: "-ngl 0 -t 4 --jinja -lm mmap -lzm on --reasoning-format deepseek -np 1 -ub 2048 --cache-ram 4096",
     group: "Engine",
@@ -238,7 +238,7 @@ export const ENV_SCHEMA: EnvField[] = [
     key: "KRULL_VULKAN_FLAGS",
     label: "llama.cpp GPU flags",
     description:
-      "llama-server tuning flags for an imported GGUF on the GPU, as one string. Applies on the next ./krull start.",
+      "llama-server tuning flags for an imported GGUF on the GPU, as one string. Applies when you turn the engine off and on in the top bar.",
     kind: "text",
     default: "--jinja --reasoning-format deepseek -np 1 -ub 1024 --cache-ram 8192",
     group: "Engine",

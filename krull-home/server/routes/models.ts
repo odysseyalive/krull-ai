@@ -7,6 +7,7 @@ import {
   setWebuiDefaultModel,
   startModelInstall,
 } from "../lib/modelInstaller.js";
+import { SwitchError, startSwitch } from "../lib/engineSwitch.js";
 import { readEnvFile, getValue } from "../lib/envFile.js";
 import {
   ACCEPTED_FORMATS,
@@ -112,7 +113,7 @@ function sendError(res: Response, err: unknown): void {
     res.status(err.status).json({ error: err.message, ...err.body });
     return;
   }
-  res.status(500).json({ error: (err as Error).message });
+  res.status(err instanceof SwitchError ? 409 : 500).json({ error: (err as Error).message });
 }
 
 router.get("/models/import/formats", (_req, res) => {
@@ -184,9 +185,21 @@ router.get("/models/imported", async (_req, res) => {
   }
 });
 
+/** Starts the switch; GET /engine says how it is going and how it ended. */
 router.post("/models/imported/:name/use", async (req, res) => {
   try {
-    res.json(await useImported(req.params.name, req.query.uncensored === "1", typeof req.query.addon === "string" ? req.query.addon : ""));
+    await useImported(req.params.name, req.query.uncensored === "1", typeof req.query.addon === "string" ? req.query.addon : "");
+    res.status(202).json({ ok: true });
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+/** Back to the starter model. */
+router.post("/models/starter/use", async (_req, res) => {
+  try {
+    await startSwitch(["--starter"]);
+    res.status(202).json({ ok: true });
   } catch (err) {
     sendError(res, err);
   }

@@ -138,7 +138,9 @@ The **Update** button in the top-right of the Krull Home nav (visible on every p
 
 Krull runs whatever model you choose. Import a GGUF, a Halogen `.hgn` or Mistral 5 Nano on the Settings page and it becomes the model behind every Claude alias (sonnet, opus, haiku) and Open WebUI's chat. Until you import one, Krull uses its starter model, **Qwen4-35B-A3B** (Apache 2.0). It has 35B parameters in total but only uses about 3B for each token, which is why it runs a lot faster than its size would make you think. The tables below are for the starter model.
 
-You don't have to pick the engine. `scripts/detect-backend.sh` reads your hardware whenever you run `./krull start`, `./krull update` or `./krull install-model`, and writes its pick to `.env`:
+**Switching models** happens on the Settings page alone. Click **Use this model** and Krull checks that your machine can run it, downloads its engine if it's missing, stops the old engine, loads the model and points chat and the coding clients at it. If any of that fails, Krull goes back to the model you had. The **Engine** switch in the top bar unloads the model to free its memory, and loads it again.
+
+You don't have to pick the engine. `scripts/detect-backend.sh` reads your hardware whenever you switch models or run `./krull start`, `./krull update` or `./krull install-model`, and writes its pick to `.env`:
 
 | Your hardware | Engine | What it downloads | Context |
 |---|---|---|---|
@@ -160,13 +162,13 @@ On a Strix Halo, memory means system RAM plus the BIOS VRAM carve-out. Halogen k
 | NVIDIA | The driver and `nvidia-container-toolkit` | **Untested** |
 | Intel, integrated or Arc | The normal kernel driver; on Arc also `KRULL_GPU_MEM_GIB=<GiB>` in `.env`, because its driver doesn't report the memory size | **Untested** |
 
-To keep an imported GGUF on the CPU, set `KRULL_GGUF_CPU=1` in `.env` and run `./krull start`. On a small integrated GPU that can be the faster choice. If llama.cpp can't use the GPU after all, it carries on with the CPU, and `./krull start`, `./krull engine status` and the homepage warn you. See [Imported GGUFs on the GPU](TECHNICAL.md#imported-ggufs-on-the-gpu-vulkan).
+To keep an imported GGUF on the CPU, set `KRULL_GGUF_CPU=1` on the Settings page, then turn the engine off and on in the top bar. On a small integrated GPU that can be the faster choice. If llama.cpp can't use the GPU after all, it carries on with the CPU, and `./krull start`, `./krull engine status` and the homepage warn you. See [Imported GGUFs on the GPU](TECHNICAL.md#imported-ggufs-on-the-gpu-vulkan).
 
 **Mistral 5 Nano on a Strix Halo.** Krull can run Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`, about 63 GB on disk) on the [Crucible](https://github.com/jaedync/crucible-strix-halo) engine. It needs an AMD Strix Halo with 80 GiB or more of memory; on any other machine Krull says so and keeps the usual engine. It is never the default: you import the model's folder on the Settings page and choose it there.
 
-You get two versions from that one folder. **Use the normal version** gives you the model as Mistral made it. If the folder has the `ablation/abliteration_edit.safetensors` add-on, **Use the uncensored version** gives you the same model with its refusals removed, so it answers requests the normal one turns down. After either choice, run `./krull start`; chat, `krull-claude` and `krull-opencode` then use that version. Open WebUI's model list shows both, and the uncensored one ends in `-ablit`.
+You get two versions from that one folder. **Use the normal version** gives you the model as Mistral made it. If the folder has the `ablation/abliteration_edit.safetensors` add-on, **Use the uncensored version** gives you the same model with its refusals removed, so it answers requests the normal one turns down. Chat, `krull-claude` and `krull-opencode` use that version as soon as it has loaded. Open WebUI's model list shows both, and the uncensored one ends in `-ablit`.
 
-So far the engine has run on one 128 GB ROG Flow Z13, at 36 to 70 tokens a second, with both versions. Not tried yet: real photos (one plain test image worked), a context window above 64K, a machine with less memory, and the whole route from the Settings page to a chat or coding session. See [Mistral 5 Nano on Crucible](TECHNICAL.md#mistral-5-nano-on-crucible).
+So far the engine has run on one 128 GB ROG Flow Z13, at 36 to 70 tokens a second, with both versions. Not tried yet: real photos (one plain test image worked), a context window above 64K, and a machine with less memory. See [Mistral 5 Nano on Crucible](TECHNICAL.md#mistral-5-nano-on-crucible).
 
 Strata packs, picked by GPU memory (unified memory on Apple silicon and on a Strix Halo below 48 GB):
 

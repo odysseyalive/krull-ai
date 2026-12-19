@@ -135,6 +135,7 @@ fi
 HAS_NVIDIA=false
 HAS_STRIX_HALO=false
 STRIX_GIB=0
+STRIX_GC=""  # graphics core version from amdgpu's own table, for kfd_gfx1151
 for dev in "$SYSFS_ROOT"/bus/pci/devices/*; do
     [ -r "$dev/vendor" ] && [ -r "$dev/device" ] && [ -r "$dev/class" ] || continue
     vendor=$(cat "$dev/vendor" 2>/dev/null) || continue
@@ -147,6 +148,8 @@ for dev in "$SYSFS_ROOT"/bus/pci/devices/*; do
             ;;
         0x1002:0x1586)
             HAS_STRIX_HALO=true
+            gc="$dev/ip_discovery/die/0/GC/0"
+            STRIX_GC="$(cat "$gc/major" "$gc/minor" "$gc/revision" 2>/dev/null | tr '\n' .)" || STRIX_GC=""
             # Unified memory = system RAM + the BIOS VRAM carve-out, which
             # MemTotal leaves out (a 128 GB box set to 96 GB VRAM shows ~31 GiB).
             carve=0
@@ -195,12 +198,17 @@ fi
 # the scan above found, or a KFD topology node reporting gfx_target_version
 # 110501 (gfx 11.5.1). The KFD node also means /dev/kfd is up, which the
 # container needs, so a PCI match without one is reported.
+# The kernel refuses to show a GPU's node to a container that was not given the
+# GPU, which is how the Settings page runs this script. The node is there all
+# the same, so a refused one counts when amdgpu's table says 11.5.1.
 kfd_gfx1151() {
-    local p
+    local p text refused=false
     for p in "$SYSFS_ROOT"/class/kfd/kfd/topology/nodes/*/properties; do
-        [ -r "$p" ] && grep -qx 'gfx_target_version 110501' "$p" && return 0
+        [ -e "$p" ] || continue
+        if ! text="$(cat "$p" 2>/dev/null)"; then refused=true; continue; fi
+        printf '%s\n' "$text" | grep -x 'gfx_target_version 110501' >/dev/null && return 0
     done
-    return 1
+    $refused && [ "$STRIX_GC" = 11.5.1. ]
 }
 has_gfx1151() {
     kfd_gfx1151 && return 0

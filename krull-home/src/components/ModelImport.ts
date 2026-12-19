@@ -9,6 +9,7 @@ import {
   postImport,
   uploadSlice,
   useImportedModel,
+  useStarterModel,
   type ImportFile,
   type ImportPreview,
   type ImportedModel,
@@ -393,10 +394,16 @@ export function ModelImport(): HTMLElement {
     stage.replaceChildren();
   }
 
+  let switching: string | null = null;
+  const switchLine = el("p", "form-status");
+  switchLine.setAttribute("role", "status");
+  switchLine.hidden = true;
+
   async function refreshList(): Promise<void> {
     let models: ImportedModel[];
+    let starter: boolean;
     try {
-      ({ models } = await fetchImported());
+      ({ models, starter } = await fetchImported());
     } catch (err) {
       listWrap.replaceChildren(el("p", "form-status", `Could not list imported models: ${(err as Error).message}`));
       return;
@@ -422,19 +429,7 @@ export function ModelImport(): HTMLElement {
       );
       bottom.append(badge);
       const offer = (text: string, kind: "primary" | "ghost", version: { uncensored?: boolean; addon?: string } = {}): void => {
-        const use = button(text, kind, async () => {
-          use.disabled = true;
-          use.textContent = "Switching…";
-          try {
-            const r = await useImportedModel(m.name, version);
-            toast(r.message, r.applied ? "success" : "info", 9000);
-            window.dispatchEvent(new CustomEvent("krull:models-changed"));
-          } catch (err) {
-            toast(`Couldn't switch: ${(err as Error).message}`, "error", 8000);
-          }
-          await refreshList();
-        });
-        bottom.append(use);
+        bottom.append(useButton(text, kind, () => useImportedModel(m.name, version)));
       };
       if (m.verdict.runnable === "yes") {
         if (!m.active) offer(versions ? "Use the normal version" : "Use this model", "primary");
@@ -458,8 +453,53 @@ export function ModelImport(): HTMLElement {
       li.append(bottom);
       ul.append(li);
     }
-    listWrap.replaceChildren(el("h3", "import-list__title", "Imported models"), ul);
+    if (starter) {
+      const li = el("li", "import-model");
+      const bottom = el("div", "model-card__bottom");
+      bottom.append(el("span", "model-card__badge", "Ready"), useButton("Use this model", "primary", useStarterModel));
+      li.append(el("h3", "model-card__label", "Qwen4-35B-A3B"), el("p", "model-card__desc", "The starter model"), bottom);
+      ul.append(li);
+    }
+    listWrap.replaceChildren(el("h3", "import-list__title", "Imported models"), switchLine, ul);
+    showSwitching(switching);
   }
+
+  /** A button that starts a switch. The top bar's Engine switch follows it and says how it ended. */
+  function useButton(text: string, kind: "primary" | "ghost", start: () => Promise<void>): HTMLButtonElement {
+    const b = button(text, kind, async () => {
+      showSwitching("Starting");
+      try {
+        await start();
+        window.dispatchEvent(new CustomEvent("krull:engine-refresh"));
+      } catch (err) {
+        toast(`Couldn't switch: ${(err as Error).message}`, "error", 8000);
+        showSwitching(null);
+      }
+    });
+    b.classList.add("import-model__use");
+    return b;
+  }
+
+  /** While a switch runs: say what it is doing, and offer no second one. */
+  function showSwitching(message: string | null): void {
+    switching = message;
+    switchLine.hidden = message === null;
+    switchLine.textContent = message === null ? "" : `Switching models: ${message}…`;
+    for (const b of listWrap.querySelectorAll<HTMLButtonElement>(".import-model__use")) b.disabled = message !== null;
+  }
+
+  // The top bar's Engine switch polls the server and passes on what it learns.
+  const onEngine = (e: Event): void => {
+    if (!document.body.contains(wrap)) {
+      window.removeEventListener("krull:engine", onEngine);
+      window.removeEventListener("krull:models-changed", onChanged);
+      return;
+    }
+    showSwitching((e as CustomEvent<{ switching: string | null }>).detail.switching);
+  };
+  const onChanged = (): void => void refreshList();
+  window.addEventListener("krull:engine", onEngine);
+  window.addEventListener("krull:models-changed", onChanged);
 
   void refreshList();
   return wrap;

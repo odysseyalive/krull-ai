@@ -117,34 +117,15 @@ export async function recreateContainerWithEnv(
     for (const [k, v] of Object.entries(overrides)) {
       if (!seen.has(k)) newEnv.push(`${k}=${v}`);
     }
-    return { Env: newEnv };
+    return newEnv;
   });
 }
 
-/**
- * The inference engines. Switching to an imported model changes what they
- * load, which lives in the command (-m of krull-llm and krull-llm-vulkan) or
- * in the model mount and HALOGEN_CHECKPOINT (krull-halogen), so the caller patches those.
- */
+/** The inference engines. scripts/switch-engine.sh creates and starts them (engineSwitch.ts). */
 export type EngineContainer = "krull-llm" | "krull-llm-vulkan" | "krull-halogen" | "krull-crucible";
 const ENGINES = new Set<string>(["krull-llm", "krull-llm-vulkan", "krull-halogen", "krull-crucible"]);
 
-export interface RecreatePatch {
-  Env?: string[];
-  Cmd?: string[];
-  Binds?: string[];
-  Mounts?: Docker.MountSettings[];
-}
-
-export async function recreateEngine(
-  name: EngineContainer,
-  patch: (info: Docker.ContainerInspectInfo) => RecreatePatch,
-): Promise<void> {
-  if (!ENGINES.has(name)) throw new Error(`refusing to recreate non-engine container: ${name}`);
-  await recreate(name, patch);
-}
-
-/** Stop an engine left running from the other engine's compose profile. */
+/** Stop an engine, which frees the model's memory (the top bar's Engine switch). */
 export async function stopEngine(name: EngineContainer): Promise<void> {
   if (!ENGINES.has(name)) throw new Error(`refusing to stop non-engine container: ${name}`);
   try {
@@ -152,23 +133,6 @@ export async function stopEngine(name: EngineContainer): Promise<void> {
   } catch (err) {
     const code = (err as { statusCode?: number }).statusCode;
     if (code !== 304 && code !== 404) throw err; // already stopped, or never created
-  }
-}
-
-/**
- * Start an engine container that exists but is stopped (the top bar's
- * Engine switch). A container that was never created needs compose
- * (./krull engine start or ./krull start), which this server does not run.
- */
-export async function startEngine(name: EngineContainer): Promise<void> {
-  if (!ENGINES.has(name)) throw new Error(`refusing to start non-engine container: ${name}`);
-  try {
-    await docker.getContainer(name).start();
-  } catch (err) {
-    const code = (err as { statusCode?: number }).statusCode;
-    if (code === 304) return; // already running
-    if (code === 404) throw new Error(`${name} has not been created yet; run ./krull engine start once from a shell`);
-    throw err;
   }
 }
 
@@ -205,7 +169,7 @@ export async function vulkanWarning(): Promise<string | null> {
     const since = Math.floor(Date.parse(info.State.StartedAt) / 1000);
     const log = (await c.logs({ stdout: true, stderr: true, since, until: since + 600 })).toString("latin1");
     if (log.includes("no usable GPU found")) {
-      return "llama.cpp found no usable GPU, so the model is running on the CPU, which is much slower. Check the GPU driver, then run ./krull start.";
+      return "llama.cpp found no usable GPU, so the model is running on the CPU, which is much slower. Check the GPU driver, then turn the engine off and on.";
     }
     for (const m of log.matchAll(/offloaded (\d+)\/(\d+) layers to GPU/g)) {
       if (Number(m[1]) < Number(m[2])) {
@@ -220,12 +184,11 @@ export async function vulkanWarning(): Promise<string | null> {
 
 async function recreate(
   name: string,
-  makePatch: (info: Docker.ContainerInspectInfo) => RecreatePatch,
+  makeEnv: (info: Docker.ContainerInspectInfo) => string[],
 ): Promise<void> {
   const old = docker.getContainer(name);
   const info = await old.inspect();
-  const patch = makePatch(info);
-  const newEnv = patch.Env ?? info.Config.Env ?? [];
+  const newEnv = makeEnv(info);
 
   const networks = info.NetworkSettings?.Networks ?? {};
   const netNames = Object.keys(networks);
@@ -240,12 +203,7 @@ async function recreate(
     ...info.Config,
     name,
     Env: newEnv,
-    ...(patch.Cmd ? { Cmd: patch.Cmd } : {}),
-    HostConfig: {
-      ...info.HostConfig,
-      ...(patch.Binds ? { Binds: patch.Binds } : {}),
-      ...(patch.Mounts ? { Mounts: patch.Mounts } : {}),
-    },
+    HostConfig: info.HostConfig,
   };
   // Let Docker assign a fresh hostname rather than reusing the old
   // container's short-ID hostname baked into info.Config.

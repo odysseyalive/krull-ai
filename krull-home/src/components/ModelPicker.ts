@@ -2,6 +2,7 @@ import {
   fetchModels,
   installModel,
   setChatDefault,
+  setEngine,
   streamJob,
   type ModelsPayload,
   type ModelStatus,
@@ -123,6 +124,11 @@ export function ModelPicker(): HTMLElement {
   grid.append(loading);
 
   let stopStream: (() => void) | null = null;
+  const onChange = (): void => {
+    if (document.body.contains(wrap)) void refresh();
+    else window.removeEventListener("krull:models-changed", onChange);
+  };
+  window.addEventListener("krull:models-changed", onChange);
   void refresh();
 
   async function refresh() {
@@ -228,12 +234,17 @@ export function ModelPicker(): HTMLElement {
     } else if (
       m.backend === "strata" ||
       (m.backend === "halogen" && missing) ||
-      m.state === "not-detected" ||
-      m.state === "files-present"
+      m.state === "not-detected"
     ) {
-      // Strata and the Halogen pack install on the host; files-present just
-      // needs the engine started.
-      bottom.append(commandRow(m.state === "files-present" ? "./krull start" : data.hostCommand));
+      // Strata and the Halogen pack install on the host.
+      bottom.append(commandRow(data.hostCommand));
+    } else if (m.state === "files-present") {
+      const action = document.createElement("button");
+      action.type = "button";
+      action.className = "btn btn--sm btn--primary";
+      action.textContent = "Load the model";
+      action.addEventListener("click", () => void handleStart(action));
+      bottom.append(action);
     }
 
     card.append(top, progress, bottom);
@@ -273,6 +284,19 @@ export function ModelPicker(): HTMLElement {
       toast(`Couldn't set the chat default: ${(err as Error).message}`, "error", 6000);
       button.disabled = false;
       button.textContent = "Set as chat default";
+    }
+  }
+
+  /** The top bar's Engine switch follows the start and says how it ended. */
+  async function handleStart(button: HTMLButtonElement) {
+    button.disabled = true;
+    button.textContent = "Loading…";
+    try {
+      await setEngine("start");
+      window.dispatchEvent(new CustomEvent("krull:engine-refresh"));
+    } catch (err) {
+      toast(`Couldn't load the model: ${(err as Error).message}`, "error", 8000);
+      await refresh();
     }
   }
 
@@ -316,7 +340,6 @@ export function ModelPicker(): HTMLElement {
         if (ev.phase === "done") toast(ev.message ?? "Installed.", "success", 7000);
         else toast(`Install failed: ${ev.error ?? "unknown error"}`, "error", 8000);
         window.dispatchEvent(new CustomEvent("krull:models-changed"));
-        await refresh();
       }
     });
     stopStream = stop;

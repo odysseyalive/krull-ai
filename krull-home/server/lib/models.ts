@@ -148,6 +148,16 @@ export function ggufShards(engine: EngineConfig): ShardFile[] {
   });
 }
 
+/** The GGUF Krull installs, whatever engine is in use now. */
+export function starterShards(): ShardFile[] {
+  return Object.entries(GGUF_SHARD_BYTES).flatMap(([variant, sizes]) =>
+    sizes.map((bytes, i) => {
+      const file = `Qwen4-35B-A3B-${variant}-0000${i + 1}-of-00002.gguf`;
+      return { file, path: path.join(REPO, "data", "models", DEFAULT_MODEL, file), expectedBytes: bytes };
+    }),
+  );
+}
+
 export function hgnPackFiles(): ShardFile[] {
   return Object.entries(HGN_PACK_BYTES).map(([file, bytes]) => ({
     file,

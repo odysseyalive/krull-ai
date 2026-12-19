@@ -11,8 +11,11 @@ import { toast } from "./Toast";
  * client stops getting answers until it is back on. Turning it on does not.
  *
  * Every state it learns is sent to the page as a `krull:engine` window
- * event, detail { state }, so a page (the Autopoiesis loop diagram) can show
- * it without polling on its own. "starting" covers both the start request
+ * event, detail { state, switching }, so a page (the Autopoiesis loop diagram,
+ * the imported models) can show it without polling on its own; `switching` is
+ * what a model switch is doing now, or null. It says how a switch ended on
+ * whatever page the user is by then. A page that starts one sends
+ * `krull:engine-refresh`. "starting" covers both the start request
  * and the model loading afterwards (Docker health "starting").
  *
  * Polls /api/engine every 15 s, every 3 s while something is changing.
@@ -26,7 +29,7 @@ const LABEL: Record<EngineState, string> = {
   starting: "Loading…",
   stopping: "Unloading…",
   stopped: "Off",
-  missing: "Not set up",
+  missing: "Off",
   external: "On host",
   unknown: "—",
 };
@@ -36,10 +39,13 @@ const TITLE: Record<EngineState, string> = {
   starting: "The model is loading into memory. Chats answer once it's done.",
   stopping: "The model is being unloaded.",
   stopped: "The model is unloaded and its memory is free. Click to load it again.",
-  missing: "The engine hasn't been created yet. Run ./krull engine start once from a shell.",
+  missing: "The model isn't loaded. Click to load it.",
   external: "Strata runs on the host, outside Docker; use Strata's own command to stop or start it.",
   unknown: "Couldn't read the engine's state.",
 };
+
+/** A switch was seen under way, so its end is news. Outlives the nav, which each page builds again. */
+let watching = false;
 
 /** The state a page sees: a running engine whose model is still loading counts as starting. */
 function effective(s: EngineStatus): EngineState {
@@ -93,15 +99,15 @@ export function EngineToggle(): HTMLElement {
   let current: EngineState = "unknown";
   let timer = 0;
 
-  function paint(s: EngineState): void {
+  function paint(s: EngineState, switching: string | null = null): void {
     current = s;
     wrap.dataset.state = s;
     state.textContent = LABEL[s];
-    btn.title = TITLE[s];
+    btn.title = switching ?? TITLE[s];
     btn.setAttribute("aria-checked", s === "running" || s === "starting" ? "true" : "false");
     btn.setAttribute("aria-label", `Model engine: ${LABEL[s]}`);
-    btn.disabled = s === "starting" || s === "stopping" || s === "missing" || s === "external" || s === "unknown";
-    window.dispatchEvent(new CustomEvent("krull:engine", { detail: { state: s } }));
+    btn.disabled = s === "starting" || s === "stopping" || s === "external" || s === "unknown";
+    window.dispatchEvent(new CustomEvent("krull:engine", { detail: { state: s, switching } }));
     schedule();
   }
 
@@ -111,9 +117,19 @@ export function EngineToggle(): HTMLElement {
     timer = window.setTimeout(() => void refresh(), busy ? BUSY_POLL_MS : POLL_MS);
   }
 
+  function show(s: EngineStatus): void {
+    const { phase, message } = s.switch;
+    const ended = watching && phase !== "running";
+    watching = phase === "running";
+    paint(effective(s), watching ? message : null);
+    if (!ended) return;
+    toast(message, phase === "failed" ? "error" : "success", 12_000);
+    window.dispatchEvent(new CustomEvent("krull:models-changed"));
+  }
+
   async function refresh(): Promise<void> {
     try {
-      paint(effective(await fetchEngine()));
+      show(await fetchEngine());
     } catch {
       paint("unknown");
     }
@@ -123,7 +139,8 @@ export function EngineToggle(): HTMLElement {
     paint(action === "start" ? "starting" : "stopping");
     try {
       const s = await setEngine(action);
-      paint(effective(s));
+      if (action === "start") watching = true;
+      show(s);
       if (action === "start") toast("Loading the model. Chats answer once it's ready.", "info");
       else toast("Model unloaded. Its memory is free.", "success");
     } catch (err) {
@@ -138,7 +155,7 @@ export function EngineToggle(): HTMLElement {
   }
 
   btn.addEventListener("click", () => {
-    if (current === "stopped") {
+    if (current === "stopped" || current === "missing") {
       void change("start");
     } else if (current === "running") {
       ask.hidden = !ask.hidden;
@@ -161,11 +178,17 @@ export function EngineToggle(): HTMLElement {
     }
   });
 
+  const onRefresh = (): void => {
+    watching = true;
+    void refresh();
+  };
+  window.addEventListener("krull:engine-refresh", onRefresh);
   void refresh();
   // Drop the poll when the nav leaves the page, like the memory pill does.
   const observer = new MutationObserver(() => {
     if (!document.body.contains(wrap)) {
       window.clearTimeout(timer);
+      window.removeEventListener("krull:engine-refresh", onRefresh);
       observer.disconnect();
     }
   });

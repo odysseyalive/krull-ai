@@ -77,6 +77,7 @@ Every administrative action is wrapped by `./krull` at the project root.
 | `./krull start` | Checks dependencies (with OS-specific install hints), picks the inference engine from the hardware (`scripts/detect-backend.sh --write`), pulls images, starts everything. It does not download the model: it warns if the model files are missing or Strata is not running, and names `./krull install-model` |
 | `./krull stop` | Stops all services. Your data stays. |
 | `./krull engine stop\|start\|status` | Stops or starts only the model engine (krull-halogen, krull-crucible, krull-llm on the CPU, or krull-llm-vulkan for an imported GGUF on the GPU), so its memory is free for other work while Open WebUI, the Library, maps and search keep running. Krull Home's top bar has the same switch, **Engine**, beside the memory pill: `GET /api/engine` reports the state, and `POST /api/engine/stop` and `/api/engine/start` stop or start the existing container (krull-llm-relay is left alone). It can't create a container that was never created; that still takes `./krull engine start` once. Turning it off asks first. Its state goes to the page as a `krull:engine` window event, and Strata, on the host, has no switch. Nothing in Krull starts at boot: every container is `restart: "no"`, so after a reboot you run `./krull start`. |
+| `./krull switch-engine` | Switches to another imported model, as the Settings page does; see [Switching models](#switching-models) |
 | `./krull setup` | Installs filters into Open WebUI, installs `krull-claude` and `krull-opencode` to `~/.local/bin/`. Clones `../e2e-proof-mcp` (the `krull-web-broker` image's build input; `./krull start` and `./krull update` run the same check before compose builds) when that folder is absent, whether or not Claude already has an e2e-proof-mcp MCP server registered elsewhere; an existing folder is never touched. Run once after first install. |
 | `./krull update` | Pulls latest images and recreates containers. Your data stays. |
 | Update button (UI) | Same effect as `./krull update`, but also `git pull`s the repo first. Lives in the top-right of the Krull Home nav. Driven by the `krull-updater` sidecar container; see [Update mechanism](#update-mechanism) below. |
@@ -221,13 +222,30 @@ Tested with small made-up files (`python3 -B tools/test_model_files.py`, `bash t
 - `--reasoning-effort`: how hard a model with thinking levels thinks when a request does not say. The detector reads the levels from the model's own chat template and writes `KRULL_REASONING_EFFORT`: `medium`, or your `KRULL_THINKING_LEVEL` when the model has that level (`default` leaves it to the model, which for Muse Glimmer means its highest). A level the client names wins. Models without levels, or without `medium` when nothing is set (Qwen4), are left alone.
 - On AMD, mixing ROCm and Vulkan work has been reported to hang the GPU until a reboot (seen on kernel 6.17). Halogen and Grow training use ROCm. Stop this engine before training (`./krull engine stop`), and the careful choice when moving between Halogen and this engine is a reboot.
 
-**Switching models on the Settings page** works for AMD and Intel GPUs. On a machine with an NVIDIA GPU the page asks you to run `./krull start`, because only the host can ask the driver for the GPU's memory. Run it too when the page says the context window changed, so the proxy, Open WebUI and the coding clients pick up the new size.
+**On NVIDIA** the hardware check needs the driver's `nvidia-smi`, which Krull's containers lack. `scripts/switch-engine.sh` asks it through a short-lived container with the GPU (`scripts/lib/nvidia-smi-docker.sh`). Untested: there was no NVIDIA machine to run it on.
+
+### Switching models
+
+**Use this model** on the Settings page and the **Engine** switch in the top bar both run `scripts/switch-engine.sh`. From a shell it is `./krull switch-engine --model <name> [--uncensored] [--addon <path>]`, `--starter` for the starter model, or no arguments to start the engine for what `.env` says. It:
+
+1. Runs the hardware check on a copy of `.env`. A model this machine can't run is refused with the reason, and nothing changes. It also refuses while a training or Heretic job has the GPU.
+2. Writes `.env` and downloads the engine's image if it is missing.
+3. Stops the other engine, starts the new one and the proxy with `docker compose`, and waits until the model has loaded (25 minutes at most).
+4. Points Open WebUI's connection, window and default model at it (`scripts/setup.sh --chat-only`). `krull-claude` and `krull-opencode` read `.env` when they start, so a session already open keeps its old window size.
+
+If step 2 or 3 fails, `.env` goes back to what it was and the old engine is started again if it had been running. Progress is in `data/.engine-status`, which the top bar shows.
+
+Krull Home has no `docker compose` and sees the repo at another path than the host does, so it runs the script in a container of its own, `krull-engine-switch` (`krull-home/server/lib/engineSwitch.ts`). That uses the `krull-updater` image, mounts the repo at its host path, runs as the repo's owner with access to the Docker socket, and is removed when done. Its name is the lock: there is never a second switch at the same time.
+
+The kernel doesn't show a GPU's KFD node to a container without that GPU. There, `detect-backend.sh` takes the chip's version from amdgpu's `ip_discovery` table in sysfs, as long as the node exists.
+
+Strata runs on the host, outside Docker. Krull can switch away from it but can't stop it, so stop it with its own command to free its memory.
 
 ### Mistral 5 Nano on Crucible
 
 [Crucible](https://github.com/jaedync/crucible-strix-halo) is an inference engine for AMD Strix Halo. Krull uses it for one model, Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`: 95B parameters, about 7B used per token), and only when you choose that model. The engine is Apache-2.0; the model and its uncensored add-on are under the Mistral 5 Ecosystem Open-Weight License.
 
-**What was run** (ROG Flow Z13 GZ302EA, 128 GB, 2026-12-19): the engine in its container with no internet access, ready in 14 to 24 s, 36 to 70 tokens/s, a 15,035-token prompt read in 11.6 s, both versions answering; and through a temporary copy of the proxy, chat, tool calls, tool results and the upload guard. Then the compose service itself with this proxy: healthy after 20 s, a four-turn tool conversation with a later system message (each turn after the first reused all of the earlier prompt), both versions, the system message filter, one plain test image, and 66 s of steady writing at 55 tokens/s and 45 W. **What was not:** the switch on the Settings page, and `krull-claude`, `krull-opencode` and Open WebUI themselves on this engine (checked with stand-ins only); real photos; a context above 65,536; a long session; a machine with less than 128 GB.
+**What was run** (ROG Flow Z13 GZ302EA, 128 GB, 2026-12-19): the engine in its container with no internet access, ready in 14 to 24 s, 36 to 70 tokens/s, a 15,035-token prompt read in 11.6 s, both versions answering; and through a temporary copy of the proxy, chat, tool calls, tool results and the upload guard. Then the compose service itself with this proxy: healthy after 20 s, a four-turn tool conversation with a later system message (each turn after the first reused all of the earlier prompt), both versions, the system message filter, one plain test image, and 66 s of steady writing at 55 tokens/s and 45 W. Later the same day, the switch from the Settings page and a request through LiteLLM and the proxy. **What was not:** `krull-claude`, `krull-opencode` and Open WebUI themselves on this engine (checked with stand-ins only); real photos; a context above 65,536; a long session; a machine with less than 128 GB.
 
 **The model folder** holds `consolidated-0000k-of-00004.safetensors`, `consolidated.safetensors.index.json`, `params.json` and `tekken.json`. For the uncensored version, the add-on sits in the same folder as `ablation/abliteration_edit.safetensors`. Importing copies the folder (about 63 GB). If it is already in `data/models/`, write its manifest instead:
 
@@ -246,7 +264,7 @@ with open(d / "krull-model.json", "x") as f:
 EOF
 ```
 
-**Choosing a version.** Settings > **Import a model** lists it with **Use the normal version** and, with the add-on, **Use the uncensored version**. From a shell, set `KRULL_ACTIVE_MODEL=<folder>` in `.env`, and `KRULL_UNCENSORED=1` for the uncensored version (`0` or no line: normal). Both ways end with `./krull start`. To go back, choose another model, or clear `KRULL_ACTIVE_MODEL` for the starter model, and run it again.
+**Choosing a version.** Settings > **Import a model** lists it with **Use the normal version** and, with the add-on, **Use the uncensored version**. From a shell: `./krull switch-engine --model <folder>`, with `--uncensored` for the uncensored version. To go back, choose another model.
 
 One loaded engine serves both versions, and each request's model id picks one. `KRULL_MODEL` holds the chosen id. Open WebUI's default model and Krull Home follow it, and the proxy puts it into every `krull-claude` and `krull-opencode` request, so `litellm/config.yaml` keeps its usual id (a changed copy would make `./krull update` refuse to run). In Open WebUI you can still pick either version for one chat.
 
@@ -258,7 +276,7 @@ One loaded engine serves both versions, and each request's model id picks one. `
 
 **Power.** The power guard covers Krull's long GPU jobs (Heretic, training). It does not cover this engine or any other chat engine.
 
-**Switching engines.** `./krull start` and `./krull engine start` stop the other engine containers first, because two engines won't fit in memory and mixing ROCm and Vulkan work has been reported to hang the GPU. Crucible uses `/dev/kfd`, as ROCm does, so the advice above about a reboot when moving to or from the Vulkan engine applies to it too. `krull-codex` doesn't work with Crucible, which publishes no port.
+**Switching engines.** The Settings page, `./krull start` and `./krull engine start` stop the other engine containers first, because two engines won't fit in memory and mixing ROCm and Vulkan work has been reported to hang the GPU. Crucible uses `/dev/kfd`, as ROCm does, so the advice above about a reboot when moving to or from the Vulkan engine applies to it too. `krull-codex` doesn't work with Crucible, which publishes no port.
 
 ### CPU performance (measured)
 
@@ -810,7 +828,7 @@ The ROG Flow Z13 with a Ryzen AI Max+ 395 is AMD Strix Halo (`gfx1151`), with up
 
 1. Copy the model folder (for example `halogen-models-thinkingcap-qwen4-heretic`: four `.hgn` files, `tokenizer/`, `sha256.txt`) to the Z13 or a drive it can read.
 2. Krull Home > Settings > **Import a model**, choose the folder. It is copied to `data/models/<name>/`, checked against `sha256.txt`, and gets a `krull-model.json` saying `hgn` / `halogen`.
-3. Click **Use this model**. That writes `KRULL_ACTIVE_MODEL=<name>`, runs `scripts/detect-backend.sh --write` and recreates the engine container. From a shell: `scripts/detect-backend.sh` (no `--write`) must print `KRULL_BACKEND=halogen`, then `./krull start`. `./krull start` stops an engine container left running from before, which compose would not.
+3. Click **Use this model**. That does the whole switch ([Switching models](#switching-models)). From a shell: `scripts/detect-backend.sh` (no `--write`) must print `KRULL_BACKEND=halogen`, then `./krull start`. `./krull start` stops an engine container left running from before, which compose would not.
 
 **First start:** pulling the image and loading an 18 GB checkpoint plus its 20 GB n-gram table takes minutes. The healthcheck allows 20 minutes before a failure counts, and `./krull update` counts a container that is still `starting` as up.
 

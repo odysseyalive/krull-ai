@@ -510,6 +510,16 @@ has UPSTREAM_URL=http://krull-crucible:8790/v1; has UPSTREAM_TIMEOUT_SECONDS=; h
 has KRULL_CRUCIBLE_DIR=m5n; has "KRULL_CRUCIBLE_USER=$(stat -c %u:%g "$M/models/m5n")"
 has KRULL_CRUCIBLE_ABLATE=m5n/ablation/abliteration_edit.safetensors; lacks KRULL_HALOGEN_DIR; lacks KRULL_DRAFT_FILE; ok
 
+# A container without the GPU is refused the KFD node (EPERM), which krull-home is.
+new_case "The KFD node is there but may not be read -> amdgpu's own table decides"
+strix 31 96 kfd; crucible_model; KFD="$M/sys/class/kfd/kfd/topology/nodes/1/properties"
+rm "$KFD"; mkdir "$KFD"  # cat fails on it, for root too
+detect; has KRULL_BACKEND=strata
+GC="$M/sys/bus/pci/devices/0000:c5:00.0/ip_discovery/die/0/GC/0"; mkdir -p "$GC"
+echo 11 > "$GC/major"; echo 5 > "$GC/minor"; echo 1 > "$GC/revision"; detect; has KRULL_BACKEND=crucible
+rm -r "$KFD"; detect; has KRULL_BACKEND=strata  # no node at all: /dev/kfd is not up
+ok
+
 new_case "KRULL_UNCENSORED=1 -> the uncensored version; 0 -> the normal one"
 strix 31 96 kfd; crucible_model ablate; echo KRULL_UNCENSORED=1 >> "$M/env"; detect
 has KRULL_BACKEND=crucible; has "KRULL_MODEL=$KRULL_CRUCIBLE_MODEL-ablit"
