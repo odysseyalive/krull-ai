@@ -338,7 +338,19 @@ NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "131072"))
 # room left: over an hour on a 1M window (2026-12-19, 16 replies of 800K+
 # tokens). It is not a reply limit: past it the model still answers or calls
 # its tool. The longest normal replies seen were about 16K tokens.
-MAX_THINKING_TOKENS = min(32768, NUM_CTX // 4)
+# KRULL_THINKING_LIMIT is what the engine setup chose (detect-backend.sh: the
+# Settings page's KRULL_MAX_THINKING_TOKENS, else this same rule); unset or not
+# a whole number keeps the rule.
+_THINKING_LIMIT = os.environ.get("KRULL_THINKING_LIMIT", "").strip()
+MAX_THINKING_TOKENS = (int(_THINKING_LIMIT) if _THINKING_LIMIT.isdigit() and int(_THINKING_LIMIT) > 0
+                       else min(32768, NUM_CTX // 4))
+# "krull" keeps the proxy's own temperature and top_p with thinking on, as
+# before 2026-12-20; anything else leaves Halogen the model's own sampling
+# (chat_to_openai_request).
+KEEP_KRULL_SAMPLING = os.environ.get("KRULL_THINKING_SAMPLING", "").strip().lower() == "krull"
+# "0" hides the thinking from OpenCode too; the engine setup writes 0 for a
+# model that cannot think.
+SHOW_THINKING = os.environ.get("KRULL_OPENCODE_THINKING", "").strip() != "0"
 # The local model's tuned sampling safety envelope, mirroring its
 # Ollama Modelfile PARAMETER lines (temperature 0.5 / top_p 0.8) and the
 # proxy's adaptive-temperature ceiling
@@ -6394,7 +6406,8 @@ def chat_to_openai_request(chat_body: dict) -> dict:
             # Left out, Halogen samples at the settings the model's makers give
             # for thinking (Qwen4: 1.0 / 0.95 / 20). Always taking the likeliest
             # word is a known cause of endless loops in thinking.
-            del body["temperature"], body["top_p"]
+            if not KEEP_KRULL_SAMPLING:
+                del body["temperature"], body["top_p"]
         effort = str(chat_body.get("reasoning_effort") or "").strip().lower()
         if effort in ("minimal", "low", "medium", "high"):
             # llama-server answers 400 to a level the model's template lacks,
@@ -7794,8 +7807,8 @@ async def proxy(request: Request, path: str):
             keepalive_s = _stream_keepalive_seconds()
             _set_upstream_stream(upstream_body, True)
             # Only OpenCode is sent the thinking: it shows it, and sends it back
-            # with the next step.
-            show_thinking = _current_client_profile.get() == "opencode"
+            # with the next step. KRULL_OPENCODE_THINKING=0 turns it off.
+            show_thinking = SHOW_THINKING and _current_client_profile.get() == "opencode"
 
             async def stream_responses():
                 yield adapter.drain_sse()

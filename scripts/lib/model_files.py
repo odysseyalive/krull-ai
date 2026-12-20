@@ -6,6 +6,7 @@ scripts/detect-backend.sh (plan) and Krull Home's model import (facts, addons):
     python3 -I model_files.py plan <gpu_mib> <ram_gib> <dir> <main> <mmproj|-> <draft|-> [<lora|->]
     python3 -I model_files.py facts <dir>    JSON on stdin and stdout
     python3 -I model_files.py addons <dir>   JSON on stdin and stdout
+    python3 -I model_files.py thinking <dir> <main>
 
 The files come from strangers. Headers are read through mmap with every size,
 count and depth checked first; tensor data is never read, and nothing is ever
@@ -364,6 +365,74 @@ def thinking_levels(kv):
     return ",".join(named) if len(named) > 1 else "any"
 
 
+def small_file(folder, rel, most=MIB):
+    """The text of a small file in the model's folder, or None."""
+    try:
+        path = inside(folder, rel)
+        if not os.path.isfile(path) or os.path.getsize(path) > most: return None
+        with open(path, encoding="utf-8", errors="replace") as f: return f.read()
+    except BAD:
+        return None
+
+
+def chat_template(folder, kv):
+    """The model's chat template: the GGUF's own, else a Hugging Face file beside
+    it or in its tokenizer/ folder (Halogen packs), else None."""
+    if isinstance(kv.get("tokenizer.chat_template"), str): return kv["tokenizer.chat_template"]
+    for sub in ("", "tokenizer/"):
+        text = small_file(folder, sub + "chat_template.jinja")
+        if text: return text
+        try:
+            t = json.loads(small_file(folder, sub + "tokenizer_config.json") or "{}").get("chat_template")
+        except BAD:
+            continue
+        if isinstance(t, list):  # named templates: the default one
+            t = next((x.get("template") for x in t if isinstance(x, dict) and x.get("name") == "default"), None)
+        if isinstance(t, str): return t
+    return None
+
+
+def sampling(folder, kv):
+    """The sampling the model's makers give, as "temperature=1.0,top_p=0.95,top_k=20"
+    with where it was found: generation_config.json beside the model or in its
+    tokenizer/ folder (where Halogen reads it), else the GGUF's
+    general.sampling.* keys. ("", "") when neither has any."""
+    keys = (("temperature", "temp"), ("top_p", "top_p"), ("top_k", "top_k"))
+    def listed(get):
+        out = []
+        for name, _ in keys:
+            v = get(name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v < 1e6: continue
+            out.append("%s=%s" % (name, v if isinstance(v, int) else round(v, 4)))
+        return ",".join(out)
+    for sub in ("", "tokenizer/"):
+        try:
+            found = json.loads(small_file(folder, sub + "generation_config.json") or "null")
+        except BAD:
+            continue
+        if isinstance(found, dict) and listed(found.get): return listed(found.get), sub + "generation_config.json"
+    meta = dict((name, kv.get("general.sampling." + key)) for name, key in keys)
+    if listed(meta.get): return listed(meta.get), "the GGUF's general.sampling metadata"
+    return "", ""
+
+
+def thinking(folder, main):
+    """Prints "<thinks> <sampling> <where>": thinks is yes when the chat template
+    has a thinking switch (<think>, enable_thinking or reasoning_effort), no when
+    it has none, - when no template was found; sampling and where as sampling(),
+    - for none. A file that cannot be read counts as not found."""
+    kv = {}
+    if main.lower().endswith(".gguf"):
+        try: kv, _ = header(inside(folder, main))
+        except BAD: pass
+    template = chat_template(folder, kv)
+    thinks = "-" if template is None else \
+        "yes" if any(s in template for s in ("<think>", "enable_thinking", "reasoning_effort")) else "no"
+    values, where = sampling(folder, kv)
+    print(thinks, values or "-", where or "-")
+    return 0
+
+
 def plan(gpu, ram, folder, main, mmproj, draft, lora="-"):
     """See gguf_plan in detect-backend.sh. Returns the exit status."""
     gpu, ram = int(gpu), int(ram)
@@ -423,6 +492,7 @@ def plan(gpu, ram, folder, main, mmproj, draft, lora="-"):
 
 def main(argv):
     if argv[:1] == ["plan"] and len(argv) in (7, 8): return plan(*argv[1:])
+    if argv[:1] == ["thinking"] and len(argv) == 3: return thinking(*argv[1:])
     if len(argv) == 2 and argv[0] in ("facts", "addons"):
         ask = json.loads(sys.stdin.read(64 * MIB))
         json.dump({"facts": facts, "addons": addons}[argv[0]](argv[1], ask), sys.stdout)

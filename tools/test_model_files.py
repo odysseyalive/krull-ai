@@ -154,4 +154,27 @@ with tempfile.TemporaryDirectory() as TMP:
     check("a LoRA whose data is missing is left out", "cannot be read" in one(lora()[:60]).get("misfit", ""))
     check("only the start of a file: said to be short, not damaged", fact(whole, head=40).get("short") is True and fact(whole, head=len(whole)).get("kind") == "model")
 
+    # Thinking and sampling (detect-backend.sh: KRULL_THINKING_LIMIT, KRULL_MODEL_SAMPLING)
+    def thinking(files, main="m.gguf"):
+        r = subprocess.run([sys.executable, "-I", "-B", SCRIPT, "thinking", folder(files), main], capture_output=True, text=True, timeout=60)
+        return r.stdout.strip() if r.returncode == 0 and not r.stderr else r.stderr
+    think = lambda t, **kv: gguf({"general.architecture": "qwen4", "tokenizer.chat_template": t, **kv})
+    check("a GGUF with a thinking switch thinks; its general.sampling keys are its sampling",
+          thinking({"m.gguf": think("{% if enable_thinking %}", **{"general.sampling.temp": 0.6, "general.sampling.top_k": 40})})
+          == "yes temperature=0.6,top_k=40 the GGUF's general.sampling metadata", thinking({"m.gguf": think("x")}))
+    check("generation_config.json beside it comes first",
+          thinking({"m.gguf": think("<think>", **{"general.sampling.temp": 0.6}), "generation_config.json": b'{"temperature": 1.0, "top_p": 0.95, "top_k": 20, "do_sample": true}'})
+          == "yes temperature=1.0,top_p=0.95,top_k=20 generation_config.json")
+    check("a template without a switch cannot think, and no sampling is engine defaults", thinking({"m.gguf": think("{{ messages }}")}) == "no - -")
+    check("a Halogen pack: template and sampling from its tokenizer folder",
+          thinking({"m.hgn": b"", "tokenizer/tokenizer_config.json": json.dumps({"chat_template": [{"name": "default", "template": "{{ reasoning_effort }}"}]}).encode(),
+                    "tokenizer/generation_config.json": b'{"temperature": 0.7, "top_k": true, "top_p": "high"}'}, "m.hgn")
+          == "yes temperature=0.7 tokenizer/generation_config.json")
+    check("no template found: not known", thinking({"m.hgn": b""}, "m.hgn") == "- - -")
+    d = folder({"m.hgn": b""})
+    os.symlink("/etc/hostname", os.path.join(d, "chat_template.jinja"))
+    check("a link out of the folder is not read", mf.chat_template(d, {}) is None)
+    check("damaged files are not found, not a crash",
+          thinking({"m.gguf": b"GGUF junk", "generation_config.json": b"{", "tokenizer_config.json": b"[1]"}) == "- - -")
+
 print(f"All {passed} checks passed.")

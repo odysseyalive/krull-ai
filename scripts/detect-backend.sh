@@ -51,7 +51,7 @@
 #           uses, when the model folder has its add-on file.
 # A missing or invalid manifest is a warning and the pick above. This script
 # never writes KRULL_ACTIVE_MODEL; it removes KRULL_MODEL_FILE (and
-# KRULL_MMPROJ_FILE, KRULL_DRAFT_*, KRULL_LORA_FILE, KRULL_REASONING_EFFORT, KRULL_LLM_HOST, KRULL_CRUCIBLE_*) when neither an imported
+# KRULL_MMPROJ_FILE, KRULL_DRAFT_*, KRULL_LORA_FILE, KRULL_REASONING_EFFORT, KRULL_MODEL_SAMPLING, KRULL_LLM_HOST, KRULL_CRUCIBLE_*) when neither an imported
 # model nor the shipped Halogen pack is in use. KRULL_HALOGEN_DIR names the one data/models folder
 # krull-halogen mounts (the imported model's, or the shipped pack's).
 #
@@ -644,6 +644,44 @@ else
     TIMEOUT=3600    # CPU prefill: a ~15.5K-token prompt measured 22 min on an i7-10510U (11.6 tok/s)
 fi
 
+# Thinking, for the model in use: how many tokens a reply may think before the
+# engine ends the thinking and the model answers (sse-proxy and Halogen, and
+# llama.cpp on the GPU), the sampling the model's makers give, and whether
+# OpenCode is shown the thinking. A model counts as thinking when its chat
+# template has a thinking switch, and when no template is found (Strata, the
+# starter GGUF), since the starter model thinks.
+THINKS=-; SAMPLING=-; SAMPLING_FROM=-; MODEL_SAMPLING=""
+if [ -n "$MODEL_FILE" ] && command -v python3 >/dev/null 2>&1; then
+    read -r THINKS SAMPLING SAMPLING_FROM <<< "$(python3 -I -B "$SCRIPT_DIR/lib/model_files.py" thinking \
+        "$MODELS_DIR/$(dirname "$MODEL_FILE")" "$(basename "$MODEL_FILE")" 2>/dev/null || echo "- - -")"
+    # Halogen reads generation_config.json itself; on the other engines this is
+    # shown on the Settings page only.
+    if [ "$SAMPLING" != - ]; then MODEL_SAMPLING="$SAMPLING"; note "the model's own sampling: ${SAMPLING//,/, } ($SAMPLING_FROM)"
+    else MODEL_SAMPLING=engine-defaults; fi
+fi
+[ "$THINKS" != no ] || note "the model's chat template has no thinking switch: no thinking limit, and OpenCode is not shown thinking"
+# A quarter of the window at most: the answer still needs room after it.
+THINKING_LIMIT=""
+[ "$THINKS" = no ] || THINKING_LIMIT=$(( CONTEXT / 4 < 32768 ? CONTEXT / 4 : 32768 ))
+MAX_THINKING="$(krull_env_get "$ENV_FILE" KRULL_MAX_THINKING_TOKENS)"
+case "$MAX_THINKING" in
+    "") ;;
+    0*|*[!0-9]*) why "KRULL_MAX_THINKING_TOKENS is not a whole number above 0; using the suggested ${THINKING_LIMIT:-none}" ;;
+    *) THINKING_LIMIT="$MAX_THINKING"; note "thinking limit $THINKING_LIMIT tokens (KRULL_MAX_THINKING_TOKENS)" ;;
+esac
+OPENCODE_THINKING=1
+[ "$THINKS" != no ] || OPENCODE_THINKING=0
+SHOW_THINKING="$(krull_env_get "$ENV_FILE" KRULL_SHOW_THINKING)"
+case "$SHOW_THINKING" in
+    "") ;;
+    0|1) OPENCODE_THINKING="$SHOW_THINKING" ;;
+    *) why "KRULL_SHOW_THINKING is neither 1 nor 0; OpenCode is $([ "$OPENCODE_THINKING" = 1 ] || echo "not ")shown the thinking" ;;
+esac
+case "$(krull_env_get "$ENV_FILE" KRULL_THINKING_SAMPLING)" in
+    ""|model|krull) ;;
+    *) why "KRULL_THINKING_SAMPLING is neither model nor krull; the model's own sampling is used" ;;
+esac
+
 # No compaction limit: Claude Code and OpenCode compact on their own, given
 # KRULL_CONTEXT, and the proxy only guards against a request past it.
 KEYS=(KRULL_BACKEND KRULL_MODEL KRULL_MODEL_VARIANT KRULL_CONTEXT UPSTREAM_API UPSTREAM_URL)
@@ -675,6 +713,12 @@ if [ -n "$DRAFT_N_MAX" ]; then echo "KRULL_DRAFT_N_MAX=$DRAFT_N_MAX"; fi
 if [ -n "$LORA_FILE" ]; then echo "KRULL_LORA_FILE=$LORA_FILE"; fi
 # KRULL_REASONING_EFFORT: the thinking level of requests that name none (llama.cpp --reasoning-effort).
 if [ -n "$REASONING_EFFORT" ]; then echo "KRULL_REASONING_EFFORT=$REASONING_EFFORT"; fi
+# KRULL_THINKING_LIMIT: thinking tokens a reply may use, none for a model that
+# cannot think. KRULL_MODEL_SAMPLING: the model's own sampling, or
+# engine-defaults. KRULL_OPENCODE_THINKING: 1 shows OpenCode the thinking.
+if [ -n "$THINKING_LIMIT" ]; then echo "KRULL_THINKING_LIMIT=$THINKING_LIMIT"; fi
+if [ -n "$MODEL_SAMPLING" ]; then echo "KRULL_MODEL_SAMPLING=$MODEL_SAMPLING"; fi
+echo "KRULL_OPENCODE_THINKING=$OPENCODE_THINKING"
 # KRULL_LLM_HOST: the container llm-relay forwards to (krull-llm without it).
 LLM_HOST=""
 if [ "$BACKEND" = vulkan ]; then LLM_HOST=krull-llm-vulkan; echo "KRULL_LLM_HOST=$LLM_HOST"; fi
@@ -748,6 +792,17 @@ if [ "$WRITE" -eq 1 ]; then
     else
         krull_env_unset "$ENV_FILE" KRULL_REASONING_EFFORT
     fi
+    if [ -n "$THINKING_LIMIT" ]; then
+        krull_env_set "$ENV_FILE" KRULL_THINKING_LIMIT "$THINKING_LIMIT"
+    else
+        krull_env_unset "$ENV_FILE" KRULL_THINKING_LIMIT
+    fi
+    if [ -n "$MODEL_SAMPLING" ]; then
+        krull_env_set "$ENV_FILE" KRULL_MODEL_SAMPLING "$MODEL_SAMPLING"
+    else
+        krull_env_unset "$ENV_FILE" KRULL_MODEL_SAMPLING
+    fi
+    krull_env_set "$ENV_FILE" KRULL_OPENCODE_THINKING "$OPENCODE_THINKING"
     if [ -n "$LLM_HOST" ]; then
         krull_env_set "$ENV_FILE" KRULL_LLM_HOST "$LLM_HOST"
     else

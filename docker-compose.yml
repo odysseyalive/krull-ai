@@ -109,6 +109,9 @@ services:
   # KRULL_DRAFT_FILE / KRULL_DRAFT_TYPE (written by detect-backend.sh when the
   # import has a draft model) add speculative decoding, KRULL_DRAFT_N_MAX sets
   # its block size, and KRULL_LORA_FILE loads the add-on of the version in use.
+  # KRULL_THINKING_LIMIT ends a reply's thinking at that many tokens
+  # (--reasoning-budget, which this build's --help gives as a token count;
+  # not on the CPU image above, b13043, where that is not checked).
   # A flag given again in KRULL_VULKAN_FLAGS wins. KRULL_VULKAN_FLAGS
   # replaces the tuning flags as one string.
   # -ngl auto: every layer on the GPU, fewer if something else holds its
@@ -137,6 +140,7 @@ services:
       ${KRULL_REASONING_EFFORT:+--reasoning-effort $KRULL_REASONING_EFFORT}
       ${KRULL_DRAFT_FILE:+--model-draft /models/$KRULL_DRAFT_FILE --spec-type $KRULL_DRAFT_TYPE}
       ${KRULL_DRAFT_N_MAX:+--spec-draft-n-max $KRULL_DRAFT_N_MAX}
+      ${KRULL_THINKING_LIMIT:+--reasoning-budget $KRULL_THINKING_LIMIT}
       -c ${KRULL_CONTEXT:-65536}
       --host 0.0.0.0 --port 8090
       -ngl auto -lv 4
@@ -246,8 +250,10 @@ services:
       - HALOGEN_MAX_TOKENS_DEFAULT=${KRULL_CONTEXT:-131072}
       # Ends a model's thinking at this many tokens, then it answers: a model
       # can loop in its thinking for an hour. For callers that skip sse-proxy
-      # (Open WebUI); the proxy sends its own limit, less on a small window.
-      - HALOGEN_MAX_THINKING_TOKENS=${HALOGEN_MAX_THINKING_TOKENS:-32768}
+      # (Open WebUI); the proxy sends the same limit. KRULL_THINKING_LIMIT is
+      # written by detect-backend.sh (KRULL_MAX_THINKING_TOKENS, else a
+      # quarter of the window up to 32768).
+      - HALOGEN_MAX_THINKING_TOKENS=${KRULL_THINKING_LIMIT:-32768}
       # Passed only when set in .env; unset keeps Halogen's own defaults:
       # a pool of min(2 x HALOGEN_CTX, 1M) positions shared by the slots.
       # Upstream docs/host-setup.md "If you must share it" (read 2026-12-12):
@@ -875,6 +881,13 @@ services:
       - UPSTREAM_MODEL=${KRULL_MODEL:-}
       # Strata's API key (empty on llamacpp, which runs without one).
       - UPSTREAM_API_KEY=${KRULL_STRATA_KEY:-}
+      # Thinking, from the Settings page through detect-backend.sh: the limit
+      # sent to Halogen, krull to keep the proxy's sampling with thinking on
+      # (else Halogen uses the model's own), and 0 to hide the thinking from
+      # OpenCode. Empty keeps the proxy's defaults.
+      - KRULL_THINKING_LIMIT=${KRULL_THINKING_LIMIT:-}
+      - KRULL_THINKING_SAMPLING=${KRULL_THINKING_SAMPLING:-}
+      - KRULL_OPENCODE_THINKING=${KRULL_OPENCODE_THINKING:-}
       - OLLAMA_URL=http://krull-ollama:11434
       - SEARXNG_URL=http://krull-searxng:8080
       - KIWIX_URL=http://krull-kiwix:8080

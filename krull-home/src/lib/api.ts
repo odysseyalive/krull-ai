@@ -283,6 +283,8 @@ export interface ImportPreview {
   freeBytes: number;
   needBytes: number;
   verdict: ImportVerdict;
+  /** What the engine setup suggests for it, when this machine runs it: detect-backend.sh's KRULL_THINKING_LIMIT and KRULL_MODEL_SAMPLING. */
+  thinking?: { limit: string; sampling: string };
   id?: string;
   onDisk?: Record<string, number>;
 }
@@ -347,6 +349,8 @@ function headSize(path: string, bytes: number): number {
   if (path.split("/").length > 2) want = 0;
   else if (/\.gguf$/i.test(base)) want = /-(?!00001)\d{5}-of-\d{5}\.gguf$/i.test(base) ? MIB : 32 * MIB;
   else if (/^adapter_config\.json$/i.test(base) || (/\.safetensors$/i.test(base) && /lora|adapter/i.test(path))) want = MIB;
+  // The chat template and the makers' sampling, for the thinking limit and sampling.
+  else if (/^(generation_config\.json|tokenizer_config\.json|chat_template\.jinja)$/i.test(base)) want = MIB;
   return Math.min(want, bytes);
 }
 

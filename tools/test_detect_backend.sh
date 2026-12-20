@@ -169,11 +169,12 @@ text = lambda s: struct.pack("<Q", len(s.encode())) + s.encode()
 def value(v):
     if isinstance(v, bool): return 7, struct.pack("<?", v)
     if isinstance(v, int): return 4, struct.pack("<I", v)
+    if isinstance(v, float): return 6, struct.pack("<f", v)
     if isinstance(v, str): return 8, text(v)
     kind = value(v[0])[0]
     return 9, struct.pack("<IQ", kind, len(v)) + b"".join(value(x)[1] for x in v)
 kv = {"general.architecture": arch, "tokenizer.ggml.tokens": ["<s>", "a", "b"]}
-kv.update((k if k.startswith("tokenizer.") else arch + "." + k, json.loads(v)) for k, v in (p.split("=", 1) for p in pairs))
+kv.update((k if k.startswith(("tokenizer.", "general.")) else arch + "." + k, json.loads(v)) for k, v in (p.split("=", 1) for p in pairs))
 with open(path, "wb") as f:
     f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, len(kv)))
     for k, v in kv.items():
@@ -398,6 +399,16 @@ printf 'KRULL_GGUF_CPU=1\n' >> "$M/env"; detect --write; OUT="$(cat "$M/env")"; 
 echo KRULL_THINKING_LEVEL=default >> "$M/env"; detect --write; OUT="$(cat "$M/env")"; lacks KRULL_REASONING_EFFORT
 echo 'KRULL_THINKING_LEVEL=$(id)' >> "$M/env"; detect; lacks KRULL_REASONING_EFFORT=; says "is not a thinking level"; ok
 
+new_case "Thinking limit and sampling of an imported GGUF, from its own metadata"
+strix 121 4 kfd; render 0000:c5:00.0; apu 0000:c5:00.0 113
+levels "{% if enable_thinking %}<think>{% endif %}"; on_vulkan m
+has KRULL_THINKING_LIMIT=32768; lacks KRULL_MODEL_SAMPLING=t; has KRULL_MODEL_SAMPLING=engine-defaults; has KRULL_OPENCODE_THINKING=1
+gguf m model.gguf 4.6 llama context_length=131072 block_count=32 embedding_length=4096 attention.head_count=32 \
+    attention.head_count_kv=8 general.sampling.temp=0.6 general.sampling.top_k=40 tokenizer.chat_template='"<think>"'
+detect; has KRULL_MODEL_SAMPLING=temperature=0.6,top_k=40; says "(the GGUF's general.sampling metadata)"
+echo '{"temperature": 0.7, "top_p": 0.8, "do_sample": true}' > "$M/models/m/generation_config.json"
+detect; has KRULL_MODEL_SAMPLING=temperature=0.7,top_p=0.8; ok
+
 new_case "--write sets the add-on and the draft's block size, and removes both again"
 strix 121 4 kfd; render 0000:c5:00.0; apu 0000:c5:00.0 113; loras "$TWO"
 gguf m d.gguf 0.2 dflash context_length=131072 block_count=1 embedding_length=4096 attention.head_count=32 attention.head_count_kv=8
@@ -480,6 +491,25 @@ has KRULL_CONTEXT=262144; ok
 new_case "Halogen context on a 48 GB Strix Halo -> 128K floor"
 strix 16 32 kfd; import_model myhgn hgn main.hgn; qwen_config myhgn 1048576; detect
 has KRULL_CONTEXT=131072; ok
+
+new_case "Thinking on Halogen: a quarter of the window up to 32K, the model's sampling, none for a model that cannot think"
+strix 31 96 kfd; import_model myhgn hgn main.hgn; qwen_config myhgn 1048576
+mkdir -p "$M/models/myhgn/tokenizer"
+echo '{"temperature": 1.0, "top_p": 0.95, "top_k": 20}' > "$M/models/myhgn/tokenizer/generation_config.json"
+echo '{"chat_template": "{% if enable_thinking %}<think>{% endif %}"}' > "$M/models/myhgn/tokenizer/tokenizer_config.json"
+detect; has KRULL_THINKING_LIMIT=32768; has KRULL_MODEL_SAMPLING=temperature=1.0,top_p=0.95,top_k=20; has KRULL_OPENCODE_THINKING=1
+says "(tokenizer/generation_config.json)"
+echo '{{ messages }}' > "$M/models/myhgn/tokenizer/chat_template.jinja"; rm "$M/models/myhgn/tokenizer/generation_config.json"
+detect --write; OUT="$(cat "$M/env")"
+lacks KRULL_THINKING_LIMIT; has KRULL_MODEL_SAMPLING=engine-defaults; has KRULL_OPENCODE_THINKING=0
+printf 'KRULL_MAX_THINKING_TOKENS=5000\nKRULL_SHOW_THINKING=1\n' >> "$M/env"; detect --write; OUT="$(cat "$M/env")"
+has KRULL_THINKING_LIMIT=5000; has KRULL_OPENCODE_THINKING=1
+printf 'KRULL_MAX_THINKING_TOKENS=$(id)\nKRULL_SHOW_THINKING=yes\n' >> "$M/env"; detect
+lacks KRULL_THINKING_LIMIT; has KRULL_OPENCODE_THINKING=0; says "KRULL_MAX_THINKING_TOKENS is not a whole number above 0"
+says "KRULL_SHOW_THINKING is neither 1 nor 0"; ok
+
+new_case "Thinking with no model files to read (starter on the CPU): a quarter of 64K"
+detect; has KRULL_BACKEND=llamacpp; has KRULL_THINKING_LIMIT=16384; lacks KRULL_MODEL_SAMPLING; has KRULL_OPENCODE_THINKING=1; ok
 
 new_case "Imported HGN on NVIDIA -> strata, with a note"
 nvidia 8.9 24564; import_model myhgn hgn main.hgn; detect

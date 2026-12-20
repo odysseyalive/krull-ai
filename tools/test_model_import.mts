@@ -140,6 +140,15 @@ await check("preview: misnamed draft and vision files, a LoRA in a subfolder, an
   assert.match(p.verdict.why, /^Runs (on your [CG]PU )?with llama\.cpp.* Found: draft model, image support, uncensored add-on, 1 other add-on\.$/);
   assert.ok(!fs.existsSync(path.join(repo, "data/models/seen")));
 });
+await check("preview: the suggested thinking limit (a quarter of the window) and the model's own sampling", async () => {
+  const kv = { "general.architecture": "llama", "llama.context_length": 8192, "llama.block_count": 2, "llama.embedding_length": 64, "llama.attention.head_count": 4 };
+  const withTemplate = (t: string) => real({ ...kv, "tokenizer.chat_template": t }, { [W]: [64, 64] }, 9000);
+  let p = await look("thinks", { "m.gguf": withTemplate("{% if enable_thinking %}<think>{% endif %}"), "generation_config.json": Buffer.from('{"temperature": 0.6, "top_p": 0.95}') });
+  assert.deepEqual(p.thinking, { limit: "2048", sampling: "temperature=0.6,top_p=0.95" });
+  p = await look("plain", { "m.gguf": withTemplate("{{ messages }}") });
+  assert.deepEqual(p.thinking, { limit: "", sampling: "engine-defaults" });
+  assert.ok(!fs.existsSync(path.join(repo, "data/models/thinks")));
+});
 await check("preview: a LoRA for another model, of another size, or damaged is left out with the reason, and not copied", async () => {
   for (const [bad, why] of [[loraOf("x", "qwen4"), /another kind of model \(qwen4; this one is llama\)/], [loraOf("x", "llama", 48), /another size/], [loraOf("x").subarray(0, 90), /cannot be read/]] as const) {
     const p = await look("unfit", { "m.gguf": MODEL, "x-lora.gguf": bad });
