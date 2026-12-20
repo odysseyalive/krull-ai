@@ -143,6 +143,60 @@ export const ENV_SCHEMA: EnvField[] = [
     readOnly: true,
   },
   {
+    key: "KRULL_MAX_THINKING_TOKENS",
+    label: "Thinking limit",
+    description:
+      "How many tokens a reply may think before the engine ends the thinking and the model answers; a model can loop in its thinking for an hour. Empty means the suggested limit: a quarter of the context window, 32768 at most, and none for a model that cannot think. Used by Halogen and by llama.cpp on the GPU; not by llama.cpp on the CPU, Strata or Crucible. Applies when you turn the engine off and on in the top bar.",
+    kind: "number",
+    group: "Engine",
+    affects: [],
+  },
+  {
+    key: "KRULL_THINKING_LIMIT",
+    label: "Thinking limit in use",
+    description: `Thinking tokens a reply may use; empty for a model that cannot think. ${DETECTED}`,
+    kind: "number",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
+    key: "KRULL_THINKING_SAMPLING",
+    label: "Sampling with thinking on",
+    description:
+      "model uses the model's own sampling when it thinks (below), which loops less; krull keeps the proxy's own, as before: temperature 0, raised only when the model repeats the same call. Empty means model. Halogen only; with thinking off Krull always keeps temperature 0. Applies when you turn the engine off and on in the top bar.",
+    kind: "text",
+    group: "Engine",
+    affects: [],
+  },
+  {
+    key: "KRULL_MODEL_SAMPLING",
+    label: "Model's own sampling",
+    description: `The sampling the model's makers give, from generation_config.json beside the model, else the GGUF's general.sampling metadata; engine-defaults when it names none. ${DETECTED}`,
+    kind: "text",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
+    key: "KRULL_SHOW_THINKING",
+    label: "Show thinking in OpenCode",
+    description:
+      "1 shows OpenCode the model's thinking as it streams and sends it back with the next step; 0 hides it. Empty means shown, except for a model that cannot think. Applies when you turn the engine off and on in the top bar.",
+    kind: "text",
+    group: "Engine",
+    affects: [],
+  },
+  {
+    key: "KRULL_OPENCODE_THINKING",
+    label: "Thinking shown in OpenCode",
+    description: `1 when OpenCode is shown the thinking, 0 when not. ${DETECTED}`,
+    kind: "text",
+    group: "Engine",
+    affects: [],
+    readOnly: true,
+  },
+  {
     key: "KRULL_GGUF_CPU",
     label: "Imported GGUFs on the CPU",
     description:

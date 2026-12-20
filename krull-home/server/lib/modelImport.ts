@@ -1038,6 +1038,8 @@ export interface Preview extends Classified {
   freeBytes: number;
   needBytes: number;
   verdict: Verdict;
+  /** detect-backend.sh's KRULL_THINKING_LIMIT ("" for none) and KRULL_MODEL_SAMPLING, when it picked this model. */
+  thinking?: { limit: string; sampling: string };
   id?: string;
   onDisk?: Record<string, number>;
 }
@@ -1080,6 +1082,10 @@ export async function startImport(input: { name?: unknown; folder?: unknown; fil
   delete (preview as { facts?: Facts }).facts;
   if (look?.kv) {
     preview.verdict = await planned(c, look.kv, name, here);
+    // Suggested: the preview's .env has no KRULL_MAX_THINKING_TOKENS.
+    if (look.kv.KRULL_MODEL_FILE === `${name}/${c.main}`) {
+      preview.thinking = { limit: look.kv.KRULL_THINKING_LIMIT ?? "", sampling: look.kv.KRULL_MODEL_SAMPLING ?? "engine-defaults" };
+    }
     preview.notes = [...c.notes, ...look.kv.plan.split("\n").filter(Boolean).map((n) => `${n[0].toUpperCase()}${n.slice(1)}.`)];
   } else if (look && !open) {
     preview.notes = [...c.notes, "How it will run could not be worked out before the copy. Krull checks again when you use the model."];

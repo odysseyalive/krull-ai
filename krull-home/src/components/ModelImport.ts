@@ -220,6 +220,13 @@ export function ModelImport(): HTMLElement {
     for (const l of p.loras ?? []) {
       if (l !== uncensoring) fact("Add-on", `${l.name} (${l.path}). Off until you choose it.`);
     }
+    if (p.thinking) {
+      fact("Thinking limit", p.thinking.limit ? `${Number(p.thinking.limit).toLocaleString("en-US")} tokens a reply (suggested; Thinking limit on this page changes it)` : "None: the model cannot think.");
+      fact(
+        "Model's own sampling",
+        p.thinking.sampling === "engine-defaults" ? "None given: the engine's defaults." : p.thinking.sampling.replace(/=/g, " ").replace(/,/g, ", "),
+      );
+    }
     fact("Size", `${formatBytes(p.totalBytes)} in ${p.files.length} file${p.files.length === 1 ? "" : "s"}`);
     fact("Free disk", `${formatBytes(p.freeBytes)} (needs ${formatBytes(p.needBytes)})`);
     box.append(facts);

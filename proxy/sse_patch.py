@@ -198,6 +198,9 @@ UPSTREAM_TIMEOUT_SECONDS = (
 UPSTREAM_API_KEY = os.environ.get("UPSTREAM_API_KEY", "").strip()
 # llama.cpp takes thinking levels its own way (chat_to_openai_request).
 UPSTREAM_IS_LLAMACPP = os.environ.get("UPSTREAM_ENGINE", "").strip().lower() in ("llamacpp", "vulkan")
+# Halogen can end a model's hidden thinking at a token count and have it go on
+# to its answer or tool call (MAX_THINKING_TOKENS below).
+UPSTREAM_IS_HALOGEN = os.environ.get("UPSTREAM_ENGINE", "").strip().lower() == "halogen"
 # Crucible (krull-crucible) needs two things no other engine does, so both hang
 # on the engine's name: one system message (one_system_message below), and its
 # own model id, where the other engines take any. LiteLLM's routes keep the
@@ -330,6 +333,24 @@ WEBFETCH_PROXY_URL = os.environ.get(
 )
 SEARCH_RESULTS = int(os.environ.get("SEARCH_RESULTS", "5"))
 NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "131072"))
+# Hidden thinking allowed per reply on Halogen, less on a small window. A model
+# can loop in its thinking, and without this Halogen only ends it at 85% of the
+# room left: over an hour on a 1M window (2026-12-19, 16 replies of 800K+
+# tokens). It is not a reply limit: past it the model still answers or calls
+# its tool. The longest normal replies seen were about 16K tokens.
+# KRULL_THINKING_LIMIT is what the engine setup chose (detect-backend.sh: the
+# Settings page's KRULL_MAX_THINKING_TOKENS, else this same rule); unset or not
+# a whole number keeps the rule.
+_THINKING_LIMIT = os.environ.get("KRULL_THINKING_LIMIT", "").strip()
+MAX_THINKING_TOKENS = (int(_THINKING_LIMIT) if _THINKING_LIMIT.isdigit() and int(_THINKING_LIMIT) > 0
+                       else min(32768, NUM_CTX // 4))
+# "krull" keeps the proxy's own temperature and top_p with thinking on, as
+# before 2026-12-20; anything else leaves Halogen the model's own sampling
+# (chat_to_openai_request).
+KEEP_KRULL_SAMPLING = os.environ.get("KRULL_THINKING_SAMPLING", "").strip().lower() == "krull"
+# "0" hides the thinking from OpenCode too; the engine setup writes 0 for a
+# model that cannot think.
+SHOW_THINKING = os.environ.get("KRULL_OPENCODE_THINKING", "").strip() != "0"
 # The local model's tuned sampling safety envelope, mirroring its
 # Ollama Modelfile PARAMETER lines (temperature 0.5 / top_p 0.8) and the
 # proxy's adaptive-temperature ceiling
@@ -6380,6 +6401,13 @@ def chat_to_openai_request(chat_body: dict) -> dict:
     # server ignores the field it does not use, so sending both is safe.
     if ollama_body["think"]:
         body["chat_template_kwargs"] = {"enable_thinking": True}
+        if UPSTREAM_IS_HALOGEN:
+            body["max_thinking_tokens"] = MAX_THINKING_TOKENS
+            # Left out, Halogen samples at the settings the model's makers give
+            # for thinking (Qwen4: 1.0 / 0.95 / 20). Always taking the likeliest
+            # word is a known cause of endless loops in thinking.
+            if not KEEP_KRULL_SAMPLING:
+                del body["temperature"], body["top_p"]
         effort = str(chat_body.get("reasoning_effort") or "").strip().lower()
         if effort in ("minimal", "low", "medium", "high"):
             # llama-server answers 400 to a level the model's template lacks,
@@ -6452,9 +6480,11 @@ class OpenAIStreamFold:
     tool-call fixes parse complete argument JSON — the same rule Claude Code
     applies, accumulating input_json_delta and parsing only at block end
     (claude-scripts/services/api/claude.ts:2087). Reasoning deltas are
-    dropped, as the Ollama path drops its thinking channel."""
+    dropped unless show_thinking, which passes them on as Ollama's own
+    `thinking` field."""
 
-    def __init__(self):
+    def __init__(self, show_thinking: bool = False):
+        self.show_thinking = show_thinking
         # slot key → {"name", "arguments"}; insertion order is emission order.
         self.tool_calls = {}
         self._last_slot = None
@@ -6478,6 +6508,11 @@ class OpenAIStreamFold:
         for choice in event.get("choices") or []:
             self.finish_reason = choice.get("finish_reason") or self.finish_reason
             delta = choice.get("delta") or {}
+            thinking = delta.get("reasoning_content") or delta.get("reasoning")
+            if thinking and self.show_thinking:
+                out.append({"message": {"role": "assistant", "content": "",
+                                        "thinking": thinking},
+                            "done": False})
             if delta.get("content"):
                 out.append({"message": {"role": "assistant",
                                         "content": delta["content"]},
@@ -6548,7 +6583,7 @@ def _passthrough_headers(method: str, path: str, headers: dict) -> dict:
     return out
 
 
-async def _iter_upstream_chunks(resp):
+async def _iter_upstream_chunks(resp, show_thinking: bool = False):
     """Yield the upstream stream as Ollama /api/chat chunk dicts. Ollama's
     NDJSON lines pass through as parsed; an OpenAI SSE stream is folded by
     OpenAIStreamFold and ends with exactly one chunk that is either the done
@@ -6557,7 +6592,7 @@ async def _iter_upstream_chunks(resp):
     tool calls: fragments accumulated before the error are discarded, never
     released as calls. The key is one Ollama NDJSON never carries, so Ollama
     mode is unaffected."""
-    fold = OpenAIStreamFold() if UPSTREAM_API == "openai" else None
+    fold = OpenAIStreamFold(show_thinking) if UPSTREAM_API == "openai" else None
     buffer = ""
     async for chunk in resp.aiter_bytes():
         buffer += chunk.decode("utf-8", errors="replace")
@@ -6608,7 +6643,8 @@ async def _iter_upstream_chunks(resp):
 _KEEPALIVE = object()
 
 
-async def _upstream_stream_chunks(upstream: str, body: dict, keepalive_s: float):
+async def _upstream_stream_chunks(upstream: str, body: dict, keepalive_s: float,
+                                  show_thinking: bool = False):
     """The streaming upstream call, run inside an already-started response.
     Yields _KEEPALIVE every keepalive_s seconds while the upstream is silent
     (before its response headers and between chunks), and otherwise the
@@ -6635,7 +6671,7 @@ async def _upstream_stream_chunks(upstream: str, body: dict, keepalive_s: float)
                               level="error")
                     yield {"upstream_error": _upstream_status_error(resp.status_code, error_body)}
                     return
-                chunks = _iter_upstream_chunks(resp)
+                chunks = _iter_upstream_chunks(resp, show_thinking)
             elif result is None:
                 return
             else:
@@ -6655,14 +6691,28 @@ async def _upstream_stream_chunks(upstream: str, body: dict, keepalive_s: float)
 
 # ── Responses API → Chat Completions translation ─────────────────────────
 
+def _replayable_thinking(text: str) -> str:
+    """A step's earlier thinking as the model may see it again: "" when it
+    repeats itself, because a model copies a loop it finds in its history."""
+    words = text.split()
+    runs = [tuple(words[i:i + 6]) for i in range(len(words) - 5)]
+    return "" if len(runs) > 300 and len(set(runs)) < len(runs) / 2 else text
+
+
 def responses_input_to_messages(input_items):
     """Convert Responses API 'input' to Chat Completions 'messages'."""
     messages = []
+    thinking = ""  # the client sends a step's thinking ahead of the step
     for item in input_items:
         if isinstance(item, str):
             messages.append({"role": "user", "content": item})
             continue
         item_type = item.get("type", "")
+        if item_type == "reasoning":
+            thinking = _replayable_thinking("\n\n".join(
+                part.get("text", "") for part in item.get("summary") or item.get("content") or []))
+            continue
+        added = len(messages)
         if item_type == "message":
             role = item.get("role", "user")
             # LiteLLM sends the client's system prompt as `developer`; every
@@ -6713,6 +6763,10 @@ def responses_input_to_messages(input_items):
                 "tool_call_id": item.get("call_id", ""),
                 "content": item.get("output", ""),
             })
+        if thinking and len(messages) > added:
+            if messages[-1]["role"] == "assistant":
+                messages[-1]["reasoning_content"] = thinking
+            thinking = ""
     return messages
 
 
@@ -6840,6 +6894,8 @@ class StreamAdapter:
         self.resp_id = resp_id
         self.msg_id = msg_id
         self.model = model
+        self.thinking = ""
+        self.thinking_item = None  # the open reasoning item, then the finished one
         self.full_text = ""
         self.has_text_output = False
         self.output_index = 0
@@ -6880,6 +6936,11 @@ class StreamAdapter:
             delta = choice.get("delta", {})
             finish = choice.get("finish_reason")
 
+            if delta.get("thinking"):
+                self._feed_thinking(delta["thinking"])
+            elif delta.get("content") or delta.get("tool_calls") or finish:
+                self._end_thinking()
+
             content = delta.get("content")
             if content is not None:
                 if not self.has_text_output:
@@ -6915,6 +6976,33 @@ class StreamAdapter:
 
             if finish:
                 self._finish(cut_off=finish == "length")
+
+    def _feed_thinking(self, text):
+        # Thinking after the answer has started stays hidden: its item would
+        # need the output index the open message is using.
+        if self.has_text_output or (self.thinking_item and self.thinking_item["summary"]):
+            return
+        if self.thinking_item is None:
+            self.thinking_item = {"type": "reasoning", "id": f"rs_{uuid.uuid4().hex[:24]}", "summary": []}
+            self._emit("response.output_item.added", {
+                "type": "response.output_item.added",
+                "output_index": self.output_index, "item": dict(self.thinking_item),
+            })
+        self.thinking += text
+        self._emit("response.reasoning_summary_text.delta", {
+            "type": "response.reasoning_summary_text.delta", "item_id": self.thinking_item["id"],
+            "output_index": self.output_index, "summary_index": 0, "delta": text,
+        })
+
+    def _end_thinking(self):
+        if self.thinking_item is None or self.thinking_item["summary"]:
+            return
+        self.thinking_item["summary"] = [{"type": "summary_text", "text": self.thinking}]
+        self._emit("response.output_item.done", {
+            "type": "response.output_item.done",
+            "output_index": self.output_index, "item": self.thinking_item,
+        })
+        self.output_index += 1
 
     def _finish(self, cut_off=False):
         if self.has_text_output:
@@ -6970,7 +7058,7 @@ class StreamAdapter:
             })
             self.output_index += 1
 
-        final_output = []
+        final_output = [self.thinking_item] if self.thinking_item else []
         if self.has_text_output:
             final_output.append({
                 "type": "message", "id": self.msg_id, "role": "assistant",
@@ -7718,6 +7806,9 @@ async def proxy(request: Request, path: str):
             adapter.start()
             keepalive_s = _stream_keepalive_seconds()
             _set_upstream_stream(upstream_body, True)
+            # Only OpenCode is sent the thinking: it shows it, and sends it back
+            # with the next step. KRULL_OPENCODE_THINKING=0 turns it off.
+            show_thinking = SHOW_THINKING and _current_client_profile.get() == "opencode"
 
             async def stream_responses():
                 yield adapter.drain_sse()
@@ -7726,7 +7817,7 @@ async def proxy(request: Request, path: str):
                 content_chars_total = 0
                 tool_calls_total = 0
                 async with contextlib.aclosing(
-                    _upstream_stream_chunks(upstream, upstream_body, keepalive_s)
+                    _upstream_stream_chunks(upstream, upstream_body, keepalive_s, show_thinking)
                 ) as chunks:
                     async for ollama_chunk in chunks:
                         if ollama_chunk is _KEEPALIVE:
@@ -7770,6 +7861,8 @@ async def proxy(request: Request, path: str):
                         }
                         if msg.get("content"):
                             chat_chunk["choices"][0]["delta"]["content"] = msg["content"]
+                        if show_thinking and msg.get("thinking"):
+                            chat_chunk["choices"][0]["delta"]["thinking"] = msg["thinking"]
                         if msg.get("role"):
                             chat_chunk["choices"][0]["delta"]["role"] = msg["role"]
                         if msg.get("tool_calls"):

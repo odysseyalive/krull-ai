@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import types
@@ -654,6 +655,44 @@ def test_openai_request_mapping() -> bool:
             ok = _check(f"llama.cpp, {asked}", got.get("reasoning_effort"), sent) and ok
     finally:
         sse_patch.UPSTREAM_IS_LLAMACPP = saved
+    # Halogen: thinking is limited, the reply is not.
+    saved = sse_patch.UPSTREAM_IS_HALOGEN
+    try:
+        sse_patch.UPSTREAM_IS_HALOGEN = True
+        got = sse_patch.chat_to_openai_request(_MAP_INPUT)
+        ok = _check("halogen, think on", (got.get("max_thinking_tokens"), "max_tokens" in got),
+                    (min(32768, sse_patch.NUM_CTX // 4), False)) and ok
+        ok = _check("halogen, think on: the engine's own sampling",
+                    [k for k in ("temperature", "top_p") if k in got], []) and ok
+        got = sse_patch.chat_to_openai_request({"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        ok = _check("halogen, think off", ("max_thinking_tokens" in got, got.get("temperature")),
+                    (False, 0.0)) and ok
+        # The Settings page's choices, as the engine setup passes them on.
+        saved_limit, saved_keep = sse_patch.MAX_THINKING_TOKENS, sse_patch.KEEP_KRULL_SAMPLING
+        try:
+            sse_patch.MAX_THINKING_TOKENS, sse_patch.KEEP_KRULL_SAMPLING = 4096, True
+            got = sse_patch.chat_to_openai_request(_MAP_INPUT)
+            ok = _check("halogen, think on: KRULL_THINKING_LIMIT", got.get("max_thinking_tokens"), 4096) and ok
+            ok = _check("halogen, think on: krull sampling keeps the proxy's temperature and top_p",
+                        (got.get("temperature"), got.get("top_p")), (on["temperature"], on["top_p"])) and ok
+        finally:
+            sse_patch.MAX_THINKING_TOKENS, sse_patch.KEEP_KRULL_SAMPLING = saved_limit, saved_keep
+    finally:
+        sse_patch.UPSTREAM_IS_HALOGEN = saved
+    # How the module reads them from its environment.
+    env = {"OLLAMA_NUM_CTX": "65536", "UPSTREAM_API": "openai"}
+    # This file's stubs first, then a fresh sse_patch in its own process.
+    probe = ("from test_sse_patch import sse_patch as s; "
+             "print(s.MAX_THINKING_TOKENS, s.KEEP_KRULL_SAMPLING, s.SHOW_THINKING)")
+    def read_env(**more):
+        out = subprocess.run([sys.executable, "-c", probe], env={**os.environ, **env, **more},
+                             capture_output=True, text=True, cwd=os.path.dirname(os.path.abspath(__file__)))
+        return out.stdout.split()[-3:] if out.returncode == 0 else out.stderr.strip().splitlines()[-1:]
+    ok = _check("env unset: today's limit, model sampling, thinking shown", read_env(), ["16384", "False", "True"]) and ok
+    ok = _check("env set", read_env(KRULL_THINKING_LIMIT="8192", KRULL_THINKING_SAMPLING="krull",
+                                    KRULL_OPENCODE_THINKING="0"), ["8192", "True", "False"]) and ok
+    ok = _check("env not a number: the rule", read_env(KRULL_THINKING_LIMIT="lots"), ["16384", "False", "True"]) and ok
+    ok = _check("other engines get no thinking limit", "max_thinking_tokens" in on, False) and ok
     ok = _check("caller's input not mutated",
                 _MAP_INPUT["messages"][1]["tool_calls"][0]["function"]["arguments"],
                 "{\"q\": 1}") and ok
@@ -808,6 +847,58 @@ def test_openai_roundtrips() -> bool:
     ok = _check("stream usage from trailing chunk",
                 (done[0]["response"]["usage"]["input_tokens"],
                  done[0]["response"]["usage"]["output_tokens"]) if done else None, (21, 9)) and ok
+    return ok
+
+
+def test_opencode_sees_and_returns_thinking() -> bool:
+    print("\n=== thinking is shown to OpenCode and goes back with the next step ===")
+    ok = True
+    def ev(d): return f"data: {json.dumps(d)}\n\n"
+    def delta(**d): return ev({"choices": [{"index": 0, "delta": d}]})
+    sse = (delta(reasoning_content="Let me ") + delta(reasoning_content="look.") + delta(content="Hi")
+           + delta(tool_calls=[{"index": 0, "id": "u1", "function": {"name": "read", "arguments": "{}"}}])
+           + ev({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+           + "data: [DONE]\n\n").encode()
+
+    def drive(names):
+        r, _ = _drive_openai("responses", {
+            "model": "m", "input": "hi", "stream": True,
+            "tools": [{"type": "function", "name": n, "parameters": {}} for n in names]}, stream_bytes=[sse])
+        return [json.loads(b.split("data: ", 1)[1]) for b in r.text.split("\n\n") if "data: " in b]
+
+    events = drive(["read", "shell", "edit", "write", "grep"])
+    shown = "".join(e["delta"] for e in events if e["type"] == "response.reasoning_summary_text.delta")
+    ok = _check("OpenCode: thinking streamed", shown, "Let me look.") and ok
+    output = events[-1]["response"]["output"]
+    ok = _check("OpenCode: order of the reply", [o["type"] for o in output],
+                ["reasoning", "message", "function_call"]) and ok
+    ok = _check("OpenCode: one output index per item",
+                [e["output_index"] for e in events if e["type"] == "response.output_item.done"], [0, 1, 2]) and ok
+    events = drive(["Read", "Bash", "Edit", "Write", "Grep"])
+    ok = _check("Claude Code: no thinking", [e["type"] for e in events if "reasoning" in json.dumps(e)], []) and ok
+    saved = sse_patch.SHOW_THINKING
+    try:
+        sse_patch.SHOW_THINKING = False
+        events = drive(["read", "shell", "edit", "write", "grep"])
+        ok = _check("OpenCode, KRULL_OPENCODE_THINKING=0: no thinking",
+                    [e["type"] for e in events if "reasoning" in json.dumps(e)], []) and ok
+        ok = _check("OpenCode, KRULL_OPENCODE_THINKING=0: the reply itself",
+                    [o["type"] for o in events[-1]["response"]["output"]], ["message", "function_call"]) and ok
+    finally:
+        sse_patch.SHOW_THINKING = saved
+
+    def back(text):
+        return sse_patch.responses_input_to_messages([
+            {"type": "message", "role": "user", "content": "go"},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": text}]},
+            {"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "x"}])
+    ok = _check("thinking goes back with its step", [m.get("reasoning_content") for m in back("Let me look.")],
+                [None, "Let me look.", None]) and ok
+    ok = _check("looped thinking does not", [m.get("reasoning_content") for m in back("OK. Let me write it. " * 400)],
+                [None, None, None]) and ok
+    ok = _check("long thinking that moves on does",
+                bool(back(" ".join(f"word{i}" for i in range(5000)))[1].get("reasoning_content")), True) and ok
     return ok
 
 
@@ -2964,6 +3055,7 @@ def main() -> int:
         test_search_endpoint_library_first(),
         test_openai_request_mapping(),
         test_openai_roundtrips(),
+        test_opencode_sees_and_returns_thinking(),
         test_cut_off_reply_is_reported(),
         test_window_overflow_is_worded_for_clients(),
         test_full_window_starts_a_new_session(),
