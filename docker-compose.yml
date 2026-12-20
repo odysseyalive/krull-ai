@@ -244,6 +244,10 @@ services:
       # 8192 when a request names none. It lowers both to the room left.
       - HALOGEN_MAX_TOKENS_CAP=${KRULL_CONTEXT:-131072}
       - HALOGEN_MAX_TOKENS_DEFAULT=${KRULL_CONTEXT:-131072}
+      # Ends a model's thinking at this many tokens, then it answers: a model
+      # can loop in its thinking for an hour. For callers that skip sse-proxy
+      # (Open WebUI); the proxy sends its own limit, less on a small window.
+      - HALOGEN_MAX_THINKING_TOKENS=${HALOGEN_MAX_THINKING_TOKENS:-32768}
       # Passed only when set in .env; unset keeps Halogen's own defaults:
       # a pool of min(2 x HALOGEN_CTX, 1M) positions shared by the slots.
       # Upstream docs/host-setup.md "If you must share it" (read 2026-12-12):

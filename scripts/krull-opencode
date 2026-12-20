@@ -164,11 +164,13 @@ export OPENCODE_DISABLE_AUTOUPDATE=1
 
 # A standalone server does not get the environment the user gave their
 # background service (`opencode service set env`), so copy it over, without
-# overriding anything the caller set. On this kind of install it carries
-# OPENCODE_DISABLE_CLAUDE_CODE=1, which stops OpenCode also loading
-# ~/.claude skills on top of its own (opencode-workforce and
+# overriding anything the caller set. Where opencode-workforce is installed
+# it carries OPENCODE_DISABLE_CLAUDE_CODE=1, which stops OpenCode also
+# loading ~/.claude skills on top of its own (opencode-workforce and
 # claude-workforce share skill IDs). Without it a standalone session lists
-# both sets, about 10K tokens of a 64K window. krull-opencode then sees the
+# both sets, about 10K tokens of a 64K window. Where only claude-workforce is
+# installed the variable stays unset, so OpenCode loads ~/.claude's skills and
+# CLAUDE.md, but not Claude Code's hooks or agents. krull-opencode then sees the
 # same skills and agents as the user's normal OpenCode; only the model
 # changes. The values are flat strings (`opencode service get env`).
 _copied=()
