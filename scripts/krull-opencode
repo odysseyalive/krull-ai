@@ -8,15 +8,37 @@
 # /responses branch. The proxy tells the two clients apart by their tool names
 # (OpenCode: shell/read/edit/...; Claude Code: Bash/Read/Edit/...).
 #
-# Everything is passed inline through OPENCODE_CONFIG_CONTENT, which OpenCode
-# merges over the user's own config. Nothing is written to ~/.config/opencode,
-# so the user's plugins, skills, agents and AGENTS.md still load, the way
-# krull-claude still loads ~/.claude.
+# By default the session runs on the user's shared OpenCode background
+# service (the one the desktop app uses), so it shows up live in the desktop
+# app's sidebar like any other session. The service only reads config files,
+# so every launch first writes two entries into the user's global config
+# (~/.config/opencode/opencode.json), merged in, never replacing the file,
+# and refreshed from .env each time:
+#   providers.krull — the local model at LiteLLM;
+#   agents.krull    — a primary agent pinned to that model, carrying Krull's
+#                     permission rules.
+# Sessions are then started with that agent and model. Everything else in the
+# user's config (other providers, plugins, skills, agents, AGENTS.md) loads as
+# usual, the way krull-claude still loads ~/.claude, and the user's own cloud
+# sessions are untouched: Krull's rules sit on the krull agent, not on the
+# config as a whole. `krull-opencode register` writes the entries and exits.
 #
-# OpenCode's background service is started once per user with that user's
-# own config, so it never sees the inline provider and answers "Model
-# unavailable". Every launch therefore runs with --standalone (a private
-# server for this process), unless the caller passes --server.
+# What cannot be scoped to one agent stays out of the shared config: the
+# provider policy that allows only the local provider, compaction.background
+# and the title model are whole-server settings in OpenCode v2 (agents have
+# no policies field), so writing them there would bind the user's cloud
+# sessions too. In shared mode the krull agent pins the model instead; see
+# the agent's comment below for what that does and does not cover.
+#
+# The old behaviour, a private server for this process with the whole config
+# inline (OPENCODE_CONFIG_CONTENT), including the provider policy, is still
+# there: pass --standalone or set KRULL_OPENCODE_STANDALONE=1. Such sessions
+# are written to the same database but never show live in the desktop app.
+# --server <url> keeps the inline config and talks to that server.
+
+# `register` only writes the config entries; it has no session of its own.
+REGISTER_ONLY=0
+[ "${1:-}" = register ] && REGISTER_ONLY=1
 
 KRULL_ENV_FILE="${KRULL_ENV_FILE:-${KRULL_REPO:+$KRULL_REPO/.env}}"
 if [ -z "$KRULL_ENV_FILE" ]; then
@@ -62,6 +84,148 @@ model_label="${model_label:-local model}"
 route="${KRULL_OPENCODE_ROUTE:-claude-sonnet-4-6}"
 base_url="${KRULL_LITELLM_URL:-http://localhost:4000}/v1"
 
+
+# Shared service, standalone or a server the caller named.
+MODE=shared
+[ "${KRULL_OPENCODE_STANDALONE:-0}" = 1 ] && MODE=standalone
+for arg in "$@"; do
+  case "$arg" in
+    --standalone) MODE=standalone; break ;;
+    --server|--server=*) MODE=server; break ;;
+  esac
+done
+[ "$REGISTER_ONLY" = 1 ] && MODE=shared
+
+# The provider, written in OpenCode v2's own schema (providers/package/
+# settings). limit.context is the real window: for a model OpenCode's catalog
+# does not know it assumes 200K/32K and would wait to compact until the proxy
+# had to cut the prompt, the bug krull-claude's CLAUDE_CODE_AUTO_COMPACT_WINDOW
+# fixes. No reasoning capability, so OpenCode asks for no thinking budget
+# (krull-claude sets MAX_THINKING_TOKENS=0 for the same reason).
+provider=$(cat <<JSON
+{
+  "name": "Krull (local)",
+  "package": "aisdk:@ai-sdk/anthropic",
+  "settings": {
+    "baseURL": "$base_url",
+    "apiKey": "sk-local-dev-key",
+    "timeout": false,
+    "headerTimeout": $timeout_ms,
+    "chunkTimeout": $timeout_ms
+  },
+  "models": {
+    "$route": {
+      "name": "$model_label (Krull)",
+      "capabilities": { "tools": true },
+      "limit": { "context": $context, "output": $output }
+    }
+  }
+}
+JSON
+)
+
+# Krull's permission rules. Appended after the user's own rules, and the last
+# matching rule wins. `execute` (Code Mode) is denied so the model calls read,
+# shell, edit... directly instead of writing JavaScript that calls them; a
+# small model loses that. `question` is denied because a turn parked on its
+# form never ends under `run`, and Claude Code's AskUserQuestion is not
+# offered to the local model either (proxy ALLOWED_TOOLS). .env reads, which
+# OpenCode's base policy only asks about, are denied: an ask under `run`
+# parks the turn with nobody to answer, and an unattended local model has no
+# business reading Krull's keys (this is the read tool only, not a sandbox:
+# shell can still cat a file). The bare pattern is the base policy's own; a
+# **/ form misses the project root.
+permissions=$(cat <<'JSON'
+[
+  { "action": "execute", "resource": "*", "effect": "deny" },
+  { "action": "question", "resource": "*", "effect": "deny" },
+  { "action": "read", "resource": "*.env", "effect": "deny" },
+  { "action": "read", "resource": "*.env.*", "effect": "deny" }
+]
+JSON
+)
+
+# The krull agent: the shared-service way to keep Krull's rules on Krull
+# sessions only. An agent carries its own model and permissions
+# (opencode.ai/docs/agents), so the rules above bind a session only while it
+# runs as this agent. Subagents it launches inherit its model, since none of
+# the installed agents names a model of its own, but they run with their own
+# permissions, so the denies above do not follow them. Nothing stops a person
+# from picking a cloud model for a Krull session in the desktop app; the
+# local-only policy that would forbid that is server-wide and is only set in
+# standalone mode.
+agent=$(cat <<JSON
+{
+  "description": "$model_label on this machine, through Krull's LiteLLM and proxy. Nothing leaves the machine.",
+  "mode": "primary",
+  "model": "krull/$route",
+  "color": "#d97706",
+  "permissions": $permissions
+}
+JSON
+)
+
+# Merge providers.krull and agents.krull into the user's global config, which
+# the background service reads and reloads when it changes. Only those two
+# keys are touched, the file is rewritten only when they changed, and a copy
+# of it is kept beside it before the first write. A config this cannot parse
+# as plain JSON (opencode.jsonc, comments) is left alone, and the launch falls
+# back to standalone.
+register_krull() {
+  local dir="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+  if [ -f "$dir/opencode.jsonc" ]; then
+    echo "krull-opencode: $dir/opencode.jsonc may hold comments, which this script cannot keep; add providers.krull and agents.krull by hand (krull-opencode register --print) or use --standalone" >&2
+    return 1
+  fi
+  mkdir -p "$dir" || return 1
+  KRULL_PROVIDER="$provider" KRULL_AGENT="$agent" python3 -I - "$dir/opencode.json" <<'PY'
+import datetime, json, os, shutil, sys, tempfile
+
+path = sys.argv[1]
+provider = json.loads(os.environ["KRULL_PROVIDER"])
+agent = json.loads(os.environ["KRULL_AGENT"])
+try:
+    with open(path) as f:
+        data = json.load(f)
+except FileNotFoundError:
+    data = {"$schema": "https://opencode.ai/config.json"}
+except ValueError as e:
+    sys.exit(f"krull-opencode: {path} is not plain JSON ({e}); left as it is")
+if not isinstance(data, dict):
+    sys.exit(f"krull-opencode: {path} is not a JSON object; left as it is")
+first = "krull" not in (data.get("providers") or {}) and "krull" not in (data.get("agents") or {})
+if (data.get("providers") or {}).get("krull") == provider and (data.get("agents") or {}).get("krull") == agent:
+    sys.exit(0)
+if first and os.path.exists(path):
+    stamp = datetime.datetime.now().strftime("%Y%m%dT%H%M%S")
+    shutil.copy2(path, f"{path}.krull-{stamp}.bak")
+data.setdefault("providers", {})["krull"] = provider
+data.setdefault("agents", {})["krull"] = agent
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".opencode.json.")
+with os.fdopen(fd, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+if os.path.exists(path):
+    shutil.copymode(path, tmp)
+os.replace(tmp, path)
+print(f"  updated providers.krull and agents.krull in {path}", file=sys.stderr)
+PY
+}
+
+if [ "$REGISTER_ONLY" = 1 ]; then
+  if [ "${2:-}" = --print ]; then
+    printf '{\n  "providers": { "krull": %s },\n  "agents": { "krull": %s }\n}\n' "$provider" "$agent"
+    exit 0
+  fi
+  register_krull
+  exit $?
+fi
+
+if [ "$MODE" = shared ] && ! register_krull; then
+  echo "krull-opencode: falling back to a private server (--standalone)" >&2
+  MODE=standalone
+fi
+
 # Session ID, so proxy logs can be correlated with this run. Same file and
 # same rules as krull-claude: the proxy reads ~/.krull-session (its $HOME
 # mount is read-only), and an ID inherited from another session's shell is
@@ -89,58 +253,29 @@ _krull_pid=$$
   fi
 ) </dev/null >/dev/null 2>&1 &
 
-# Inline config, written in OpenCode v2's own schema (providers/package/
-# settings, permissions, policies; `opencode debug config --standalone`
-# shows it merged):
-#   providers.krull — the Anthropic package at LiteLLM. limit.context is the
-#     real window: for a model OpenCode's catalog does not know it assumes
-#     200K/32K and would wait to compact until the proxy had to cut the
-#     prompt, the bug krull-claude's CLAUDE_CODE_AUTO_COMPACT_WINDOW fixes.
-#     No reasoning capability, so OpenCode asks for no thinking budget
-#     (krull-claude sets MAX_THINKING_TOKENS=0 for the same reason).
-#   model / agents.title — the main loop and OpenCode's title side call both
-#     go to the local route, as krull-claude's ANTHROPIC_SMALL_FAST_MODEL
-#     does. Nothing leaves the machine.
-#   compaction — OpenCode's own buffer; background:false because a summary written
-#     ahead of time is an extra model call queued on a single-slot engine.
-#   policies — only the local provider may be used, so a session cannot
-#     drift to a cloud provider the user is signed in to.
-#   permissions — appended after the user's own rules, and the last matching
-#     rule wins. `execute` (Code Mode) is denied so the model calls read,
-#     shell, edit... directly instead of writing JavaScript that calls them;
-#     a small model loses that. `question` is denied because a turn parked
-#     on its form never ends under `run`, and Claude Code's AskUserQuestion
-#     is not offered to the local model either (proxy ALLOWED_TOOLS).
-#     .env reads, which OpenCode's base policy only asks about, are denied:
-#     an ask under `run` parks the turn with nobody to answer, and an
-#     unattended local model has no business reading Krull's keys (this is
-#     the read tool only, not a sandbox: shell can still cat a file). The bare
-#     pattern is the base policy's own; a **/ form misses the project root.
-#   update / share — no network calls a local, offline session never needs.
-#     `update` is honoured only in the global config, so the env switch is
-#     set too.
-config=$(cat <<JSON
+
+export OPENCODE_DISABLE_AUTOUPDATE=1
+
+if [ "$MODE" != shared ]; then
+  # Standalone and --server: the whole config inline through
+  # OPENCODE_CONFIG_CONTENT, which OpenCode merges over the user's own config
+  # for this process's server only (`opencode debug config --standalone`
+  # shows it merged). On top of the provider and permissions above:
+  #   model / agents.title — the main loop and OpenCode's title side call both
+  #     go to the local route, as krull-claude's ANTHROPIC_SMALL_FAST_MODEL
+  #     does. Nothing leaves the machine.
+  #   compaction — background:false because a summary written ahead of time
+  #     is an extra model call queued on a single-slot engine.
+  #   policies — only the local provider may be used, so a session cannot
+  #     drift to a cloud provider the user is signed in to.
+  #   update / share — no network calls a local, offline session never needs.
+  #     `update` is honoured only in the global config, so the env switch is
+  #     set too.
+  # This is never exported in shared mode: a background service that this
+  # process happened to start would inherit it and bind every session.
+  config=$(cat <<JSON
 {
-  "providers": {
-    "krull": {
-      "name": "Krull (local)",
-      "package": "aisdk:@ai-sdk/anthropic",
-      "settings": {
-        "baseURL": "$base_url",
-        "apiKey": "sk-local-dev-key",
-        "timeout": false,
-        "headerTimeout": $timeout_ms,
-        "chunkTimeout": $timeout_ms
-      },
-      "models": {
-        "$route": {
-          "name": "$model_label (Krull)",
-          "capabilities": { "tools": true },
-          "limit": { "context": $context, "output": $output }
-        }
-      }
-    }
-  },
+  "providers": { "krull": $provider },
   "compaction": { "background": false },
   "model": "krull/$route",
   "agents": { "title": { "model": "krull/$route" } },
@@ -148,47 +283,90 @@ config=$(cat <<JSON
     { "action": "provider.use", "resource": "*", "effect": "deny" },
     { "action": "provider.use", "resource": "krull", "effect": "allow" }
   ],
-  "permissions": [
-    { "action": "execute", "resource": "*", "effect": "deny" },
-    { "action": "question", "resource": "*", "effect": "deny" },
-    { "action": "read", "resource": "*.env", "effect": "deny" },
-    { "action": "read", "resource": "*.env.*", "effect": "deny" }
-  ],
+  "permissions": $permissions,
   "update": "disable",
   "share": "disabled"
 }
 JSON
 )
-export OPENCODE_CONFIG_CONTENT="$config"
-export OPENCODE_DISABLE_AUTOUPDATE=1
+  export OPENCODE_CONFIG_CONTENT="$config"
+fi
 
-# A standalone server does not get the environment the user gave their
-# background service (`opencode service set env`), so copy it over, without
-# overriding anything the caller set. Where opencode-workforce is installed
-# it carries OPENCODE_DISABLE_CLAUDE_CODE=1, which stops OpenCode also
-# loading ~/.claude skills on top of its own (opencode-workforce and
-# claude-workforce share skill IDs). Without it a standalone session lists
-# both sets, about 10K tokens of a 64K window. Where only claude-workforce is
-# installed the variable stays unset, so OpenCode loads ~/.claude's skills and
-# CLAUDE.md, but not Claude Code's hooks or agents. krull-opencode then sees the
-# same skills and agents as the user's normal OpenCode; only the model
-# changes. The values are flat strings (`opencode service get env`).
-_copied=()
-while IFS=$'\t' read -r _k _v; do
-  [ -n "$_k" ] && [ -z "${!_k+x}" ] && export "$_k=$_v" && _copied+=("$_k")
-done < <(timeout 10 opencode service get env 2>/dev/null \
-  | sed -nE 's/^[[:space:]]*"([A-Za-z_][A-Za-z0-9_]*)":[[:space:]]*"([^"]*)",?[[:space:]]*$/\1\t\2/p')
-[ ${#_copied[@]} -gt 0 ] && echo "  service env copied: ${_copied[*]}" >&2
+if [ "$MODE" = standalone ]; then
+  # A standalone server does not get the environment the user gave their
+  # background service (`opencode service set env`), so copy it over,
+  # without overriding anything the caller set. Where opencode-workforce is
+  # installed it carries OPENCODE_DISABLE_CLAUDE_CODE=1, which stops OpenCode
+  # also loading ~/.claude skills on top of its own (opencode-workforce and
+  # claude-workforce share skill IDs). Without it a standalone session lists
+  # both sets, about 10K tokens of a 64K window. Where only claude-workforce
+  # is installed the variable stays unset, so OpenCode loads ~/.claude's
+  # skills and CLAUDE.md, but not Claude Code's hooks or agents.
+  # krull-opencode then sees the same skills and agents as the user's normal
+  # OpenCode; only the model changes. The values are flat strings
+  # (`opencode service get env`).
+  _copied=()
+  while IFS=$'\t' read -r _k _v; do
+    [ -n "$_k" ] && [ -z "${!_k+x}" ] && export "$_k=$_v" && _copied+=("$_k")
+  done < <(timeout 10 opencode service get env 2>/dev/null \
+    | sed -nE 's/^[[:space:]]*"([A-Za-z_][A-Za-z0-9_]*)":[[:space:]]*"([^"]*)",?[[:space:]]*$/\1\t\2/p')
+  [ ${#_copied[@]} -gt 0 ] && echo "  service env copied: ${_copied[*]}" >&2
+fi
 
 # --standalone goes after a subcommand that talks to a server (or first, for
-# the TUI), never when the caller chose a server of their own. Subcommands
-# that manage the install or the background service pass through untouched.
-STANDALONE=(--standalone)
-for arg in "$@"; do
-  case "$arg" in
-    --server|--server=*|--standalone) STANDALONE=(); break ;;
-  esac
-done
+# the TUI); the caller's own --standalone or --server is left where it is.
+STANDALONE=()
+if [ "$MODE" = standalone ]; then
+  STANDALONE=(--standalone)
+  for arg in "$@"; do
+    [ "$arg" = --standalone ] && STANDALONE=() && break
+  done
+fi
+
+# On the shared service a session runs as the krull agent with the krull
+# model. Both are passed: a session stores its model apart from its agent,
+# and choosing an agent does not change it. A caller's own --agent or
+# --model wins. In standalone mode the inline config's model is the default
+# already.
+KRULL_FLAGS=()
+has_flag() {
+  local a
+  for a in "${@:2}"; do
+    case "$a" in "$1"|"$1"=*) return 0 ;; esac
+  done
+  return 1
+}
+if [ "$MODE" = shared ]; then
+  has_flag --agent "$@" || KRULL_FLAGS+=(--agent krull)
+  has_flag --model "$@" || has_flag -m "$@" || KRULL_FLAGS+=(--model "krull/$route")
+fi
+
+# The full-screen TUI takes no --agent or --model, so on the shared service a
+# new session is created first through the service's API, as the krull agent
+# with the krull model in the directory OpenCode will open, and the TUI opens
+# it. --continue and --session open an existing session as it is.
+krull_tui_session() {
+  local dir="$PWD"
+  [ -n "${1:-}" ] && [ -d "$1" ] && dir="$(cd "$1" && pwd)"
+  local body
+  body=$(python3 -I -c 'import json,sys; print(json.dumps({"agent": "krull", "model": {"providerID": "krull", "id": sys.argv[1]}, "location": {"directory": sys.argv[2]}}))' "$route" "$dir") || return 1
+  timeout 30 opencode api post /api/session -d "$body" 2>/dev/null \
+    | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["data"]["id"])' 2>/dev/null
+}
+
+tui() {
+  if [ "$MODE" = shared ] && ! has_flag --continue "$@" && ! has_flag -c "$@" \
+     && ! has_flag --session "$@" && ! has_flag -s "$@"; then
+    local sid
+    sid="$(krull_tui_session "${1:-}")"
+    if [ -z "$sid" ]; then
+      echo "krull-opencode: the OpenCode service did not create a session; is it running (opencode service status)? --standalone runs without it." >&2
+      exit 1
+    fi
+    exec opencode --session "$sid" "$@"
+  fi
+  exec opencode "${STANDALONE[@]}" "$@"
+}
 
 case "${1:-}" in
   run)
@@ -202,18 +380,22 @@ case "${1:-}" in
     shift
     AUTO=()
     [ "${KRULL_OPENCODE_AUTO:-0}" = 1 ] && AUTO=(--auto)
-    exec opencode run "${STANDALONE[@]}" "${AUTO[@]}" "$@"
+    exec opencode run "${STANDALONE[@]}" "${KRULL_FLAGS[@]}" "${AUTO[@]}" "$@"
     ;;
-  mini|models|debug|session|stats|mcp|plugin|acp|api|auth)
+  mini)
+    shift
+    exec opencode mini "${STANDALONE[@]}" "${KRULL_FLAGS[@]}" "$@"
+    ;;
+  models|debug|session|stats|mcp|plugin|acp|api|auth)
     sub="$1"; shift
     exec opencode "$sub" "${STANDALONE[@]}" "$@"
     ;;
   ""|-*|.|/*|./*|../*|~*)
-    exec opencode "${STANDALONE[@]}" "$@"
+    tui "$@"
     ;;
   *)
     if [ -d "$1" ]; then
-      exec opencode "${STANDALONE[@]}" "$@"
+      tui "$@"
     fi
     exec opencode "$@"
     ;;

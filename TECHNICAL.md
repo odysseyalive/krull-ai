@@ -232,7 +232,7 @@ Tested with small made-up files (`python3 -B tools/test_model_files.py`, `bash t
 1. Runs the hardware check on a copy of `.env`. A model this machine can't run is refused with the reason, and nothing changes. It also refuses while a training or Heretic job has the GPU.
 2. Writes `.env` and downloads the engine's image if it is missing.
 3. Stops the other engine, starts the new one and the proxy with `docker compose`, and waits until the model has loaded (25 minutes at most).
-4. Points Open WebUI's connection, window and default model at it (`scripts/setup.sh --chat-only`). `krull-claude` and `krull-opencode` read `.env` when they start, so a session already open keeps its old window size.
+4. Points Open WebUI's connection, window and default model at it (`scripts/setup.sh --chat-only`). `krull-claude` and `krull-opencode` read `.env` when they start, so a session already open keeps its old window size. `krull-opencode` also rewrites the `krull` provider and agent in `~/.config/opencode/opencode.json` from `.env` on each launch (or `krull-opencode register`); this script runs in a container and cannot reach that file, so a Krull session started from the OpenCode desktop app uses the values of the last launch until then.
 
 If step 2 or 3 fails, `.env` goes back to what it was and the old engine is started again if it had been running. Progress is in `data/.engine-status`, which the top bar shows.
 
