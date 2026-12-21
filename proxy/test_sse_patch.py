@@ -1737,7 +1737,16 @@ def test_client_profile_filters() -> bool:
         out = asyncio.run(sp.apply_filters(copy.deepcopy(msgs), has_tools=True, tools=_OPENCODE_TOOLS))
     finally:
         sp._current_client_profile.reset(tok)
-    ok = _check("guidance at position 0 is the client's", out[0]["content"], sp.OPENCODE_TOOL_GUIDANCE) and ok
+    ok = _check("guidance at position 0 is the client's, with the subagent line",
+                out[0]["content"], sp.OPENCODE_TOOL_GUIDANCE + "\n" + sp.OPENCODE_SUBAGENT_GUIDANCE) and ok
+    no_sub = [t for t in _OPENCODE_TOOLS if t["function"]["name"] != "subagent"]
+    tok = sp._current_client_profile.set("opencode")
+    try:
+        out_ns = asyncio.run(sp.apply_filters(copy.deepcopy(msgs), has_tools=True, tools=no_sub))
+    finally:
+        sp._current_client_profile.reset(tok)
+    ok = _check("no subagent tool (a subagent's own request): no subagent line",
+                out_ns[0]["content"], sp.OPENCODE_TOOL_GUIDANCE) and ok
     shell_rules = next(m["content"] for m in out if "[Krull Shell Rules" in str(m.get("content")))
     ok = _check("shell rules name no Claude Code tool or param",
                 any(w in shell_rules for w in ("Bash", "file_path", "Read/")), False) and ok
@@ -2299,7 +2308,7 @@ def test_prompt_examples_inlet() -> bool:
         ok = _check("toggle off: no block", block_index(out), None) and ok
 
         for profile, tools, guidance in (("claude-code", cc_tools, sp.TOOL_GUIDANCE),
-                                         ("opencode", _OPENCODE_TOOLS, sp.OPENCODE_TOOL_GUIDANCE)):
+                                         ("opencode", _OPENCODE_TOOLS, sp.OPENCODE_TOOL_GUIDANCE + "\n" + sp.OPENCODE_SUBAGENT_GUIDANCE)):
             _use_grow(_grow_fixture(on=True))
             out = run([sysmsg, question], tools, profile)
             bi = block_index(out)
