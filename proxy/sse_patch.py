@@ -501,6 +501,16 @@ Parameter name reminders (use these EXACT names):
 - grep: pattern
 - skill: id"""
 
+# Added to the guidance only when the request offers OpenCode's subagent
+# tool (a subagent's own requests do not). The local model never picked the
+# tool unprompted: 0 subagent sessions in a long pat-qwen4 run that made 179
+# shell calls itself and filled its window. A subagent works in a context of
+# its own and hands back only its findings. One at a time, because the
+# engine serves one reply at a time.
+OPENCODE_SUBAGENT_GUIDANCE = """- subagent: agent, description, prompt
+
+For a large read-only job, such as searching many files or tracing code across a project, start one subagent with the subagent tool and have it report back only its findings. Run one subagent at a time."""
+
 # OpenCode's schemas are camelCase and say `path` where Claude Code says
 # `file_path`; a small model trained on the latter emits it either way.
 OPENCODE_PARAM_FIXES = {
@@ -6078,7 +6088,11 @@ async def apply_filters(
     if has_tools:
         # Inject tool usage guidance so the model uses correct parameter names.
         # KEEP THIS AT POSITION 0 — see apply_filters docstring.
-        messages.insert(0, {"role": "system", "content": _client_profile()["guidance"]})
+        guidance = _client_profile()["guidance"]
+        if (_current_client_profile.get() == "opencode"
+                and _has_tool_named(tools, "subagent")):
+            guidance += "\n" + OPENCODE_SUBAGENT_GUIDANCE
+        messages.insert(0, {"role": "system", "content": guidance})
         proxy_log("FILTER", "+tool_guidance")
         # Language-aware Kiwix devdocs hint. Inserts at position 1 so it
         # sits right behind TOOL_GUIDANCE without dislodging the tool-use
