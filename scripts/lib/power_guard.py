@@ -21,9 +21,28 @@ BASE = "balanced"
 WATTS, LOW_WATTS = 45, 32
 HOT_C, COOL_C = 78, 68        # GPU: lower the power, raise it again
 STOP_GPU_C, STOP_CPU_C = 86, 95   # one busy core alone reads 85 C at 30 W
-# Fan speed follows the chip: quiet while cool, full from 75 C.
-FAN_CURVE = ((40, 35), (45, 40), (50, 50), (55, 60), (60, 70), (65, 80), (70, 90), (75, 100))
-FULL_C = FAN_CURVE[-1][0] + 3     # past this the fans must really be at full speed
+# Fan speed follows the chip: quiet while cool, full from 80 C.
+FAN_CURVE = ((40, 20), (45, 25), (50, 35), (55, 48), (60, 62), (65, 75), (70, 88), (80, 100))
+FULL_C = 78                       # past this the fans must really be at full speed
+FAN_FULL_CURVE = tuple((t, 100) for t, _ in FAN_CURVE)
+FAN_STEP_C = 5                    # GPU hotter than the CPU: shift the curve down a step at a time
+FAN_RECURVE_S = 5                 # least time between two temporary curve rewrites
+
+
+def fan_curve(cpu_c, gpu_c):
+    """The curve the firmware should hold right now.
+
+    The firmware's curve follows the processor sensor, while this chip's
+    graphics side can be hotter. Shift the curve's temperatures down by the
+    GPU's lead over the CPU so the fans follow max(cpu, gpu); at FULL_C and
+    above hand the fans 100% at once so a hot GPU cannot wait for the CPU."""
+    if gpu_c >= FULL_C:
+        return FAN_FULL_CURVE
+    lead = int(gpu_c - cpu_c)
+    if lead < FAN_STEP_C:
+        return FAN_CURVE
+    shift = max(-(lead // FAN_STEP_C) * FAN_STEP_C, 1 - FAN_CURVE[0][0])
+    return tuple((t + shift, p) for t, p in FAN_CURVE)
 IDLE_RPM, FULL_RPM = 2000, 8000   # least speed while cool, and while hot (full is 8700-8800)
 MAX_RPM = 10000               # the sensor read 13400, then 0, when the fans restarted
 STEADY_S, SPINUP_S = 10, 45
@@ -89,6 +108,9 @@ class Laptop:
                  "--profile", PROFILE)
         self.set_profile(PROFILE)
 
+    def set_curve(self, curve):
+        self.z13("fancurve", "--set", ",".join(f"{t}:{p}%" for t, p in curve))
+
     def set_watts(self, watts):
         if self.profile() == PROFILE:     # never edit a profile that isn't ours
             self.z13("tdp", "--set", str(watts))
@@ -148,6 +170,7 @@ class Guard:
         self.state = self.folder / "before.json"
         self.hot = self.stopped = False
         self.bad_reads = self.slow_fan = self.over_cap = self.lost = self.retakes = 0
+        self.curve, self.curve_at = FAN_CURVE, -10**9
 
     def remember(self):
         name = self.lap.profile()
@@ -168,10 +191,12 @@ class Guard:
         try:
             self.remember()
             self.lap.prepare(WATTS)
+            self.curve, self.curve_at = FAN_CURVE, time.monotonic() - FAN_RECURVE_S
             say(f"fans follow the temperature, {WATTS} W limit; waiting for steady fans (about {STEADY_S} s)")
             steady = 0
             for _ in range(SPINUP_S):
                 s = self.lap.read()
+                self.sync_curve(s)
                 steady = steady + 1 if self.lap.held() and fans_ok(s) else 0
                 if steady >= STEADY_S:
                     break
@@ -225,6 +250,19 @@ class Guard:
             f.flush()
             os.fsync(f.fileno())       # the last line survives a power cut
 
+    def sync_curve(self, s):
+        """Make the hardware curve follow the hotter sensor, not the processor alone."""
+        curve = fan_curve(s["cpu_c"], s["gpu_c"])
+        if curve == self.curve:
+            return
+        now = time.monotonic()
+        if curve != FAN_FULL_CURVE and now - self.curve_at < FAN_RECURVE_S:
+            return
+        if self.lap.profile() != PROFILE:     # never edit a profile that isn't ours
+            return
+        self.lap.set_curve(curve)
+        self.curve, self.curve_at = curve, now
+
     def tick(self):
         try:
             s = self.lap.read()
@@ -237,6 +275,7 @@ class Guard:
         self.log(s)
         if self.stopped:
             return
+        self.sync_curve(s)
         if s["gpu_c"] >= STOP_GPU_C:
             return self.stop(f"the GPU reached {s['gpu_c']:.0f} C")
         if s["cpu_c"] >= STOP_CPU_C:
@@ -256,6 +295,7 @@ class Guard:
             self.retakes += 1
             self.remember()
             self.lap.prepare(LOW_WATTS if self.hot else WATTS)
+            self.curve, self.curve_at = FAN_CURVE, time.monotonic() - FAN_RECURVE_S
             self.lost, self.slow_fan = 0, -25      # the fans need a moment to come back up
             say("the power mode was changed; protection taken back")
         elif self.slow_fan >= 15:

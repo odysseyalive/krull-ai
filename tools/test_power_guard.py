@@ -23,6 +23,7 @@ COOL = {"cpu_c": 60, "gpu_c": 55, "watts": 45, "rpm": 8700}
 class FakeLaptop:
     def __init__(self, **now):
         self.now, self.name, self.ok, self.watts, self.prepared = {**COOL, **now}, "quiet", True, None, 0
+        self.curve = None
 
     def read(self):
         if self.now is None:
@@ -40,6 +41,9 @@ class FakeLaptop:
 
     def prepare(self, watts):
         self.name, self.watts, self.ok, self.prepared = pg.PROFILE, watts, True, self.prepared + 1
+
+    def set_curve(self, curve):
+        self.curve = curve
 
     def set_watts(self, watts):
         self.watts = watts
@@ -126,7 +130,11 @@ def main():
         ticks(g, 60)
         assert not g.stopped, cpu
     assert len(pg.FAN_CURVE) == 8 and list(pg.FAN_CURVE) == sorted(pg.FAN_CURVE)
-    assert [p for _, p in pg.FAN_CURVE] == sorted(p for _, p in pg.FAN_CURVE) and pg.FAN_CURVE[-1][1] == 100
+    assert [p for _, p in pg.FAN_CURVE] == sorted(p for _, p in pg.FAN_CURVE) and pg.FAN_CURVE[-1] == (80, 100)
+    assert pg.fan_curve(60, 55) == pg.FAN_CURVE
+    assert pg.fan_curve(60, 78) == pg.FAN_FULL_CURVE
+    assert pg.fan_curve(60, 70) == tuple((t - 10, p) for t, p in pg.FAN_CURVE)
+    assert pg.fan_curve(30, 78) == pg.FAN_FULL_CURVE
 
     # After a crash the profile is still ours: the one remembered then counts.
     g = guard()
